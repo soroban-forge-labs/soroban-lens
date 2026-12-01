@@ -1,7 +1,55 @@
 import createClient, { type ClientOptions } from 'openapi-fetch';
-import type { paths } from './schema.js';
+import type { components, operations, paths } from './schema.js';
 
 export type { paths, components, operations } from './schema.js';
+
+export type LensEvent = components['schemas']['Event'];
+export type EventPage = components['schemas']['EventPage'];
+export type ContractSummary = components['schemas']['ContractSummary'];
+
+export type EventsFilter = Omit<
+  NonNullable<operations['listEvents']['parameters']['query']>,
+  'ids' | 'format'
+>;
+
+export type ContractEventsFilter = Omit<
+  NonNullable<operations['listContractEvents']['parameters']['query']>,
+  'format'
+>;
+
+export type ContractsFilter = NonNullable<
+  operations['listContracts']['parameters']['query']
+>;
+
+export interface LensIterateOptions {
+  /** Optional `AbortSignal` to cancel pagination and any in-flight request. */
+  signal?: AbortSignal;
+  /** Optional page size sent as `limit` on each request, capped by any remaining total `limit`. */
+  pageSize?: number;
+}
+
+export class LensApiError extends Error {
+  readonly status: number;
+  readonly body: unknown;
+  readonly response: Response;
+
+  constructor(status: number, body: unknown, response: Response) {
+    const apiMessage =
+      typeof body === 'object' &&
+      body !== null &&
+      'error' in body &&
+      typeof (body as { error?: { message?: unknown } }).error?.message === 'string'
+        ? (body as { error: { message: string } }).error.message
+        : response.statusText || `Request failed with status ${status}`;
+    super(apiMessage);
+    this.name = 'LensApiError';
+    this.status = status;
+    this.body = body;
+    this.response = response;
+  }
+}
+
+export type LensClient = ReturnType<typeof createLensClient>;
 
 /**
  * Options for {@link createLensClient}.
@@ -70,6 +118,72 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
     };
     signal?.addEventListener('abort', onAbort, { once: true });
   });
+}
+
+const DEFAULT_PAGE_SIZE = 50;
+
+interface CursorPage<TItem> {
+  items: TItem[];
+  nextCursor: string | null;
+}
+
+async function* paginate<TItem>(
+  fetchPage: (cursor: string | undefined, requestLimit: number | undefined) => Promise<CursorPage<TItem> | null>,
+  totalLimit: number | undefined,
+  pageSize: number | undefined,
+  initialCursor: string | undefined,
+  signal: AbortSignal | undefined,
+): AsyncGenerator<TItem, void, undefined> {
+  if (totalLimit !== undefined) {
+    if (!Number.isInteger(totalLimit) || totalLimit < 0) {
+      throw new RangeError(`limit must be a non-negative integer, got ${totalLimit}`);
+    }
+    if (totalLimit === 0) return;
+  }
+  if (pageSize !== undefined && (!Number.isInteger(pageSize) || pageSize < 1)) {
+    throw new RangeError(`pageSize must be a positive integer, got ${pageSize}`);
+  }
+
+  let remaining = totalLimit ?? Number.POSITIVE_INFINITY;
+  let cursor = initialCursor;
+  const seenCursors = new Set<string>();
+  if (cursor !== undefined) seenCursors.add(cursor);
+
+  while (remaining > 0) {
+    signal?.throwIfAborted();
+    let requestLimit: number | undefined;
+    if (pageSize !== undefined) {
+      requestLimit = Math.min(remaining, pageSize);
+    } else if (Number.isFinite(remaining) && remaining < DEFAULT_PAGE_SIZE) {
+      requestLimit = remaining;
+    }
+
+    const page = await fetchPage(cursor, requestLimit);
+    if (!page) return;
+
+    for (const item of page.items) {
+      yield item;
+      remaining -= 1;
+      if (remaining <= 0) return;
+    }
+
+    if (!page.nextCursor || seenCursors.has(page.nextCursor)) {
+      return;
+    }
+    seenCursors.add(page.nextCursor);
+    cursor = page.nextCursor;
+  }
+}
+
+function assertPageData<T extends object>(
+  data: T | string | undefined,
+  error: unknown,
+  response: Response,
+): T | null {
+  if (response.status === 304) return null;
+  if (error !== undefined) throw new LensApiError(response.status, error, response);
+  if (!data || typeof data !== 'object') return null;
+  return data;
 }
 
 function isRetryableStatus(status: number): boolean {
@@ -147,5 +261,119 @@ export function createLensClient(baseUrl: string, options: LensClientOptions = {
     return attempt(maxRetries).finally(cleanup);
   };
 
-  return createClient<paths>({ ...rest, baseUrl, fetch: fetchImpl });
+  const apiClient = createClient<paths>({ ...rest, baseUrl, fetch: fetchImpl });
+
+  return Object.assign(apiClient, {
+    /**
+     * Iterate over every event matching `filter` across all cursor pages.
+     *
+     * Follows `nextCursor` (or `prevCursor` when `direction === 'backward'`)
+     * until the end, or until `filter.limit` total events have been yielded.
+     * Breaking out of `for await` stops immediately without fetching further pages.
+     */
+    iterateEvents(
+      filter: EventsFilter = {},
+      iterateOptions: LensIterateOptions = {},
+    ): AsyncIterable<LensEvent> {
+      const { limit: totalLimit, cursor: initialCursor, ...restFilter } = filter;
+      const { signal, pageSize } = iterateOptions;
+
+      return paginate(
+        async (cursor, requestLimit) => {
+          const query: NonNullable<operations['listEvents']['parameters']['query']> = {
+            ...restFilter,
+            ...(cursor !== undefined ? { cursor } : {}),
+            ...(requestLimit !== undefined ? { limit: requestLimit } : {}),
+          };
+          const { data, error, response } = await apiClient.GET('/events', {
+            params: { query },
+            headers: { Accept: 'application/json' },
+            ...(signal ? { signal } : {}),
+          });
+          const page = assertPageData(data, error, response);
+          if (!page || !('nextCursor' in page)) return null;
+          return {
+            items: page.events,
+            nextCursor: restFilter.direction === 'backward' ? page.prevCursor : page.nextCursor,
+          };
+        },
+        totalLimit,
+        pageSize,
+        initialCursor,
+        signal,
+      );
+    },
+
+    /**
+     * Iterate over every event emitted by `contractId` matching `filter` across
+     * all cursor pages.
+     */
+    iterateContractEvents(
+      contractId: string,
+      filter: ContractEventsFilter = {},
+      iterateOptions: LensIterateOptions = {},
+    ): AsyncIterable<LensEvent> {
+      const { limit: totalLimit, cursor: initialCursor, ...restFilter } = filter;
+      const { signal, pageSize } = iterateOptions;
+
+      return paginate(
+        async (cursor, requestLimit) => {
+          const query: NonNullable<operations['listContractEvents']['parameters']['query']> = {
+            ...restFilter,
+            ...(cursor !== undefined ? { cursor } : {}),
+            ...(requestLimit !== undefined ? { limit: requestLimit } : {}),
+          };
+          const { data, error, response } = await apiClient.GET('/contracts/{contractId}/events', {
+            params: { path: { contractId }, query },
+            headers: { Accept: 'application/json' },
+            ...(signal ? { signal } : {}),
+          });
+          const page = assertPageData(data, error, response);
+          if (!page) return null;
+          return {
+            items: page.events,
+            nextCursor: restFilter.direction === 'backward' ? page.prevCursor : page.nextCursor,
+          };
+        },
+        totalLimit,
+        pageSize,
+        initialCursor,
+        signal,
+      );
+    },
+
+    /**
+     * Iterate over every indexed contract summary across all cursor pages.
+     */
+    iterateContracts(
+      filter: ContractsFilter = {},
+      iterateOptions: LensIterateOptions = {},
+    ): AsyncIterable<ContractSummary> {
+      const { limit: totalLimit, cursor: initialCursor } = filter;
+      const { signal, pageSize } = iterateOptions;
+
+      return paginate(
+        async (cursor, requestLimit) => {
+          const query: NonNullable<operations['listContracts']['parameters']['query']> = {
+            ...(cursor !== undefined ? { cursor } : {}),
+            ...(requestLimit !== undefined ? { limit: requestLimit } : {}),
+          };
+          const { data, error, response } = await apiClient.GET('/contracts', {
+            params: { query },
+            ...(signal ? { signal } : {}),
+          });
+          const page = assertPageData(data, error, response);
+          if (!page) return null;
+          return {
+            items: page.contracts,
+            nextCursor: page.nextCursor,
+          };
+        },
+        totalLimit,
+        pageSize,
+        initialCursor,
+        signal,
+      );
+    },
+  });
 }
