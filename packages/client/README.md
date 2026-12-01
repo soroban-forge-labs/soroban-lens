@@ -46,6 +46,35 @@ responses with exponential backoff. When the API sends a `Retry-After` header
 (seconds or an HTTP date), that delay is honoured instead of the computed
 backoff. Non-idempotent methods are never retried automatically.
 
+## Paginating through results
+
+Use the async iterators to walk every cursor page without managing cursors
+manually:
+
+```ts
+// All events for a contract across every page
+for await (const event of client.iterateEvents({ contractId })) {
+  console.log(event.id);
+}
+
+// Cap total items yielded, or break early (stops without further requests)
+for await (const event of client.iterateEvents({ contractId, limit: 100 })) {
+  if (event.ledger > 500) break;
+}
+
+// Single-contract endpoint and contract directory
+for await (const event of client.iterateContractEvents(contractId, { topic: ['transfer'] })) {
+  console.log(event.id);
+}
+
+for await (const contract of client.iterateContracts()) {
+  console.log(contract.contractId);
+}
+```
+
+Pass `{ signal, pageSize }` as the second argument to cancel via an
+`AbortSignal` or control the per-request `limit`.
+
 ## How it is built
 
 The generated types are not committed. `npm run build` here:
