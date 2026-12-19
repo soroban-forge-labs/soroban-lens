@@ -44,6 +44,222 @@ export interface RpcReadClient {
   getEvents(args: GetEventsArgs): Promise<EventBatch>;
 }
 
+/** Protocol version reported by the node, as surfaced on `/status` (#384). */
+export interface ProtocolVersionInfo {
+  protocolVersion: number;
+  networkPassphrase?: string;
+}
+
+/** One ledger entry returned by `getLedgers`. */
+export interface LedgerInfo {
+  sequence: number;
+  hash?: string;
+  closeTime?: number;
+}
+
+export interface GetLedgersArgs {
+  startLedger: number;
+  limit?: number;
+}
+
+export interface LedgersPage {
+  ledgers: LedgerInfo[];
+  latestLedger: number;
+  cursor?: string;
+}
+
+/** Thrown when an RPC response does not match the expected shape (#383). */
+export class RpcResponseShapeError extends Error {
+  readonly provider: string;
+  readonly method: string;
+  readonly field: string;
+
+  constructor(method: string, field: string, expected: string, provider: string) {
+    super(`${method} response: ${field} must be ${expected} (provider ${provider})`);
+    this.name = 'RpcResponseShapeError';
+    this.method = method;
+    this.field = field;
+    this.provider = provider;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function requireNumber(
+  value: unknown,
+  method: string,
+  field: string,
+  provider: string,
+): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new RpcResponseShapeError(method, field, 'a number', provider);
+  }
+  return value;
+}
+
+function requireString(
+  value: unknown,
+  method: string,
+  field: string,
+  provider: string,
+): string {
+  if (typeof value !== 'string') {
+    throw new RpcResponseShapeError(method, field, 'a string', provider);
+  }
+  return value;
+}
+
+function requireStringArray(
+  value: unknown,
+  method: string,
+  field: string,
+  provider: string,
+): string[] {
+  if (!Array.isArray(value) || value.some((v) => typeof v !== 'string')) {
+    throw new RpcResponseShapeError(method, field, 'an array of strings', provider);
+  }
+  return value as string[];
+}
+
+function requireBoolean(
+  value: unknown,
+  method: string,
+  field: string,
+  provider: string,
+): boolean {
+  if (typeof value !== 'boolean') {
+    throw new RpcResponseShapeError(method, field, 'a boolean', provider);
+  }
+  return value;
+}
+
+/** Validate a `getEvents` response before any field is used (#383). */
+export function validateGetEventsResponse(raw: unknown, provider: string): EventBatch {
+  const method = 'getEvents';
+  if (!isRecord(raw)) {
+    throw new RpcResponseShapeError(method, '<root>', 'an object', provider);
+  }
+  if (!Array.isArray(raw.events)) {
+    throw new RpcResponseShapeError(method, 'events', 'an array', provider);
+  }
+  const events: RawEvent[] = raw.events.map((entry, i) => {
+    const prefix = `events[${i}]`;
+    if (!isRecord(entry)) {
+      throw new RpcResponseShapeError(method, prefix, 'an object', provider);
+    }
+    const id = requireString(entry.id, method, `${prefix}.id`, provider);
+    const type = requireString(entry.type, method, `${prefix}.type`, provider);
+    const ledger = requireNumber(entry.ledger, method, `${prefix}.ledger`, provider);
+    const ledgerClosedAt = requireString(
+      entry.ledgerClosedAt,
+      method,
+      `${prefix}.ledgerClosedAt`,
+      provider,
+    );
+    const contractId = requireString(entry.contractId, method, `${prefix}.contractId`, provider);
+    const topic =
+      entry.topic === undefined
+        ? []
+        : requireStringArray(entry.topic, method, `${prefix}.topic`, provider);
+    const value = requireString(entry.value, method, `${prefix}.value`, provider);
+    const txHash = requireString(entry.txHash, method, `${prefix}.txHash`, provider);
+    const transactionIndex = requireNumber(
+      entry.transactionIndex,
+      method,
+      `${prefix}.transactionIndex`,
+      provider,
+    );
+    const operationIndex = requireNumber(
+      entry.operationIndex,
+      method,
+      `${prefix}.operationIndex`,
+      provider,
+    );
+    const inSuccessfulContractCall =
+      entry.inSuccessfulContractCall === undefined
+        ? true
+        : requireBoolean(
+            entry.inSuccessfulContractCall,
+            method,
+            `${prefix}.inSuccessfulContractCall`,
+            provider,
+          );
+    return {
+      id,
+      type,
+      ledger,
+      ledgerClosedAt,
+      contractId,
+      topic,
+      value,
+      txHash,
+      transactionIndex,
+      operationIndex,
+      inSuccessfulContractCall,
+    };
+  });
+  const cursor = requireString(raw.cursor, method, 'cursor', provider);
+  const latestLedger = requireNumber(raw.latestLedger, method, 'latestLedger', provider);
+  const oldestLedger = requireNumber(raw.oldestLedger, method, 'oldestLedger', provider);
+  return { events, cursor, latestLedger, oldestLedger };
+}
+
+/** Validate a `getLatestLedger` response (#383). */
+export function validateGetLatestLedgerResponse(
+  raw: unknown,
+  provider: string,
+): { sequence: number; closeTime?: number } {
+  const method = 'getLatestLedger';
+  if (!isRecord(raw)) {
+    throw new RpcResponseShapeError(method, '<root>', 'an object', provider);
+  }
+  const sequence = requireNumber(raw.sequence, method, 'sequence', provider);
+  const closeTime =
+    raw.closeTime === undefined
+      ? undefined
+      : requireNumber(raw.closeTime, method, 'closeTime', provider);
+  return { sequence, ...(closeTime !== undefined ? { closeTime } : {}) };
+}
+
+/** Validate a `getLedgers` response (#383). */
+export function validateGetLedgersResponse(raw: unknown, provider: string): LedgersPage {
+  const method = 'getLedgers';
+  if (!isRecord(raw)) {
+    throw new RpcResponseShapeError(method, '<root>', 'an object', provider);
+  }
+  if (!Array.isArray(raw.ledgers)) {
+    throw new RpcResponseShapeError(method, 'ledgers', 'an array', provider);
+  }
+  const ledgers: LedgerInfo[] = raw.ledgers.map((entry, i) => {
+    const prefix = `ledgers[${i}]`;
+    if (!isRecord(entry)) {
+      throw new RpcResponseShapeError(method, prefix, 'an object', provider);
+    }
+    const sequence = requireNumber(entry.sequence, method, `${prefix}.sequence`, provider);
+    const hash =
+      entry.hash === undefined
+        ? undefined
+        : requireString(entry.hash, method, `${prefix}.hash`, provider);
+    const closeTime =
+      entry.closeTime === undefined
+        ? undefined
+        : requireNumber(entry.closeTime, method, `${prefix}.closeTime`, provider);
+    return {
+      sequence,
+      ...(hash !== undefined ? { hash } : {}),
+      ...(closeTime !== undefined ? { closeTime } : {}),
+    };
+  });
+  const latestLedger = requireNumber(raw.latestLedger, method, 'latestLedger', provider);
+  const cursor =
+    raw.cursor === undefined
+      ? undefined
+      : requireString(raw.cursor, method, 'cursor', provider);
+  return { ledgers, latestLedger, ...(cursor !== undefined ? { cursor } : {}) };
+}
+
 /**
  * Thin, retrying wrapper over the Soroban RPC `getEvents` / `getHealth` /
  * `getNetwork` / `getLatestLedger` methods.
@@ -71,7 +287,7 @@ export class LensRpcClient {
   }
 
   async #attempt<T>(
-    method: 'getHealth' | 'getLatestLedger' | 'getEvents' | 'getNetwork',
+    method: 'getHealth' | 'getLatestLedger' | 'getEvents' | 'getNetwork' | 'getLedgers',
     call: () => Promise<T>,
   ): Promise<T> {
     const start = performance.now();
@@ -103,8 +319,74 @@ export class LensRpcClient {
   }
 
   async latestLedger(): Promise<number> {
-    const res = await withRetry(() => this.#attempt('getLatestLedger', () => this.#server.getLatestLedger()), this.#retry);
-    return res.sequence;
+    const res = await withRetry(
+      () => this.#attempt('getLatestLedger', () => this.#server.getLatestLedger()),
+      this.#retry,
+    );
+    return validateGetLatestLedgerResponse(res, this.rpcUrl).sequence;
+  }
+
+  /** Fetch a page of ledgers, validated against the expected shape (#383). */
+  async getLedgers(args: GetLedgersArgs): Promise<LedgersPage> {
+    const limit = Math.min(args.limit ?? 200, MAX_PAGE_SIZE);
+    const request = { startLedger: args.startLedger, limit };
+    const raw = await withRetry(
+      () =>
+        this.#attempt('getLedgers', () =>
+          (this.#server as unknown as {
+            _getLedgers?: (req: unknown) => Promise<unknown>;
+          })._getLedgers
+            ? (this.#server as unknown as {
+                _getLedgers: (req: unknown) => Promise<unknown>;
+              })._getLedgers(request)
+            : (this.#server as unknown as {
+                getLedgers: (req: unknown) => Promise<unknown>;
+              }).getLedgers(request),
+        ),
+      this.#retry,
+    );
+    return validateGetLedgersResponse(raw, this.rpcUrl);
+  }
+
+  /**
+   * Protocol version reported by the node (#384).
+   *
+   * `getVersionInfo` is preferred when the node exposes it; otherwise we fall
+   * back to `getNetwork`, which carries the protocol version on most nodes.
+   */
+  async getVersionInfo(): Promise<ProtocolVersionInfo> {
+    const server = this.#server as unknown as {
+      getVersionInfo?: () => Promise<unknown>;
+    };
+    if (typeof server.getVersionInfo === 'function') {
+      const raw = await withRetry(
+        () =>
+          this.#attempt('getNetwork', () =>
+            (server.getVersionInfo as () => Promise<unknown>)(),
+          ),
+        this.#retry,
+      );
+      if (isRecord(raw)) {
+        const version = raw.protocolVersion ?? raw.protocol_version;
+        if (typeof version === 'number' && Number.isFinite(version)) {
+          return { protocolVersion: version };
+        }
+      }
+    }
+    const net = await this.getNetwork();
+    const version = (net as unknown as { protocolVersion?: unknown }).protocolVersion;
+    if (typeof version !== 'number' || !Number.isFinite(version)) {
+      throw new RpcResponseShapeError(
+        'getNetwork',
+        'protocolVersion',
+        'a number',
+        this.rpcUrl,
+      );
+    }
+    return {
+      protocolVersion: version,
+      ...(typeof net.passphrase === 'string' ? { networkPassphrase: net.passphrase } : {}),
+    };
   }
 
   /**
@@ -161,12 +443,7 @@ export class LensRpcClient {
       this.#retry,
     );
 
-    return {
-      events: raw.events.map(toRawEvent),
-      cursor: raw.cursor,
-      latestLedger: raw.latestLedger,
-      oldestLedger: raw.oldestLedger,
-    };
+    return validateGetEventsResponse(raw, this.rpcUrl);
   }
 
   /**
@@ -256,7 +533,7 @@ export function compareRawEvents(a: RawEvent, b: RawEvent): number {
 }
 
 /** Normalise an SDK raw event into our `RawEvent` contract. */
-function toRawEvent(e: rpc.Api.RawEventResponse): RawEvent {
+export function toRawEvent(e: rpc.Api.RawEventResponse): RawEvent {
   return {
     id: e.id,
     type: e.type,

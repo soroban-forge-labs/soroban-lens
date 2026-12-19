@@ -145,6 +145,47 @@ export interface PollerOptions {
    * set is split across more than one RPC filter. Defaults to 4.
    */
   chunkConcurrency?: number;
+  /**
+   * Lag (in ledgers) below which a stream is considered caught up to the tip
+   * and therefore "live" (#381). Defaults to 5.
+   */
+  liveLagThreshold?: number;
+  /**
+   * How often to re-check the node's protocol version via `getVersionInfo` /
+   * `getNetwork` (#384). Defaults to 60000 (one minute).
+   */
+  versionCheckIntervalMs?: number;
+}
+
+/**
+ * Whether a stream is still catching up on historical ledgers or has reached
+ * the network tip (#381).
+ */
+export type StreamMode = 'backfill' | 'live';
+
+/**
+ * Protocol version and network passphrase reported by the RPC node (#384).
+ */
+export interface ProtocolVersionInfo {
+  /** Protocol version reported by `getVersionInfo`, e.g. 23. */
+  protocolVersion: number;
+  /** Network passphrase reported by `getNetwork`. */
+  networkPassphrase: string;
+}
+
+/**
+ * Progress snapshot a poller exposes for `/status` (#382, #384).
+ */
+export interface PollerProgress {
+  /** Last network tip observed by the poller. */
+  lastSeenTip?: number;
+  /**
+   * True when `lastSeenTip` was restored from persisted state and no fresh
+   * tip has been observed since the restart (#382).
+   */
+  lastSeenTipStale?: boolean;
+  /** Most recent protocol version info observed from the node (#384). */
+  protocolVersion?: ProtocolVersionInfo;
 }
 
 /**

@@ -72,6 +72,10 @@ export const DEFAULT_POLL_INTERVAL_MS = 2000;
 export const DEFAULT_MAX_POLL_INTERVAL_MS = 30_000;
 export const DEFAULT_STALLED_THRESHOLD_MS = 60_000;
 export const DEFAULT_CHUNK_CONCURRENCY = 4;
+/** Lag (in ledgers) at or below which a stream is considered live (#381). */
+export const DEFAULT_LIVE_LAG_THRESHOLD = 5;
+/** How often the node's protocol version is re-checked (#384). */
+export const DEFAULT_VERSION_CHECK_INTERVAL_MS = 60_000;
 
 export interface PollerProgress {
   cursor: string;
@@ -87,6 +91,13 @@ export interface PollerProgress {
    * `lagSeconds` then.
    */
   measuredLagSeconds: number | null;
+  /**
+   * True when `latestLedger` came from the persisted last-seen tip rather than
+   * a fresh RPC response (#382).
+   */
+  latestLedgerStale: boolean;
+  /** Protocol version reported by the node, when known (#384). */
+  protocolVersion: number | null;
 }
 
 /**
@@ -151,6 +162,8 @@ export function defaultCursorKey(
 export function contractCursorKey(baseKey: string, contractId: string): string {
   return `${baseKey}:${contractId}`;
 }
+
+type StreamMode = 'backfill' | 'live';
 
 export class EventPoller {
   readonly #client: RpcReadClient;
@@ -273,12 +286,20 @@ export class EventPoller {
         }];
 
     let anyNeedBackfill = false;
+    // The last network tip observed before a restart (#382). Used for lag
+    // until a fresh value arrives from the node.
+    let persistedTip: number | undefined;
     for (const s of streams) {
       const saved = await this.#cursors.load(s.key);
       if (saved) {
         await this.#warnAboutRetentionGap(saved);
         this.#log(`resuming from cursor ${saved.cursor} (ledger ${saved.ledger}) [${s.contractId}]`);
         s.cursor = saved.cursor;
+        if (saved.lastSeenTip !== undefined) {
+          persistedTip = persistedTip === undefined
+            ? saved.lastSeenTip
+            : Math.max(persistedTip, saved.lastSeenTip);
+        }
       } else {
         anyNeedBackfill = true;
       }
@@ -309,6 +330,63 @@ export class EventPoller {
     let latestLedgerUnchangedSince: number | undefined;
     let stallReported = false;
     const endLedger = this.#options.endLedger;
+
+    // Backfill/live mode tracking (#381): log once per transition.
+    const liveLagThreshold = this.#options.liveLagThreshold ?? DEFAULT_LIVE_LAG_THRESHOLD;
+    let streamMode: StreamMode | undefined;
+    const noteMode = (lagLedgers: number): void => {
+      const next: StreamMode = lagLedgers <= liveLagThreshold ? 'live' : 'backfill';
+      if (next === streamMode) return;
+      streamMode = next;
+      if (next === 'live') {
+        this.#log(`stream caught up to tip (lag ${lagLedgers} ledgers), entering live mode`);
+      } else {
+        this.#log(`stream fell behind tip (lag ${lagLedgers} ledgers), entering backfill mode`);
+      }
+      this.#metrics?.streamModeChanged(next);
+    };
+
+    // Protocol version tracking (#384).
+    const versionCheckIntervalMs =
+      this.#options.versionCheckIntervalMs ?? DEFAULT_VERSION_CHECK_INTERVAL_MS;
+    let protocolVersion: number | null = null;
+    let lastVersionCheckAt: number | undefined;
+    const checkProtocolVersion = async (force: boolean): Promise<void> => {
+      const now = this.#now();
+      if (!force && lastVersionCheckAt !== undefined && now - lastVersionCheckAt < versionCheckIntervalMs) {
+        return;
+      }
+      lastVersionCheckAt = now;
+      try {
+        const info = await this.#client.getVersionInfo();
+        const version = info.protocol;
+        if (protocolVersion === null) {
+          protocolVersion = version;
+          this.#metrics?.setProtocolVersion(version);
+          return;
+        }
+        if (version !== protocolVersion) {
+          const previous = protocolVersion;
+          protocolVersion = version;
+          this.#log(
+            `network protocol version changed from ${previous} to ${version}; ` +
+              'event formats may have changed, check decoding.',
+          );
+          this.#metrics?.setProtocolVersion(version);
+        }
+      } catch (error) {
+        this.#log(
+          `could not read the node's protocol version: ` +
+            `${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    };
+    await checkProtocolVersion(true);
+
+    // Until the first poll completes, lag is computed from the persisted tip
+    // and flagged stale (#382).
+    let latestLedgerStale = persistedTip !== undefined;
+    if (persistedTip !== undefined) this.#metrics?.setLastSeenTip(persistedTip, true);
 
     while (!this.#signal?.aborted) {
       // A bounded stream that already saw its short page is done: it is not
@@ -378,6 +456,14 @@ export class EventPoller {
       allEvents.sort(compareRawEvents);
       if (oldestLedger === Number.POSITIVE_INFINITY) oldestLedger = 0;
 
+      // A fresh tip arrived: the persisted value is no longer stale (#382).
+      if (latestLedgerStale) {
+        latestLedgerStale = false;
+        this.#metrics?.setLastSeenTip(latestLedger, false);
+      }
+
+      await checkProtocolVersion(false);
+
       const now = this.#now();
       if (observedLatestLedger === undefined || latestLedger !== observedLatestLedger) {
         observedLatestLedger = latestLedger;
@@ -419,6 +505,9 @@ export class EventPoller {
       // streams count because their last page was short by definition.
       const reachedEndLedger = endLedger !== undefined && streams.every((s) => s.done);
 
+      const progressLedger = lastLedger || latestLedger;
+      noteMode(Math.max(0, latestLedger - progressLedger));
+
       if (fresh.length > 0) {
         const firstCursor = results[0]?.batch.cursor ?? '';
         yield {
@@ -433,6 +522,8 @@ export class EventPoller {
             caughtUp,
             reachedEndLedger,
             ...ingestionLag(lastLedger, latestLedger, allEvents.at(-1)?.ledgerClosedAt, this.#now()),
+            latestLedgerStale: false,
+            protocolVersion,
           },
         };
       }
@@ -443,6 +534,7 @@ export class EventPoller {
           ledger: r.batch.events.at(-1)?.ledger ?? r.batch.latestLedger,
           updatedAt: new Date().toISOString(),
           retention: { latestLedger: r.batch.latestLedger, oldestLedger: r.batch.oldestLedger },
+          lastSeenTip: r.batch.latestLedger,
         });
         r.stream.cursor = r.batch.cursor;
         r.stream.startLedger = undefined;
@@ -453,12 +545,11 @@ export class EventPoller {
         for (const e of fresh) perContract.set(e.contractId, (perContract.get(e.contractId) ?? 0) + 1);
         for (const [id, n] of perContract) this.#metrics.eventsIngested(n, id);
       }
-      this.#metrics?.progress(lastLedger || latestLedger, latestLedger);
+      this.#metrics?.progress(progressLedger, latestLedger);
 
       // Every completed poll reports, even when it yielded nothing: a quiet
       // contract must still look alive to whoever watches the heartbeat (#207).
       if (this.#onPoll) {
-        const progressLedger = lastLedger || latestLedger;
         const report: PollerPollProgress = {
           cursor: results[0]?.batch.cursor ?? '',
           ledger: progressLedger,
@@ -466,6 +557,8 @@ export class EventPoller {
           caughtUp,
           reachedEndLedger,
           ...ingestionLag(progressLedger, latestLedger, allEvents.at(-1)?.ledgerClosedAt, this.#now()),
+          latestLedgerStale: false,
+          protocolVersion,
           cursorKey: this.#key,
           contractId: streams.length === 1 ? streams[0]!.contractId : '*',
           eventCount: fresh.length,

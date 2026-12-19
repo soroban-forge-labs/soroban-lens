@@ -28,8 +28,17 @@ export {
   APPROX_LEDGER_SECONDS,
   DEFAULT_POLL_INTERVAL_MS,
   DEFAULT_MAX_POLL_INTERVAL_MS,
+  DEFAULT_LIVE_LAG_THRESHOLD_LEDGERS,
+  DEFAULT_PROTOCOL_CHECK_INTERVAL_MS,
 } from './poller.js';
-export type { PollerDeps, PollerProgress } from './poller.js';
+export type {
+  PollerDeps,
+  PollerProgress,
+  StreamMode,
+  ProtocolVersionInfo,
+  LagStatus,
+  StreamStatus,
+} from './poller.js';
 
 export {
   measureClockSkew,
