@@ -359,4 +359,23 @@ export const POSTGRES_MIGRATIONS: PostgresMigration[] = [
       DROP TABLE IF EXISTS insert_batches;
     `,
   },
+  {
+    version: 15,
+    name: 'typed-decimal-values',
+    up: `
+      ALTER TABLE typed_event_fields ADD COLUMN decimal_value NUMERIC(39, 0);
+      UPDATE typed_event_fields
+         SET decimal_value = text_value::NUMERIC
+       WHERE lower(field_type) IN ('i8', 'u8', 'i32', 'u32', 'i64', 'u64', 'i128', 'u128', 'i256', 'u256', 'timepoint', 'duration')
+         AND text_value ~ '^-?(0|[1-9][0-9]*)$'
+         AND length(ltrim(text_value, '-')) <= 39;
+      CREATE INDEX idx_typed_event_fields_decimal
+        ON typed_event_fields (field_name, decimal_value, event_id)
+        WHERE decimal_value IS NOT NULL;
+    `,
+    down: `
+      DROP INDEX IF EXISTS idx_typed_event_fields_decimal;
+      ALTER TABLE typed_event_fields DROP COLUMN decimal_value;
+    `,
+  },
 ];

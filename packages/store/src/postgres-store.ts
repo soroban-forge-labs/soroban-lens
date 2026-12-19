@@ -376,9 +376,9 @@ export class PostgresEventStore implements EventStore {
             }
             for (const field of decodeTypedFields(decoder ?? null, e)) {
               await db.query(
-                `INSERT INTO typed_event_fields (event_id, field_name, field_type, text_value, numeric_value)
-                 VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`,
-                [e.id, field.name, field.type, field.textValue, field.numericValue],
+                `INSERT INTO typed_event_fields (event_id, field_name, field_type, text_value, numeric_value, decimal_value)
+                 VALUES ($1, $2, $3, $4, $5, $6::NUMERIC) ON CONFLICT DO NOTHING`,
+                [e.id, field.name, field.type, field.textValue, field.numericValue, field.decimalValue],
               );
             }
           }
@@ -927,9 +927,9 @@ export class PostgresEventStore implements EventStore {
         const event = rowToEvent(row);
         for (const field of decodeTypedFields(decoder, event)) {
           await db.query(
-            `INSERT INTO typed_event_fields (event_id, field_name, field_type, text_value, numeric_value)
-             VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`,
-            [event.id, field.name, field.type, field.textValue, field.numericValue],
+            `INSERT INTO typed_event_fields (event_id, field_name, field_type, text_value, numeric_value, decimal_value)
+             VALUES ($1, $2, $3, $4, $5, $6::NUMERIC) ON CONFLICT DO NOTHING`,
+            [event.id, field.name, field.type, field.textValue, field.numericValue, field.decimalValue],
           );
         }
       }
@@ -1668,7 +1668,7 @@ function buildWhere(query: EventQuery): { clause: string; values: unknown[] } {
       ['<', query.typedLt],
       ['<=', query.typedLte],
     ] as const) {
-      if (value !== undefined) parts.push(`numeric_value ${operator} ${param(value)}::BIGINT`);
+      if (value !== undefined) parts.push(`decimal_value ${operator} ${param(value)}::NUMERIC`);
     }
     conditions.push(`id IN (SELECT event_id FROM typed_event_fields WHERE ${parts.join(' AND ')})`);
   }

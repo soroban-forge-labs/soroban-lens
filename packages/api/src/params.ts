@@ -13,8 +13,9 @@ const ADDRESS_POSITION = /^(topic(0|[1-9][0-9]{0,2})|value)$/;
 /** A lower-cased ScVal arm name, as `DecodedValue.type` reports it. */
 const SCVAL_TYPE = /^[a-z][A-Za-z0-9]{0,31}$/;
 const TYPED_INTEGER = /^-?(?:0|[1-9]\d*)$/;
-const MIN_TYPED_INTEGER = -(1n << 63n);
-const MAX_TYPED_INTEGER = (1n << 63n) - 1n;
+/** #397: range bounds cover the whole i128 and u128 range. */
+const MIN_TYPED_INTEGER = -(1n << 127n);
+const MAX_TYPED_INTEGER = (1n << 128n) - 1n;
 
 export function assertAddress(value: string): string {
   if (!ADDRESS.test(value) || (value.startsWith('M') && !isValidMuxedAddress(value))) {
@@ -268,7 +269,7 @@ function typedIntegerParam(params: URLSearchParams, name: string): string | unde
   }
   const value = BigInt(raw);
   if (value < MIN_TYPED_INTEGER || value > MAX_TYPED_INTEGER) {
-    throw ApiError.badRequest(`"${name}" must fit a signed 64-bit integer.`, name);
+    throw ApiError.badRequest(`"${name}" must fit a 128-bit integer (i128 or u128).`, name);
   }
   return value.toString();
 }

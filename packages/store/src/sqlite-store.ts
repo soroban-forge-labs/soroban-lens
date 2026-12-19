@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { decodeEvent, topicKey, topicType, extractAddresses, parseMuxedAddress, transferToMuxedId } from './decode.js';
-import { decodeTypedFields, decoderFromRecord, validateTypedFieldQuery } from './typed-fields.js';
+import { decodeTypedFields, decoderFromRecord, encodeSortableDecimal, validateTypedFieldQuery } from './typed-fields.js';
 import { encodeXdrColumn, decompressXdrColumn } from './xdr-compression.js';
 import {
   ROLLUP_DAY_SECONDS,
@@ -422,6 +422,7 @@ export class SqliteEventStore implements EventStore {
                 field.type,
                 field.textValue,
                 field.numericValue,
+                field.decimalValue === null ? null : encodeSortableDecimal(BigInt(field.decimalValue)),
               );
             }
           }
@@ -1051,6 +1052,7 @@ export class SqliteEventStore implements EventStore {
                 field.type,
                 field.textValue,
                 field.numericValue,
+                field.decimalValue === null ? null : encodeSortableDecimal(BigInt(field.decimalValue)),
               );
             }
           }
@@ -1854,7 +1856,7 @@ function buildStatements(db: DatabaseSync): Statements {
       'INSERT OR IGNORE INTO event_topics (event_id, position, topic, type) VALUES (?, ?, ?, ?)',
     ),
     insertTypedField: db.prepare(
-      'INSERT OR IGNORE INTO typed_event_fields (event_id, field_name, field_type, text_value, numeric_value) VALUES (?, ?, ?, ?, ?)',
+      'INSERT OR IGNORE INTO typed_event_fields (event_id, field_name, field_type, text_value, numeric_value, decimal_value) VALUES (?, ?, ?, ?, ?, ?)',
     ),
   };
 }
@@ -2040,8 +2042,10 @@ function buildWhere(query: EventQuery): { clause: string; values: SqlParam[] } {
       ['<=', query.typedLte],
     ] as const) {
       if (value !== undefined) {
-        parts.push(`numeric_value ${operator} CAST(? AS INTEGER)`);
-        values.push(value);
+        // #397: compared on the exact, sortable decimal text, so i128/u128
+        // bounds work at full width (validated in validateTypedFieldQuery).
+        parts.push(`decimal_value ${operator} ?`);
+        values.push(encodeSortableDecimal(BigInt(value)));
       }
     }
     conditions.push(`id IN (SELECT event_id FROM typed_event_fields WHERE ${parts.join(' AND ')})`);

@@ -1590,7 +1590,7 @@
       "TypedGt": {
         "name": "typedGt",
         "in": "query",
-        "description": "Exclusive lower bound for an integer typed field, within signed 64-bit range.",
+        "description": "Exclusive lower bound for an integer typed field, anywhere in the i128/u128 range (-2^127 to 2^128 - 1), compared as an exact decimal.",
         "schema": {
           "type": "string",
           "pattern": "^-?(0|[1-9][0-9]*)$"
@@ -1599,7 +1599,7 @@
       "TypedGte": {
         "name": "typedGte",
         "in": "query",
-        "description": "Inclusive lower bound for an integer typed field, within signed 64-bit range.",
+        "description": "Inclusive lower bound for an integer typed field, anywhere in the i128/u128 range (-2^127 to 2^128 - 1), compared as an exact decimal.",
         "schema": {
           "type": "string",
           "pattern": "^-?(0|[1-9][0-9]*)$"
@@ -1608,7 +1608,7 @@
       "TypedLt": {
         "name": "typedLt",
         "in": "query",
-        "description": "Exclusive upper bound for an integer typed field, within signed 64-bit range.",
+        "description": "Exclusive upper bound for an integer typed field, anywhere in the i128/u128 range (-2^127 to 2^128 - 1), compared as an exact decimal.",
         "schema": {
           "type": "string",
           "pattern": "^-?(0|[1-9][0-9]*)$"
@@ -1617,7 +1617,7 @@
       "TypedLte": {
         "name": "typedLte",
         "in": "query",
-        "description": "Inclusive upper bound for an integer typed field, within signed 64-bit range.",
+        "description": "Inclusive upper bound for an integer typed field, anywhere in the i128/u128 range (-2^127 to 2^128 - 1), compared as an exact decimal.",
         "schema": {
           "type": "string",
           "pattern": "^-?(0|[1-9][0-9]*)$"

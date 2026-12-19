@@ -176,6 +176,19 @@ test('typed field filters support exact equality and numeric ranges', async () =
 
     const invalid = await get(`/events?typedField=amount&typedGte=1.5`);
     assert.equal(invalid.res.status, 400);
+
+    // #397: bounds cover the whole i128/u128 range and are compared exactly.
+    const huge = await get(`/contracts/${SAC}/events?typedField=amount&typedGt=${2n ** 100n}&limit=1000`);
+    assert.equal(huge.res.status, 200);
+    assert.equal(huge.body.events.length, 0);
+    const u128Max = await get(`/contracts/${SAC}/events?typedField=amount&typedLte=${2n ** 128n - 1n}&limit=1000`);
+    assert.equal(u128Max.res.status, 200);
+    assert.ok(u128Max.body.events.length > 0);
+    for (const bad of [`${2n ** 128n}`, `${-(2n ** 127n) - 1n}`]) {
+      const tooWide = await get(`/events?typedField=amount&typedGt=${bad}`);
+      assert.equal(tooWide.res.status, 400);
+      assert.match(JSON.stringify(tooWide.body), /128-bit/);
+    }
   }, { typedFieldIndex: true });
 });
 

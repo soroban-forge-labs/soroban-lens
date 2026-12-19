@@ -134,8 +134,42 @@ primary instead of `pg_dump`.
 
 ## Moving data from SQLite
 
-If you already have a SQLite database, export it with the CLI and import into
-Postgres. The export is the portable form of the `events` and `stream_state`
+### `lens store copy` (recommended)
+
+```sh
+lens store copy --from sqlite:./data/lens.db --to postgres:postgres://lens:lens@localhost:5432/lens
+```
+
+What it copies, in this order:
+
+1. **Contract specs**, so a target with `LENS_TYPED_FIELD_INDEX=1` indexes
+   typed fields as rows arrive.
+2. **Events**, in event-id order, in batches (`--batch-size`, default 500, max
+   1000). Each batch is one target transaction.
+3. **Stream cursors** (`stream_state`), copied last, so an indexer pointed at
+   Postgres resumes where the SQLite indexer stopped.
+
+The target is migrated first. Labels are not in the database: they live in the
+labels file (`LENS_CONTRACT_LABELS`) and carry over unchanged when you point the new
+deployment at the same file.
+
+**Resuming.** After every batch the copy saves a checkpoint in the target's
+`stream_state` under `copy:<source>`. If it fails part-way (network, disk,
+Ctrl-C), run the same command again: it resumes after the last committed batch.
+Every write is idempotent on the event id, so a batch that was written but not
+checkpointed is harmlessly skipped. You can delete the `copy:` row afterwards;
+indexers ignore it.
+
+**Verification.** Unless you pass `--skip-verify`, the command recounts both
+sides and compares a SHA-256 over every event's raw XDR in id order. It exits 1
+on any mismatch. Stop the indexer writing to SQLite before copying, or the
+counts will differ by whatever arrived in the meantime. Expect the verify pass
+to take about as long as reading the database once.
+
+### Export and import
+
+If you already have a SQLite database, you can also export it with the CLI and
+import it into Postgres. The export is the portable form of the `events` and `stream_state`
 tables.
 
 ```sh

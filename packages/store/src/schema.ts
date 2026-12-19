@@ -462,6 +462,34 @@ export const MIGRATIONS: Migration[] = [
       DROP TABLE IF EXISTS insert_batches;
     `,
   },
+  {
+    version: 15,
+    name: 'typed-decimal-values',
+    up: `
+      -- #396: exact i128/u128 (any integer up to 39 digits) as zero-padded
+      -- sortable text: '1' + 39 digits for v >= 0, '0' + the nine's complement
+      -- of |v| for v < 0. String order is numeric order, so one index serves
+      -- range filters at full width. Mirrors encodeSortableDecimal().
+      ALTER TABLE typed_event_fields ADD COLUMN decimal_value TEXT;
+      UPDATE typed_event_fields
+         SET decimal_value = CASE
+               WHEN substr(text_value, 1, 1) = '-'
+                 THEN '0' || replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(substr('000000000000000000000000000000000000000' || substr(text_value, 2), -39, 39), '0', 'a'), '1', 'b'), '2', 'c'), '3', 'd'), '4', 'e'), '5', 'f'), '6', 'g'), '7', 'h'), '8', 'i'), '9', 'j'), 'a', '9'), 'b', '8'), 'c', '7'), 'd', '6'), 'e', '5'), 'f', '4'), 'g', '3'), 'h', '2'), 'i', '1'), 'j', '0')
+               ELSE '1' || substr('000000000000000000000000000000000000000' || text_value, -39, 39)
+             END
+       WHERE lower(field_type) IN ('i8', 'u8', 'i32', 'u32', 'i64', 'u64', 'i128', 'u128', 'i256', 'u256', 'timepoint', 'duration')
+         AND text_value <> '' AND text_value <> '-'
+         AND (CASE WHEN substr(text_value, 1, 1) = '-' THEN substr(text_value, 2) ELSE text_value END) NOT GLOB '*[^0-9]*'
+         AND length(CASE WHEN substr(text_value, 1, 1) = '-' THEN substr(text_value, 2) ELSE text_value END) <= 39;
+      CREATE INDEX idx_typed_event_fields_decimal
+        ON typed_event_fields (field_name, decimal_value, event_id)
+        WHERE decimal_value IS NOT NULL;
+    `,
+    down: `
+      DROP INDEX IF EXISTS idx_typed_event_fields_decimal;
+      ALTER TABLE typed_event_fields DROP COLUMN decimal_value;
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION: number = MIGRATIONS.reduce(
