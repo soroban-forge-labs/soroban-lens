@@ -86,6 +86,10 @@ export type {
 } from './analytics.js';
 export { runEventStoreSuite } from './testing.js';
 export { copyStore, digestStore, DEFAULT_COPY_BATCH_SIZE, COPY_CHECKPOINT_PREFIX } from './copy.js';
+export { archiveAndPrune, importArchive, listArchiveFiles, archiveFileFor } from './archive.js';
+export type { ArchiveResult, ArchiveOptions } from './archive.js';
+export { exportParquet, ParquetWriter, PARQUET_EVENT_COLUMNS, typedColumnName } from './parquet.js';
+export type { ParquetColumn, ParquetColumnKind, ParquetValue, ParquetExportOptions } from './parquet.js';
 export type { CopyStoreOptions, CopyStoreResult, StoreDigest } from './copy.js';
 export {
   encodeSortableDecimal,

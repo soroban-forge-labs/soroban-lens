@@ -199,6 +199,11 @@ export interface EventQuery {
   sortTypedField?: string | undefined;
   /** Compare `sortTypedField` as a 64-bit integer (default) or as text. */
   sortTypedAs?: 'numeric' | 'text' | undefined;
+  /**
+   * Include hidden contracts (#389) when no contract is named. A query that
+   * names a contract with `contractId` / `contractIds` always sees it.
+   */
+  includeHidden?: boolean | undefined;
   /** Restrict to successful contract calls. Omitted means "both". */
   successfulOnly?: boolean | undefined;
   /** 1..1000. Defaults to 50. */

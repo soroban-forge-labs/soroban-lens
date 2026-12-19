@@ -360,6 +360,18 @@ export class PooledSqliteEventStore implements EventStore {
     return this.#writer.rebuildDailyRollup();
   }
 
+  async hideContract(contractId: string): Promise<boolean> {
+    return this.#writer.hideContract(contractId);
+  }
+
+  async unhideContract(contractId: string): Promise<boolean> {
+    return this.#writer.unhideContract(contractId);
+  }
+
+  async listHiddenContracts(): Promise<{ contractId: string; hiddenAt: string }[]> {
+    return this.#read('listHiddenContracts', []);
+  }
+
   /** Writes: `VACUUM INTO` a temp file, then reads it back through a second connection. */
   async exportSnapshot(destPath: string, filter?: EventQuery): Promise<number> {
     return this.#writer.exportSnapshot(destPath, filter);

@@ -683,6 +683,7 @@ export class SqliteEventStore implements EventStore {
                 last_ledger,
                 last_seen_at
          FROM contract_summaries
+         WHERE contract_id NOT IN (SELECT contract_id FROM hidden_contracts)
          ORDER BY last_ledger DESC
          LIMIT ?`,
       )
@@ -729,7 +730,8 @@ export class SqliteEventStore implements EventStore {
          )
          SELECT contract_id, event_count, first_ledger, last_ledger, last_seen_at
            FROM snapshot_summaries
-         ${c ? 'WHERE last_ledger < ? OR (last_ledger = ? AND contract_id > ?)' : ''}
+          WHERE contract_id NOT IN (SELECT contract_id FROM hidden_contracts)
+         ${c ? 'AND (last_ledger < ? OR (last_ledger = ? AND contract_id > ?))' : ''}
          ORDER BY last_ledger DESC, contract_id ASC
          LIMIT ?`,
       )
@@ -861,6 +863,8 @@ export class SqliteEventStore implements EventStore {
       if (filter.contractIds.length === 0) return [];
       conditions.push(`contract_id IN (${filter.contractIds.map(() => '?').join(', ')})`);
       values.push(...filter.contractIds);
+    } else {
+      conditions.push('contract_id NOT IN (SELECT contract_id FROM hidden_contracts)');
     }
     if (filter.topic !== null) {
       conditions.push('topic = ?');
@@ -914,6 +918,32 @@ export class SqliteEventStore implements EventStore {
     const page = (hasMore ? rows.slice(0, limit) : rows).map((r) => ({ value: r.value, count: Number(r.count) }));
     const last = page.at(-1);
     return { values: page, nextCursor: hasMore && last ? encodeValuesCursor(last.count, last.value) : null };
+  }
+
+  /** #389: hide a contract from lists and default queries. Its rows are kept. Returns false if already hidden. */
+  async hideContract(contractId: string): Promise<boolean> {
+    this.#ensureWritable('hideContract');
+    if (!contractId) throw new RangeError('contractId is required');
+    const result = this.#db
+      .prepare('INSERT OR IGNORE INTO hidden_contracts (contract_id, hidden_at) VALUES (?, ?)')
+      .run(contractId, new Date(this.#now()).toISOString());
+    this.#countCache.clear();
+    return Number(result.changes) > 0;
+  }
+
+  /** #389: undo hideContract. Returns false if it was not hidden. */
+  async unhideContract(contractId: string): Promise<boolean> {
+    this.#ensureWritable('unhideContract');
+    const result = this.#db.prepare('DELETE FROM hidden_contracts WHERE contract_id = ?').run(contractId);
+    this.#countCache.clear();
+    return Number(result.changes) > 0;
+  }
+
+  async listHiddenContracts(): Promise<{ contractId: string; hiddenAt: string }[]> {
+    const rows = this.#db
+      .prepare('SELECT contract_id, hidden_at FROM hidden_contracts ORDER BY contract_id')
+      .all() as { contract_id: string; hidden_at: string }[];
+    return rows.map((r) => ({ contractId: r.contract_id, hiddenAt: r.hidden_at }));
   }
 
   /** #400: the rollup rows, optionally for one contract, oldest day first. */
@@ -1689,7 +1719,7 @@ export class SqliteEventStore implements EventStore {
       // #155: a subset export reuses the queryEvents WHERE builder verbatim —
       // the snapshot has the same schema, so a filter means exactly the same
       // thing here as it does on a live query.
-      const { clause, values } = filter ? buildWhere(filter) : { clause: '', values: [] as SqlParam[] };
+      const { clause, values } = filter ? buildWhere({ ...filter, includeHidden: true }) : { clause: '', values: [] as SqlParam[] };
       const rows = snapshot
         .prepare(`SELECT * FROM events ${clause} ORDER BY id ASC`)
         .all(...values) as unknown as EventRow[];
@@ -1946,6 +1976,10 @@ function buildWhere(query: EventQuery): { clause: string; values: SqlParam[] } {
       conditions.push(`contract_id IN (${query.contractIds.map(() => '?').join(', ')})`);
       values.push(...query.contractIds);
     }
+  }
+  // #389: hidden contracts drop out of every query that does not name them.
+  if (query.contractId === undefined && query.contractIds === undefined && query.includeHidden !== true) {
+    conditions.push('contract_id NOT IN (SELECT contract_id FROM hidden_contracts)');
   }
   if (query.type !== undefined) {
     conditions.push('type = ?');
