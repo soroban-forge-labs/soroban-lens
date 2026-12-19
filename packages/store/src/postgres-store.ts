@@ -664,7 +664,7 @@ export class PostgresEventStore implements EventStore {
        WHERE e.contract_id = $1 AND e.topic0 = $2 AND f.field_name = $3
        GROUP BY f.text_value
        ${having}
-       ORDER BY count DESC, value COLLATE "C" ASC
+       ORDER BY count DESC, f.text_value COLLATE "C" ASC
        LIMIT $${values.length}`,
       values,
     );
@@ -839,7 +839,7 @@ export class PostgresEventStore implements EventStore {
        FROM events
        WHERE contract_id = $1 AND ${column} IS NOT NULL
        GROUP BY ${column}
-       ORDER BY count DESC, topic COLLATE "C" ASC
+       ORDER BY count DESC, ${column} COLLATE "C" ASC
        LIMIT $2`,
       [contractId, normaliseLimit(limit)],
     );
@@ -1058,7 +1058,7 @@ export class PostgresEventStore implements EventStore {
       conditions.push(`contract_id = ${placeholder(resolved.contractId)}`);
     }
     if (resolved.beforeLedger !== undefined) {
-      conditions.push(`ledger < ${placeholder(resolved.beforeLedger)}`);
+      conditions.push(`ledger < ${placeholder(resolved.beforeLedger)}::BIGINT`);
     }
     if (resolved.beforeClosedAtUnix !== undefined) {
       conditions.push(`closed_at_unix < ${placeholder(resolved.beforeClosedAtUnix)}`);

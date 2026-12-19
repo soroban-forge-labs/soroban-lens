@@ -306,8 +306,12 @@ export const POSTGRES_MIGRATIONS: PostgresMigration[] = [
          WHERE contract_id = c AND topic = t AND day = d;
         DELETE FROM event_daily_counts
          WHERE contract_id = c AND topic = t AND day = d AND event_count <= 0;
+        -- AFTER ROW triggers of a multi-row DELETE fire once the whole statement
+        -- is done, so the group can already be empty here while event_count has
+        -- not reached 0 yet; keep the old bounds then (the row goes at 0).
         UPDATE event_daily_counts r SET
-            first_ledger = s.first_ledger, last_ledger = s.last_ledger
+            first_ledger = COALESCE(s.first_ledger, r.first_ledger),
+            last_ledger = COALESCE(s.last_ledger, r.last_ledger)
           FROM (SELECT MIN(ledger) AS first_ledger, MAX(ledger) AS last_ledger FROM events
                  WHERE contract_id = c AND COALESCE(topic0, '') = t AND closed_at_unix / 86400 = d) s
          WHERE r.contract_id = c AND r.topic = t AND r.day = d

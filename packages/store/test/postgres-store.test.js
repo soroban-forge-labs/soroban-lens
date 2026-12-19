@@ -136,7 +136,7 @@ test('listTypedFieldValues groups one field for one contract and event name, cap
   assert.deepEqual(first, { values: [{ value: 'GA', count: 3 }], nextCursor: null });
   const select = pool.calls.at(-1);
   assert.match(select.text, /WHERE e\.contract_id = \$1 AND e\.topic0 = \$2 AND f\.field_name = \$3/);
-  assert.match(select.text, /ORDER BY count DESC, value COLLATE "C" ASC/);
+  assert.match(select.text, /ORDER BY count DESC, f\.text_value COLLATE "C" ASC/);
   assert.deepEqual(select.values, ['CABC', 'transfer', 'to', 101], 'the limit is capped at 100');
 
   const cursor = Buffer.from(JSON.stringify([3, 'GA'])).toString('base64url');
