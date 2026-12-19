@@ -68,6 +68,12 @@ export interface LensConfig {
   /** How often the indexer checks the size target, in milliseconds. `LENS_PRIUN_INTERVAL_MS`. */
   pruneIntervalMs: number;
   /**
+   * Shard assignment for this indexer process (#365), from `--shard N/M` /
+   * `LENS_SHARD`. When set, only streams whose stable hash mod `count` equals
+   * `index` are handled. Undefined means this process handles every stream.
+   */
+  shard: { index: number; count: number } | undefined;
+  /**
    * Where each resolved key came from — `flag`, `env`, `file`, or `default`.
    * Populated by `resolveConfig` so `lens config` can show the winning source
    * per key (#215).
@@ -108,6 +114,7 @@ export interface ConfigOverrides {
   retryMaxDelay?: number | undefined;
   maxDbSize?: number | undefined;
   pruneInterval?: number | undefined;
+  shard?: string | undefined;
 }
 
 /**
@@ -140,6 +147,7 @@ export interface LensConfigFile {
   clockSkewThresholdSeconds?: number;
   maxDbSizeBytes?: number;
   pruneIntervalMs?: number;
+  shard?: string;
 }
 
 /** Default config file name, looked up in the current working directory. */
@@ -230,6 +238,7 @@ const CONFIG_FILE_KEYS: Record<keyof LensConfigFile, 'string' | 'number' | 'bool
   clockSkewThresholdSeconds: 'number',
   maxDbSizeBytes: 'number',
   pruneIntervalMs: 'number',
+  shard: 'string',
 };
 
 /**
@@ -472,6 +481,15 @@ export function resolveConfig(
       file.pruneIntervalMs,
       60_000,
     ),
+    shard: parseShard(
+      pick(
+        'shard',
+        overrides.shard,
+        env.LENS_SHARD,
+        file.shard,
+        undefined as string | undefined,
+      ),
+    ),
     sources,
     configFile,
   };
@@ -489,6 +507,33 @@ function pageSizeBounds(
 ): { min: number; max: number } | undefined {
   if (min === undefined && max === undefined) return undefined;
   return { min: min ?? Math.min(pageSize, max ?? pageSize), max: max ?? Math.max(pageSize, min ?? pageSize) };
+}
+
+/**
+ * Parse a `--shard N/M` value into a zero-based shard index and a shard count.
+ * Returns undefined when the value is absent or empty. Throws a descriptive
+ * error for malformed values, non-integers, `M < 1`, or `N >= M`.
+ */
+export function parseShard(value: string | undefined): { index: number; count: number } | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  if (trimmed === '') return undefined;
+  const match = /^(-?\d+)\s*\/\s*(-?\d+)$/.exec(trimmed);
+  if (match === null) {
+    throw new Error(`invalid shard "${value}": expected N/M (e.g. 0/4)`);
+  }
+  const index = Number(match[1]);
+  const count = Number(match[2]);
+  if (!Number.isInteger(index) || !Number.isInteger(count)) {
+    throw new Error(`invalid shard "${value}": N and M must be integers`);
+  }
+  if (count < 1) {
+    throw new Error(`invalid shard "${value}": M must be at least 1`);
+  }
+  if (index < 0 || index >= count) {
+    throw new Error(`invalid shard "${value}": N must be between 0 and ${count - 1}`);
+  }
+  return { index, count };
 }
 
 export function splitList(value: string | undefined): string[] {
@@ -554,6 +599,9 @@ export function describeConfig(config: LensConfig): { text: string } {
     let rendered: string;
     if (key === 'rpcHeaders') {
       rendered = redactHeaders(value as Record<string, string>);
+    } else if (key === 'shard') {
+      const shard = value as { index: number; count: number } | undefined;
+      rendered = shard === undefined ? 'none' : `${shard.index}/${shard.count}`;
     } else if (Array.isArray(value)) {
       rendered = value.length === 0 ? '[]' : value.join(', ');
     } else if (value !== null && typeof value === 'object') {

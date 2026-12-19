@@ -20,6 +20,7 @@ import {
   parseEndLedger,
   validateEndLedgerRange,
 } from './topics.js';
+import { parseShard, shardFor, filterByShard } from './shard.js';
 
 /** Parse repeated `--rpc-header 'Name: value'` flags and LENS_RPC_HEADERS. */
 function parseHeaders(flags: string[] | undefined, env: string | undefined): Record<string, string> {
@@ -106,6 +107,9 @@ Options:
       --max-events <n>     Exit after emitting this many events.
       --metrics-port <n>   Enable /metrics (typically 9090; disabled by default).
       --metrics-host <ip>  Bind address (default: 127.0.0.1).
+      --shard <N/M>        Only watch contracts whose stable hash mod M equals N
+                           (0 <= N < M). Run M processes with N=0..M-1 to spread
+                           decoding across cores.
   -h, --help               Show this help.
 
 Environment:
@@ -149,6 +153,7 @@ async function main(argv: string[]): Promise<number> {
       'max-events': { type: 'string' },
       'metrics-port': { type: 'string' },
       'metrics-host': { type: 'string' },
+      shard: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
     allowPositionals: false,
@@ -217,6 +222,24 @@ async function main(argv: string[]): Promise<number> {
     process.stderr.write('error: at least one --contract is required\n');
     process.stderr.write(`${USAGE}\n`);
     return 2;
+  }
+
+  // Shard assignment: keep only contracts whose stable hash mod M equals N.
+  let shard: { index: number; count: number } | undefined;
+  if (values.shard !== undefined) {
+    try {
+      shard = parseShard(values.shard);
+    } catch (error) {
+      process.stderr.write(`error: ${error instanceof Error ? error.message : String(error)}\n`);
+      return 2;
+    }
+    contractIds = filterByShard(contractIds, shard);
+    if (contractIds.length === 0) {
+      process.stderr.write(
+        `[ingest] shard ${shard.index}/${shard.count}: no contracts assigned; exiting\n`,
+      );
+      return 0;
+    }
   }
 
   const network = resolveNetwork(
@@ -321,6 +344,7 @@ async function main(argv: string[]): Promise<number> {
       // Names only. A header value is a provider API key and must never reach
       // a log, a terminal scrollback or a bug report.
       (Object.keys(headers).length > 0 ? ` headers=${redactHeaders(headers)}` : '') +
+      (shard !== undefined ? ` shard=${shard.index}/${shard.count}` : '') +
       '\n',
   );
 

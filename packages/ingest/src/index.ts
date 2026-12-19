@@ -84,3 +84,12 @@ export { encodeTopicSegment, parseTopicFilters, TopicFlagError, TOPIC_PREFIXES, 
 export { RecordedRpcClient } from './recorded-client.js';
 export { RpcRecorder } from './recorder.js';
 export type { RecordingFixture, RecordedExchange, RecorderOptions } from './recorder.js';
+
+export {
+  parseShard,
+  assignShard,
+  filterStreamsForShard,
+  streamHash,
+  InvalidShardError,
+} from './sharding.js';
+export type { Shard } from './sharding.js';
