@@ -15,6 +15,8 @@ import type {
   StreamState,
 } from './types.js';
 
+export type { StoreStats };
+
 /**
  * The storage trait. Everything above Module 2 — the API, the CLI — depends on
  * this interface and never on SQLite directly, which is what keeps a Postgres is a
@@ -138,6 +140,10 @@ export interface EventStore {
    */
   countByTimeBucket(query: EventQuery, bucket: TimeBucket): Promise<TimeBucketCount[]>;
 
+  /**
+   * Store-wide counts. `quarantineCount` is the number of events whose raw XDR
+   * could not be parsed and were set aside rather than blocking their page.
+   */
   getStats(): Promise<StoreStats>;
 
   /**
@@ -249,6 +255,12 @@ export interface EventStore {
   redecode(all?: boolean): Promise<number>;
 
   /**
+   * How many events are currently held in quarantine (#375). Reported by
+   * `getStats` as `quarantineCount`.
+   */
+  countQuarantined(): Promise<number>;
+
+  /**
    * Check stored invariants: event JSON and topic projections are consistent,
    * and contract_summaries match a fresh aggregate over events. Nothing writes
    * these bugs today, but a disk fault, hand edit, or future migration bug
@@ -263,7 +275,33 @@ export interface EventStore {
   /** Recompute one contract's summary from the events table. */
   repairContractSummary(contractId: string): Promise<void>;
 
+  /**
+   * Store an event whose raw XDR could not be parsed at all, together with the
+   * error it failed with, so it cannot block the page it arrived on (#375).
+   * Idempotent on the event id: the same bad event delivered twice is one row.
+   */
+  insertQuarantined(entry: QuarantinedEventInput): Promise<void>;
+
+  /** Quarantined events, most recently quarantined first. */
+  listQuarantined(limit?: number): Promise<QuarantinedEvent[]>;
+
   close(): Promise<void>;
+}
+
+/** A raw event that could not be decoded, as handed to the quarantine table. */
+export interface QuarantinedEventInput {
+  /** The event id, when one could be determined from the raw payload. */
+  id: string;
+  /** The raw payload exactly as received. */
+  rawXdr: string;
+  /** Why decoding failed. */
+  error: string;
+}
+
+/** A quarantined event as stored. */
+export interface QuarantinedEvent extends QuarantinedEventInput {
+  /** Unix seconds at which the event was quarantined. */
+  quarantinedAt: number;
 }
 
 /**
@@ -348,6 +386,19 @@ export interface PruneToSizeResult {
   sizeBytesAfter: number;
   /** Whether the store fits under the target after the pass. */
   withinTarget: boolean;
+}
+
+/**
+ * Store-wide counts returned by `getStats`. `quarantineCount` reports events
+ * whose raw XDR could not be parsed at all (#375).
+ */
+export interface StoreStats {
+  /** Number of decoded events stored. */
+  eventCount: number;
+  /** Number of distinct contracts seen. */
+  contractCount: number;
+  /** Number of events held in quarantine because their XDR could not be parsed. */
+  quarantineCount: number;
 }
 
 /** Ceiling on `limit`, enforced by every implementation. */

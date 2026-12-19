@@ -274,4 +274,32 @@ export const POSTGRES_MIGRATIONS: PostgresMigration[] = [
       DROP TABLE IF EXISTS typed_event_fields;
     `,
   },
+  {
+    version: 13,
+    name: 'quarantine-events',
+    up: `
+      -- Events whose raw XDR could not be parsed at all (#375). They are kept
+      -- here with the raw payload and the parse error so one bad event cannot
+      -- block the page it arrived on.
+      CREATE TABLE quarantine_events (
+        id              TEXT COLLATE "C" PRIMARY KEY,
+        contract_id     TEXT    NOT NULL,
+        ledger          INTEGER NOT NULL,
+        ledger_closed_at TEXT   NOT NULL,
+        closed_at_unix  BIGINT  NOT NULL,
+        tx_hash         TEXT    NOT NULL,
+        transaction_index INTEGER NOT NULL,
+        operation_index INTEGER NOT NULL,
+        raw_xdr         TEXT    NOT NULL,
+        error           TEXT    NOT NULL,
+        quarantined_at  TEXT    NOT NULL
+      );
+
+      CREATE INDEX idx_quarantine_events_contract_id ON quarantine_events (contract_id, id DESC);
+      CREATE INDEX idx_quarantine_events_ledger      ON quarantine_events (ledger);
+    `,
+    down: `
+      DROP TABLE IF EXISTS quarantine_events;
+    `,
+  },
 ];

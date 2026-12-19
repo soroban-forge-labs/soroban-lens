@@ -329,3 +329,57 @@ test('topicType carries the ScVal type exactly where topicKey has a value (#146)
   assert.equal(topicType({ type: 'vec', value: [1] }), null);
   assert.equal(topicType(undefined), null);
 });
+
+// ---------------------------------------------------------------------------
+// #374: fuzz XDR parsing of RPC responses
+// ---------------------------------------------------------------------------
+
+import fc from 'fast-check';
+
+test('fuzzing mutated event XDR either decodes or fails with a handled error (#374)', () => {
+  const validXdr = fixture.events.flatMap((e) => [...e.topic, e.value]);
+
+  const mutatedXdr = fc.oneof(
+    // Arbitrary bytes, base64-encoded: the shape a hostile node would send.
+    fc.uint8Array({ minLength: 0, maxLength: 128 }).map((b) => Buffer.from(b).toString('base64')),
+    // Arbitrary strings, including non-base64 garbage.
+    fc.string({ maxLength: 128 }),
+    // Valid XDR with a few bytes flipped, truncated or extended.
+    fc.tuple(fc.constantFrom(...validXdr), fc.nat({ max: 4096 }), fc.uint8Array({ maxLength: 8 }))
+      .map(([xdrStr, offset, patch]) => {
+        const buf = Buffer.from(xdrStr, 'base64');
+        if (buf.length === 0) return patch.length ? Buffer.from(patch).toString('base64') : '';
+        const at = offset % buf.length;
+        const out = Buffer.from(buf);
+        for (let i = 0; i < patch.length; i++) out[(at + i) % out.length] = patch[i];
+        return out.toString('base64');
+      }),
+  );
+
+  fc.assert(
+    fc.property(
+      fc.array(mutatedXdr, { minLength: 0, maxLength: 4 }),
+      mutatedXdr,
+      (topics, value) => {
+        const raw = {
+          id: 'fuzz', type: 'contract', ledger: 1, ledgerClosedAt: '2026-01-01T00:00:00Z',
+          contractId: 'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC',
+          topic: topics, value, txHash: 'x'.repeat(64),
+          transactionIndex: 0, operationIndex: 0, inSuccessfulContractCall: true,
+        };
+
+        // Must never throw: either it decodes cleanly or records a decodeError.
+        const event = decodeEvent(raw);
+        assert.equal(event.topics.length, topics.length);
+        assert.equal(event.valueXdr, value, 'raw XDR must be preserved for re-decoding');
+        if (event.decodeError !== undefined) {
+          assert.equal(typeof event.decodeError, 'string');
+          assert.ok(event.decodeError.length > 0);
+        }
+        // Whatever came out must be JSON-serialisable for downstream storage.
+        assert.doesNotThrow(() => JSON.stringify(event));
+      },
+    ),
+    { seed: 374149, numRuns: 100, timeout: 2000 },
+  );
+});

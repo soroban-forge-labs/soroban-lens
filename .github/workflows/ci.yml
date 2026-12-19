@@ -117,6 +117,12 @@ jobs:
         # Coverage runs per workspace so each package gets its own summary and
         # its own threshold. Thresholds sit just below current coverage: they
         # can only go up, and a PR that adds untested code fails here.
+        #
+        # The XDR fuzz test runs with a fixed seed and a short budget so a
+        # failure is reproducible and the job stays fast.
+        env:
+          FUZZ_SEED: '0x5eed1234'
+          FUZZ_RUNS: '200'
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/coverage"
@@ -163,6 +169,19 @@ jobs:
           if [ "$failed" -ne 0 ]; then
             exit 1
           fi
+
+      - name: Fuzz XDR parsing of RPC responses
+        # Feeds mutated event XDR through the parsing path and asserts it
+        # either decodes or fails with a handled error. Fixed seed + short
+        # budget keep it deterministic and fast in CI.
+        env:
+          FUZZ_SEED: '0x5eed1234'
+          FUZZ_RUNS: '200'
+        run: |
+          set -euo pipefail
+          npm test --workspace @soroban-lens/core -- \
+            --test-name-pattern='fuzz' \
+            --test-concurrency=1
 
       - name: Enforce per-package coverage thresholds
         # Thresholds are the floor for each package, set just below the

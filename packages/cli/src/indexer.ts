@@ -114,6 +114,66 @@ export interface IndexerResult {
 }
 
 /**
+ * Formats a duration in seconds as a short human-readable ETA ("45s", "3m 20s",
+ * "1h 5m"). Negative or non-finite values mean "unknown".
+ */
+export function formatEta(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return 'unknown';
+  const total = Math.round(seconds);
+  if (total < 60) return `${total}s`;
+  const minutes = Math.floor(total / 60);
+  const secs = total % 60;
+  if (minutes < 60) return secs > 0 ? `${minutes}m ${secs}s` : `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  const mins = minutes % 60;
+  return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+}
+
+/**
+ * Backfill progress for a stream with a known end ledger (#376).
+ *
+ * `percent` is clamped to 0..100. `etaSeconds` is derived from the recent
+ * throughput (ledgers per second) between the previous sample and this one;
+ * it is `null` when there is no usable throughput yet or nothing is left.
+ */
+export interface BackfillProgress {
+  current: number;
+  end: number;
+  percent: number;
+  etaSeconds: number | null;
+}
+
+/**
+ * Computes backfill progress and an ETA from recent throughput.
+ *
+ * `previous` is the last sample (ledger + timestamp in ms). When it is absent,
+ * or no time has elapsed, or the ledger has not advanced, the ETA is unknown.
+ */
+export function computeBackfillProgress(
+  current: number,
+  end: number,
+  previous: { ledger: number; atMs: number } | null,
+  nowMs: number,
+): BackfillProgress {
+  const span = end - (previous ? previous.ledger : current);
+  const percent = end > 0 ? Math.min(100, Math.max(0, (current / end) * 100)) : 100;
+  const remaining = Math.max(0, end - current);
+  let etaSeconds: number | null = null;
+  if (previous && remaining > 0) {
+    const elapsedSeconds = (nowMs - previous.atMs) / 1000;
+    const advanced = current - previous.ledger;
+    if (elapsedSeconds > 0 && advanced > 0) {
+      const ledgersPerSecond = advanced / elapsedSeconds;
+      etaSeconds = remaining / ledgersPerSecond;
+    }
+  } else if (remaining === 0) {
+    etaSeconds = 0;
+  }
+  void span;
+  return { current, end, percent, etaSeconds };
+}
+
+/**
  * Returns the current on-disk size of the database file plus its WAL, in
  * bytes. Missing files count as zero so a fresh database does not throw.
  */
@@ -251,6 +311,11 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
   let metricsServer: Awaited<ReturnType<typeof startMetricsServer>> | undefined;
   let sizeTimer: ReturnType<typeof setInterval> | undefined;
   let sizePruning = false;
+  // Backfill progress (#376): log a percentage + ETA every N pages while the
+  // stream has a known end (an endLedger or the current tip).
+  const progressEveryPages = Math.max(1, config.backfillProgressEveryPages ?? 10);
+  let pagesProcessed = 0;
+  let lastProgressSample: { ledger: number; atMs: number } | null = null;
 
   try {
     if (metricsPort !== undefined) {
@@ -341,6 +406,18 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
           `+${added} new of ${batch.events.length} (${inserted} total)` +
           (lagLedgers > 0 ? `, ~${lagLedgers} ledgers behind (${lagText})` : ', caught up'),
       );
+
+      pagesProcessed += 1;
+      const backfillEnd = config.endLedger ?? batch.progress.latestLedger;
+      if (backfillEnd > 0 && pagesProcessed % progressEveryPages === 0) {
+        const nowMs = Date.now();
+        const progress = computeBackfillProgress(batch.progress.ledger, backfillEnd, lastProgressSample, nowMs);
+        lastProgressSample = { ledger: batch.progress.ledger, atMs: nowMs };
+        const etaText = progress.etaSeconds === null ? 'unknown' : formatEta(progress.etaSeconds);
+        log(
+          `backfill ${progress.percent.toFixed(1)}% (${progress.current}/${progress.end}), ETA ${etaText}`,
+        );
+      }
 
       if (options.maxEvents !== undefined && seen >= options.maxEvents) {
         log(`reached maxEvents (${options.maxEvents})`);

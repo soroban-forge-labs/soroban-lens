@@ -11,6 +11,8 @@ import {
   isContractId,
   RetryExhaustedError,
   withRetry,
+  FakeClock,
+  backfillProgress,
 } from '../dist/index.js';
 
 const SAC = 'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC';
@@ -102,7 +104,7 @@ test('a fixed RPC tip warns once after the threshold and clears on advancement',
   const metrics = new IngestMetrics();
   const logs = [];
   const snapshots = [];
-  let now = 0;
+  const clock = new FakeClock();
   const client = fakeClient([
     { events: [], cursor: 'one', latestLedger: 4697317 },
     { events: [], cursor: 'two', latestLedger: 4697317 },
@@ -115,13 +117,13 @@ test('a fixed RPC tip warns once after the threshold and clears on advancement',
   }, {
     client,
     metrics,
+    clock,
     signal: controller.signal,
     log: (message) => logs.push(message),
-    now: () => now,
     sleep: async (ms) => {
       snapshots.push(metrics.render());
-      now += ms;
-      if (now >= 50) controller.abort();
+      clock.advance(ms);
+      if (clock.now() >= 50) controller.abort();
     },
   });
 
@@ -1064,4 +1066,82 @@ test('a replayed recording with no matching exchange fails clearly (#143)', asyn
     () => client.getEvents({ filters: [], startLedger: 1 }),
     /no recorded getEvents exchange/,
   );
+});
+
+// ── #151 backfill progress percentage and ETA ─────────────────────────────────
+
+test('backfillProgress reports percentage and ETA from recent throughput (#151)', () => {
+  // 1000 ledgers of range, 250 done → 25%.
+  const progress = backfillProgress({
+    startLedger: 1000,
+    currentLedger: 1250,
+    endLedger: 2000,
+    elapsedMs: 5000,
+    recentLedgers: 250,
+    recentMs: 5000,
+  });
+  assert.equal(progress.percent, 25);
+  assert.equal(progress.remainingLedgers, 750);
+  // 250 ledgers / 5s = 50 ledgers/s → 750 remaining = 15s.
+  assert.equal(progress.etaSeconds, 15);
+});
+
+test('backfillProgress clamps to 100% and reports zero ETA at the end (#151)', () => {
+  const progress = backfillProgress({
+    startLedger: 1000,
+    currentLedger: 2000,
+    endLedger: 2000,
+    elapsedMs: 1000,
+    recentLedgers: 1000,
+    recentMs: 1000,
+  });
+  assert.equal(progress.percent, 100);
+  assert.equal(progress.remainingLedgers, 0);
+  assert.equal(progress.etaSeconds, 0);
+});
+
+test('backfillProgress returns null ETA when throughput is unknown (#151)', () => {
+  const progress = backfillProgress({
+    startLedger: 1000,
+    currentLedger: 1100,
+    endLedger: 2000,
+    elapsedMs: 0,
+    recentLedgers: 0,
+    recentMs: 0,
+  });
+  assert.equal(progress.percent, 10);
+  assert.equal(progress.etaSeconds, null);
+});
+
+test('the poller logs backfill progress with a percentage and ETA (#151)', async () => {
+  const clock = new FakeClock();
+  const logs = [];
+  const full = Array.from({ length: 2 }, (_, i) => rawEvent(4695000 + i, i));
+  const client = fakeClient([
+    { events: full, cursor: 'cur-1' },
+    { events: full, cursor: 'cur-2' },
+    { events: [rawEvent(4695004, 0)], cursor: 'cur-3' },
+  ]);
+  const poller = new EventPoller(
+    {
+      contractIds: [SAC],
+      startLedger: 4695000,
+      endLedger: 4695004,
+      pageSize: 2,
+      progressEveryPages: 1,
+    },
+    {
+      client,
+      cursors: new MemoryCursorStore(),
+      clock,
+      log: (m) => logs.push(m),
+      sleep: async (ms) => clock.advance(ms),
+    },
+  );
+
+  for await (const _batch of poller.stream()) {}
+
+  const progressLog = logs.find((m) => /backfill/i.test(m) && /%/.test(m));
+  assert.ok(progressLog, `expected a backfill progress log, got: ${logs.join(' | ')}`);
+  assert.match(progressLog, /ETA/);
 });

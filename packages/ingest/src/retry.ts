@@ -10,6 +10,23 @@ export class RetryExhaustedError extends Error {
   }
 }
 
+/**
+ * Minimal time source. Injecting one lets tests drive retries and backoff
+ * without touching real timers.
+ */
+export interface Clock {
+  /** Current time in ms since the epoch. */
+  now(): number;
+  /** Resolve after `ms` milliseconds have elapsed on this clock. */
+  sleep(ms: number): Promise<void>;
+}
+
+/** The real clock, backed by `Date.now` and `setTimeout`. */
+export const systemClock: Clock = {
+  now: () => Date.now(),
+  sleep: (ms: number) => sleep(ms),
+};
+
 export interface RetryOptions {
   /** Total attempts including the first. Defaults to 5. */
   attempts?: number;
@@ -19,12 +36,14 @@ export interface RetryOptions {
   maxDelayMs?: number;
   /** Deterministic jitter source in [0, 1). Defaults to Math.random. */
   random?: () => number;
-  /** Sleep implementation, swappable in tests. */
+  /** Sleep implementation, swappable in tests. Overrides `clock.sleep`. */
   sleep?: (ms: number) => Promise<void>;
   /** Called before each retry, for logging. */
   onRetry?: (attempt: number, delayMs: number, error: unknown) => void;
-  /** Clock for interpreting an HTTP-date `Retry-After`. Swappable in tests. */
+  /** Clock for interpreting an HTTP-date `Retry-After`. Overrides `clock.now`. */
   now?: () => number;
+  /** Time source for both sleeping and `Retry-After` parsing. Defaults to {@link systemClock}. */
+  clock?: Clock;
   /** Whether a rejection is worth another attempt. Defaults to {@link classifyRpcError}. */
   shouldRetry?: (error: unknown) => boolean;
 }
@@ -165,6 +184,14 @@ export function backoffDelay(attempt: number, opts: RetryOptions = {}): number {
 }
 
 /**
+ * Sleep for `ms` on the given clock. Convenience for callers that only need
+ * the timing half of {@link Clock}; defaults to the real clock.
+ */
+export function sleepOn(clock: Clock, ms: number): Promise<void> {
+  return clock.sleep(ms);
+}
+
+/**
  * Retry `fn` with exponential backoff until it resolves or attempts run out.
  * A rejection that cannot succeed on retry (see {@link classifyRpcError}) is
  * rethrown as-is on the first attempt, not wrapped in RetryExhaustedError.
@@ -174,7 +201,9 @@ export async function withRetry<T>(
   opts: RetryOptions = {},
 ): Promise<T> {
   const attempts = opts.attempts ?? 5;
-  const doSleep = opts.sleep ?? sleep;
+  const clock = opts.clock ?? systemClock;
+  const doSleep = opts.sleep ?? ((ms: number) => clock.sleep(ms));
+  const now = opts.now ?? (() => clock.now());
   const shouldRetry = opts.shouldRetry ?? ((error: unknown) => classifyRpcError(error).retryable);
   let lastError: unknown;
 
@@ -188,7 +217,7 @@ export async function withRetry<T>(
       // A rate limiter that tells us how long to wait knows better than our
       // jitter does: backing off less earns another 429, backing off more
       // wastes throughput. Honour it exactly; fall back to backoff otherwise.
-      const serverDelay = retryAfterMs(error, (opts.now ?? Date.now)());
+      const serverDelay = retryAfterMs(error, now());
       const delay = serverDelay ?? backoffDelay(attempt, opts);
       opts.onRetry?.(attempt + 1, delay, error);
       await doSleep(delay);

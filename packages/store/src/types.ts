@@ -306,6 +306,33 @@ export interface TimeBucketCount {
   lastLedger: number;
 }
 
+/**
+ * An event whose raw XDR could not be parsed at all (#375). Stored out of band
+ * so one unparseable event cannot block the page it arrived on; the raw
+ * payload and the error are kept for later inspection or re-processing.
+ */
+export interface QuarantinedEvent {
+  /** Original event id, when the source provided one. */
+  id: string;
+  contractId: string;
+  type: 'contract' | 'system';
+  ledger: number;
+  /** RFC3339, exactly as the RPC reported it. */
+  ledgerClosedAt: string;
+  txHash: string;
+  transactionIndex: number;
+  operationIndex: number;
+  inSuccessfulContractCall: boolean;
+  /** Original base64 XDR topics, unparsed. */
+  topicsXdr: string[];
+  /** Original base64 XDR value, unparsed. */
+  valueXdr: string;
+  /** Why the raw XDR could not be parsed. */
+  error: string;
+  /** When this row was written, ISO 8601. */
+  quarantinedAt: string;
+}
+
 export interface StoreStats {
   eventCount: number;
   contractCount: number;
@@ -318,6 +345,8 @@ export interface StoreStats {
    * queryable by metadata; `redecode` retries them once the decoder improves.
    */
   decodeErrorCount: number;
+  /** Events whose raw XDR could not be parsed and were quarantined (#375). */
+  quarantineCount: number;
   /**
    * Size of the database file on disk, in bytes. `null` for a backend with no
    * file (`:memory:`), which is different from a file that is genuinely 0 bytes.

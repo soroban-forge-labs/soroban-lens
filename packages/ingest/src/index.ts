@@ -29,7 +29,11 @@ export {
   DEFAULT_POLL_INTERVAL_MS,
   DEFAULT_MAX_POLL_INTERVAL_MS,
 } from './poller.js';
-export type { PollerDeps, PollerProgress } from './poller.js';
+export type { PollerDeps, PollerProgress, BackfillProgress } from './poller.js';
+export { formatBackfillProgress, estimateBackfillEta } from './poller.js';
+
+export type { Clock } from './clock.js';
+export { systemClock, FakeClock } from './clock.js';
 
 export {
   measureClockSkew,

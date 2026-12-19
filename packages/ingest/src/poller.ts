@@ -13,6 +13,7 @@ import type { EventBatch, EventFilter, PollerOptions, RawEvent, RetentionState }
 import type { IngestMetrics } from './metrics.js';
 import { AdaptivePageSize } from './page-size.js';
 import { DEFAULT_REORG_DEPTH, describeReorg, diffLedgerWindow, isEmptyDiff, type ReorgStore } from './reorg.js';
+import { systemClock, type Clock } from './clock.js';
 
 /**
  * The poller refuses to start when the node's passphrase does not match the
@@ -51,6 +52,12 @@ export interface PollerDeps {
   cursorKey?: string;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
+  /**
+   * Clock used for sleeping and reading the time (#373). Defaults to the
+   * system clock; tests inject a fake clock so the poller runs in real time
+   * without real timers.
+   */
+  clock?: Clock;
   signal?: AbortSignal;
   log?: (message: string) => void;
   metrics?: IngestMetrics;
@@ -72,6 +79,32 @@ export const DEFAULT_POLL_INTERVAL_MS = 2000;
 export const DEFAULT_MAX_POLL_INTERVAL_MS = 30_000;
 export const DEFAULT_STALLED_THRESHOLD_MS = 60_000;
 export const DEFAULT_CHUNK_CONCURRENCY = 4;
+/** Log backfill progress every N pages (#376). */
+export const DEFAULT_PROGRESS_LOG_EVERY_PAGES = 10;
+
+/**
+ * Backfill progress and ETA (#376). `current` is the ledger reached so far,
+ * `start` the ledger the backfill began at, and `end` the known end (an end
+ * ledger or the current tip). `ledgersPerSecond` is recent throughput; when it
+ * is null or non-positive no ETA can be given.
+ */
+export function backfillProgress(
+  current: number,
+  start: number,
+  end: number,
+  ledgersPerSecond: number | null,
+): { percent: number; etaSeconds: number | null } {
+  const span = end - start;
+  if (span <= 0) return { percent: 100, etaSeconds: 0 };
+  const done = Math.min(Math.max(current - start, 0), span);
+  const percent = Math.min(100, Math.max(0, (done / span) * 100));
+  const remaining = span - done;
+  if (remaining <= 0) return { percent: 100, etaSeconds: 0 };
+  if (ledgersPerSecond === null || !Number.isFinite(ledgersPerSecond) || ledgersPerSecond <= 0) {
+    return { percent, etaSeconds: null };
+  }
+  return { percent, etaSeconds: Math.ceil(remaining / ledgersPerSecond) };
+}
 
 export interface PollerProgress {
   cursor: string;
@@ -87,6 +120,16 @@ export interface PollerProgress {
    * `lagSeconds` then.
    */
   measuredLagSeconds: number | null;
+  /**
+   * Backfill progress (#376): percentage of the known ledger range already
+   * covered, 0–100. Null when no end is known (unbounded stream at the tip).
+   */
+  backfillPercent: number | null;
+  /**
+   * Backfill ETA (#376): estimated seconds remaining, based on recent page
+   * throughput. Null when no end is known or throughput is not yet measured.
+   */
+  backfillEtaSeconds: number | null;
 }
 
 /**
@@ -156,8 +199,7 @@ export class EventPoller {
   readonly #client: RpcReadClient;
   readonly #cursors: CursorStore;
   readonly #key: string;
-  readonly #sleep: (ms: number) => Promise<void>;
-  readonly #now: () => number;
+  readonly #clock: Clock;
   readonly #signal: AbortSignal | undefined;
   readonly #log: (message: string) => void;
   readonly #options: PollerOptions;
@@ -176,8 +218,11 @@ export class EventPoller {
       eventType: options.eventType,
       topics: options.topics,
     });
-    this.#sleep = deps.sleep ?? defaultSleep;
-    this.#now = deps.now ?? Date.now;
+    const baseClock = deps.clock ?? systemClock;
+    this.#clock = {
+      now: deps.now ?? baseClock.now,
+      sleep: deps.sleep ?? baseClock.sleep,
+    };
     this.#signal = deps.signal;
     this.#log = deps.log ?? (() => {});
     this.#metrics = deps.metrics;
@@ -309,6 +354,26 @@ export class EventPoller {
     let latestLedgerUnchangedSince: number | undefined;
     let stallReported = false;
     const endLedger = this.#options.endLedger;
+    // Backfill progress tracking (#376): the ledger the backfill started at,
+    // and a rolling window of recent page throughput for the ETA.
+    const backfillStartLedger = streams.find((s) => s.startLedger !== undefined)?.startLedger;
+    const progressLogEveryPages = this.#options.progressLogEveryPages ?? DEFAULT_PROGRESS_LOG_EVERY_PAGES;
+    let pagesSinceProgressLog = 0;
+    const throughput: Array<{ ledger: number; at: number }> = [];
+    const throughputWindow = 8;
+    let lastProgressLedger: number | undefined;
+    let lastProgressAt: number | undefined;
+    let lastLoggedPercent = -1;
+======>>> REPLACE
+
+<<<<<<< SEARCH
+      const pageSize = pager.size;
+      let results: Array<{ stream: PerContractStream; batch: EventBatch }>;
+      const requestedAt = this.#now();
+=======
+      const pageSize = pager.size;
+      let results: Array<{ stream: PerContractStream; batch: EventBatch }>;
+      const requestedAt = this.#clock.now();
 
     while (!this.#signal?.aborted) {
       // A bounded stream that already saw its short page is done: it is not
@@ -333,7 +398,7 @@ export class EventPoller {
           const batch = await this.#client.getEvents(args);
           return { stream: s, batch };
         }));
-        pager.recordPage(results.reduce((n, r) => n + r.batch.events.length, 0), this.#now() - requestedAt);
+        pager.recordPage(results.reduce((n, r) => n + r.batch.events.length, 0), this.#clock.now() - requestedAt);
         if (pager.size !== pageSize) this.#log(`page size ${pageSize} -> ${pager.size}`);
       } catch (error) {
         if (isCursorOutOfRange(error) && streams.some((s) => s.cursor)) {
@@ -359,7 +424,7 @@ export class EventPoller {
           if (pager.size !== pageSize) this.#log(`page size ${pageSize} -> ${pager.size} after a failed request`);
           this.#metrics?.rpcExhausted();
           this.#log(`RPC unavailable after ${error.attempts} attempts: ${error.message}`);
-          await this.#sleep(idleMs);
+          await this.#clock.sleep(idleMs);
           continue;
         }
         throw error;
@@ -378,7 +443,7 @@ export class EventPoller {
       allEvents.sort(compareRawEvents);
       if (oldestLedger === Number.POSITIVE_INFINITY) oldestLedger = 0;
 
-      const now = this.#now();
+      const now = this.#clock.now();
       if (observedLatestLedger === undefined || latestLedger !== observedLatestLedger) {
         observedLatestLedger = latestLedger;
         latestLedgerUnchangedSince = now;
@@ -407,6 +472,45 @@ export class EventPoller {
       const fresh = allEvents.filter((event) => seen.add(event.id));
       const lastLedger = allEvents.at(-1)?.ledger ?? 0;
 
+      // Backfill progress and ETA (#376). The end is the configured end ledger
+      // or, for an unbounded stream, the current tip.
+      const progressLedger = lastLedger || latestLedger;
+      const knownEnd = endLedger ?? latestLedger;
+      let backfillPercent: number | null = null;
+      let backfillEtaSeconds: number | null = null;
+      if (backfillStartLedger !== undefined && knownEnd > backfillStartLedger) {
+        if (lastProgressLedger !== undefined && lastProgressAt !== undefined && progressLedger > lastProgressLedger) {
+          throughput.push({ ledger: progressLedger, at: now });
+          if (throughput.length > throughputWindow) throughput.shift();
+        }
+        lastProgressLedger = progressLedger;
+        lastProgressAt = now;
+        let ledgersPerSecond: number | null = null;
+        if (throughput.length >= 2) {
+          const first = throughput[0]!;
+          const last = throughput[throughput.length - 1]!;
+          const elapsedSeconds = (last.at - first.at) / 1000;
+          if (elapsedSeconds > 0) ledgersPerSecond = (last.ledger - first.ledger) / elapsedSeconds;
+        }
+        const progress = backfillProgress(progressLedger, backfillStartLedger, knownEnd, ledgersPerSecond);
+        backfillPercent = progress.percent;
+        backfillEtaSeconds = progress.etaSeconds;
+        pagesSinceProgressLog += 1;
+        const roundedPercent = Math.floor(backfillPercent);
+        if (
+          !caughtUp &&
+          pagesSinceProgressLog >= progressLogEveryPages &&
+          roundedPercent !== lastLoggedPercent
+        ) {
+          pagesSinceProgressLog = 0;
+          lastLoggedPercent = roundedPercent;
+          const eta = backfillEtaSeconds === null ? 'unknown' : formatEta(backfillEtaSeconds);
+          this.#log(
+            `backfill ${roundedPercent}% (ledger ${progressLedger}/${knownEnd}, ETA ${eta})`,
+          );
+        }
+      }
+
       if (!caughtUp && pageSize >= MAX_PAGE_SIZE) {
         this.#log(
           `page hit the RPC ceiling of ${MAX_PAGE_SIZE} events at ledger ${lastLedger}; ` +
@@ -432,7 +536,9 @@ export class EventPoller {
             latestLedger,
             caughtUp,
             reachedEndLedger,
-            ...ingestionLag(lastLedger, latestLedger, allEvents.at(-1)?.ledgerClosedAt, this.#now()),
+            ...ingestionLag(lastLedger, latestLedger, allEvents.at(-1)?.ledgerClosedAt, this.#clock.now()),
+            backfillPercent,
+            backfillEtaSeconds,
           },
         };
       }
@@ -465,7 +571,9 @@ export class EventPoller {
           latestLedger,
           caughtUp,
           reachedEndLedger,
-          ...ingestionLag(progressLedger, latestLedger, allEvents.at(-1)?.ledgerClosedAt, this.#now()),
+          ...ingestionLag(progressLedger, latestLedger, allEvents.at(-1)?.ledgerClosedAt, this.#clock.now()),
+          backfillPercent,
+          backfillEtaSeconds,
           cursorKey: this.#key,
           contractId: streams.length === 1 ? streams[0]!.contractId : '*',
           eventCount: fresh.length,
@@ -501,7 +609,7 @@ export class EventPoller {
       }
 
       if (caughtUp) {
-        await this.#sleep(idleMs);
+        await this.#clock.sleep(idleMs);
         if (allEvents.length === 0) idleMs = Math.min(maxIdleMs, Math.max(baseIdleMs, idleMs * 2));
       }
     }
@@ -552,6 +660,17 @@ export class EventPoller {
       this.#log(`reorg check for ledgers ${fromLedger}..${tip} failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
+}
+
+/** Human-readable ETA for the backfill progress log (#376). */
+function formatEta(seconds: number): string {
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  const remainder = seconds % 60;
+  if (minutes < 60) return remainder > 0 ? `${minutes}m${remainder}s` : `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  const remMinutes = minutes % 60;
+  return remMinutes > 0 ? `${hours}h${remMinutes}m` : `${hours}h`;
 }
 
 function assertIdlePollingIntervals(baseMs: number, maxMs: number): void {

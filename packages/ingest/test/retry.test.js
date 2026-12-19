@@ -9,6 +9,23 @@ import {
   classifyRpcError,
 } from '../dist/index.js';
 
+/**
+ * A deterministic fake clock: `sleep` advances virtual time instantly and
+ * records each requested delay, so no test ever touches a real timer.
+ */
+const makeFakeClock = (start = 0) => {
+  const clock = {
+    now: start,
+    slept: [],
+    nowFn: () => clock.now,
+    sleep: async (ms) => {
+      clock.slept.push(ms);
+      clock.now += ms;
+    },
+  };
+  return clock;
+};
+
 const noSleep = async () => {};
 
 test('backoffDelay grows exponentially and respects maxDelayMs', () => {
@@ -84,7 +101,7 @@ const rateLimited = (headers) =>
   Object.assign(new Error('Too Many Requests'), { response: { status: 429, headers } });
 
 test('a 429 with delta-seconds waits precisely that long', async () => {
-  const slept = [];
+  const clock = makeFakeClock();
   const client = { calls: 0 };
   await withRetry(
     async () => {
@@ -92,16 +109,15 @@ test('a 429 with delta-seconds waits precisely that long', async () => {
       if (client.calls === 1) throw rateLimited({ 'retry-after': '7' });
       return 'ok';
     },
-    { sleep: async (ms) => void slept.push(ms), random: () => 0.99 },
+    { sleep: clock.sleep, now: clock.nowFn, random: () => 0.99 },
   );
 
   // Exactly the server's number — not jittered backoff, which would be ~247ms.
-  assert.deepEqual(slept, [7000]);
+  assert.deepEqual(clock.slept, [7000]);
 });
 
 test('a 429 with an HTTP-date waits until that moment', async () => {
-  const now = Date.parse('2026-09-16T12:00:00Z');
-  const slept = [];
+  const clock = makeFakeClock(Date.parse('2026-09-16T12:00:00Z'));
   let first = true;
   await withRetry(
     async () => {
@@ -111,10 +127,10 @@ test('a 429 with an HTTP-date waits until that moment', async () => {
       }
       return 'ok';
     },
-    { sleep: async (ms) => void slept.push(ms), now: () => now },
+    { sleep: clock.sleep, now: clock.nowFn },
   );
 
-  assert.deepEqual(slept, [30_000]);
+  assert.deepEqual(clock.slept, [30_000]);
 });
 
 test('Retry-After is read case-insensitively and from fetch Headers', () => {
@@ -155,7 +171,7 @@ test('a malformed or missing Retry-After falls back to ordinary backoff', () => 
 });
 
 test('a 429 without Retry-After still uses jittered backoff', async () => {
-  const slept = [];
+  const clock = makeFakeClock();
   let first = true;
   await withRetry(
     async () => {
@@ -165,9 +181,9 @@ test('a 429 without Retry-After still uses jittered backoff', async () => {
       }
       return 'ok';
     },
-    { sleep: async (ms) => void slept.push(ms), random: () => 0.5, baseDelayMs: 200 },
+    { sleep: clock.sleep, now: clock.nowFn, random: () => 0.5, baseDelayMs: 200 },
   );
-  assert.deepEqual(slept, [100]);
+  assert.deepEqual(clock.slept, [100]);
 });
 
 const jsonRpcError = (code, message = 'invalid request') => Object.assign(new Error(message), { code });
@@ -199,14 +215,14 @@ test('classifyRpcError: what retries and what fails fast', () => {
 
 test('a JSON-RPC -32600 rejects on the first attempt with the original error', async () => {
   let calls = 0;
-  const sleeps = [];
+  const clock = makeFakeClock();
   const error = jsonRpcError(-32600, 'startLedger must be between the oldest ledger: 10 and the latest ledger: 20');
   await assert.rejects(
-    withRetry(async () => { calls++; throw error; }, { sleep: async (ms) => sleeps.push(ms) }),
+    withRetry(async () => { calls++; throw error; }, { sleep: clock.sleep, now: clock.nowFn }),
     (thrown) => thrown === error,
   );
   assert.equal(calls, 1);
-  assert.deepEqual(sleeps, []);
+  assert.deepEqual(clock.slept, []);
 });
 
 test('a 400 or a 401 from a bad provider key is not retried', async () => {

@@ -230,3 +230,18 @@ test('a bad filter exits 2 with the reason', async () => {
   assert.equal(code, 2);
   assert.match(stderr, /not a contract id/);
 });
+
+test('--status reports backfill progress as a percentage with an ETA (#376)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'lens-tail-'));
+  const db = join(dir, 'lens.db');
+  const store = new SqliteEventStore({ path: db });
+  await store.insertEvents(await fixtureEvents());
+  await store.close();
+
+  const { done } = tail(['--db', db, '--from-ledger', '0', '--status', '--max-events', '1'], Infinity);
+  const { code, stdout, stderr } = await done;
+  assert.equal(code, 0, stderr);
+  assert.match(stdout, /\d+(\.\d+)?%/, 'progress is shown as a percentage');
+  assert.match(stdout, /ETA/i, 'progress includes an ETA');
+  await rm(dir, { recursive: true, force: true });
+});

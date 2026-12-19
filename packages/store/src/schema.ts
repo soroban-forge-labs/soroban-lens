@@ -374,6 +374,38 @@ export const MIGRATIONS: Migration[] = [
       DROP TABLE IF EXISTS typed_event_fields;
     `,
   },
+  {
+    version: 13,
+    name: 'quarantined-events',
+    up: `
+      -- Events whose raw XDR cannot be parsed at all (#375). They are kept
+      -- here with the raw payload and the error instead of blocking the page
+      -- they arrived on; the rest of the page is stored as usual.
+      --
+      -- event_id is nullable: an event whose id itself could not be decoded
+      -- has nothing to key on, and the same bad payload may be delivered
+      -- more than once, so the primary key is a synthetic rowid rather than
+      -- the event id.
+      CREATE TABLE quarantined_events (
+        id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+        event_id             TEXT,
+        contract_id          TEXT,
+        ledger               INTEGER,
+        ledger_closed_at     TEXT,
+        tx_hash              TEXT,
+        transaction_index    INTEGER,
+        operation_index      INTEGER,
+        raw_payload          TEXT    NOT NULL,
+        error                TEXT    NOT NULL,
+        quarantined_at       TEXT    NOT NULL
+      );
+
+      CREATE INDEX idx_quarantined_events_event_id ON quarantined_events (event_id);
+      CREATE INDEX idx_quarantined_events_ledger   ON quarantined_events (ledger);
+      CREATE INDEX idx_quarantined_events_at       ON quarantined_events (quarantined_at DESC);
+    `,
+    down: `DROP TABLE IF EXISTS quarantined_events;`,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION: number = MIGRATIONS.reduce(
