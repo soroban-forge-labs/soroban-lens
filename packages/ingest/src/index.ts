@@ -84,3 +84,6 @@ export { encodeTopicSegment, parseTopicFilters, TopicFlagError, TOPIC_PREFIXES, 
 export { RecordedRpcClient } from './recorded-client.js';
 export { RpcRecorder } from './recorder.js';
 export type { RecordingFixture, RecordedExchange, RecorderOptions } from './recorder.js';
+
+export { diffContracts, describeContractDiff, reloadContracts } from './contract-reload.js';
+export type { ContractDiff, ContractReloadResult, ContractStream } from './contract-reload.js';

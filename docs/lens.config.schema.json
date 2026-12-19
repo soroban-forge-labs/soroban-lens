@@ -61,6 +61,12 @@
       "description": "Per-request timeout in milliseconds. Mirrors LENS_TIMEOUT_MS.",
       "default": 30000
     },
+    "maxBatchBytes": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Maximum in-memory batch size in bytes, measured on the raw XDR size of buffered events. A batch is flushed when either this byte cap or the event count limit is reached. Mirrors LENS_MAX_BATCH_BYTES.",
+      "default": 10485760
+    },
     "output": {
       "type": "string",
       "enum": ["text", "json"],

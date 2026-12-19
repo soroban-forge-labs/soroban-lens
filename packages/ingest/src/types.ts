@@ -145,6 +145,13 @@ export interface PollerOptions {
    * set is split across more than one RPC filter. Defaults to 4.
    */
   chunkConcurrency?: number;
+  /**
+   * Maximum in-memory size of a batch, measured on the raw XDR size of the
+   * events (base64-decoded topic and value bytes, plus the event's other
+   * fields). The poller flushes the batch when either this limit or the
+   * event-count limit is reached (#370). Defaults to 8 MiB (8 * 1024 * 1024).
+   */
+  maxBatchBytes?: number;
 }
 
 /**
