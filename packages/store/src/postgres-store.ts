@@ -1285,11 +1285,21 @@ export class PostgresEventStore implements EventStore {
         problems.push({ kind: 'batch', id, problems: ['event_ids_json is not valid JSON'] });
         continue;
       }
-      const { rows } = await this.#pool.query('SELECT * FROM events WHERE id = ANY($1::text[])', [ids]);
+      const { rows } = await this.#pool.query(
+        'SELECT id, topics_xdr_json, value_xdr FROM events WHERE id = ANY($1::text[])',
+        [ids],
+      );
       if (rows.length < ids.length) continue;
       let actual: string;
       try {
-        actual = batchChecksum(rows.map(rowToEvent));
+        // Raw XDR only: a broken decoded column is an event problem, not a checksum one.
+        actual = batchChecksum(
+          rows.map((row) => ({
+            id: String(row['id']),
+            topicsXdr: JSON.parse(String(row['topics_xdr_json'])) as string[],
+            valueXdr: String(row['value_xdr']),
+          })),
+        );
       } catch {
         actual = 'unreadable';
       }

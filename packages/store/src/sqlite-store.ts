@@ -1441,7 +1441,14 @@ export class SqliteEventStore implements EventStore {
       if (rows.length < ids.length) continue;
       let actual: string;
       try {
-        actual = batchChecksum(rows.map(rowToEvent));
+        // Raw XDR only: a broken decoded column is an event problem, not a checksum one.
+        actual = batchChecksum(
+          rows.map((row) => ({
+            id: row.id,
+            topicsXdr: JSON.parse(decompressXdrColumn(row.topics_xdr_json)) as string[],
+            valueXdr: decompressXdrColumn(row.value_xdr),
+          })),
+        );
       } catch {
         actual = 'unreadable';
       }
