@@ -64,11 +64,26 @@ export function classifyRpcError(error: unknown): RpcErrorClass {
   if (status !== undefined) {
     return { kind: status >= 400 && status < 500 ? 'http_4xx' : 'http_5xx', retryable: status >= 500 || status === 408 };
   }
+  if (isTimeoutError(error)) return { kind: 'timeout', retryable: true };
   if (code === 'ETIMEDOUT' || code === 'ECONNABORTED') return { kind: 'timeout', retryable: true };
   if (typeof code === 'number') {
     return { kind: 'json_rpc', retryable: !JSONRPC_REQUEST_ERRORS.has(code) };
   }
   return { kind: 'transport', retryable: true };
+}
+
+/**
+ * Whether a rejection came from a per-request timeout or abort: a DOMException
+ * / Error named `AbortError` or `TimeoutError` (what `AbortSignal.timeout` and
+ * fetch produce), or the custom timeout error raised by the RPC client. All of
+ * these are transient and worth another attempt.
+ */
+function isTimeoutError(error: unknown): boolean {
+  if (error === null || typeof error !== 'object') return false;
+  const e = error as { name?: unknown; code?: unknown };
+  if (e.name === 'AbortError' || e.name === 'TimeoutError') return true;
+  if (e.code === 'ABORT_ERR' || e.code === 'TIMEOUT_ERR') return true;
+  return false;
 }
 
 export const sleep = (ms: number): Promise<void> =>
