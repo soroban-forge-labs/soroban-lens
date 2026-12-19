@@ -163,10 +163,13 @@ test('[pool] a cheap read overtakes a slow one already running', async () => {
   try {
     // One worker takes the expensive read; the other must still be free. This
     // is the store-level form of "a slow search no longer delays /health".
+    //
+    // Exactly one slow read, so one worker is busy and the other idle. Queuing
+    // more slow reads than there are workers made this a race: the queue is
+    // FIFO, so the cheap read only won if the last two slow reads happened to
+    // finish out of step.
     let slowDone = false;
-    const slow = Promise.all(
-      Array.from({ length: 8 }, () => pool.checkIntegrity()),
-    ).then(() => {
+    const slow = pool.checkIntegrity().then(() => {
       slowDone = true;
     });
 
