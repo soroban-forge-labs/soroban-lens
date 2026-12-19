@@ -393,7 +393,8 @@ const routes: Route[] = [
     handler: async ({ store }) => {
       // topTopics answers "what event types are in here at all" without
       // paging the whole table (#30).
-      const [stats, topTopics] = await Promise.all([store.getStats(), store.countByTopic(10)]);
+      // perContract (#387): rows and approximate bytes per contract, cached in the store.
+      const [stats, topTopics] = await Promise.all([store.getStats({ perContract: true }), store.countByTopic(10)]);
       return { body: { ...stats, topTopics } };
     },
   },

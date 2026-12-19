@@ -18,6 +18,8 @@ export type {
   TimeBucketCount,
   StreamState,
   StoreStats,
+  StoreStatsOptions,
+  ContractStorageStats,
   ContractSpecRecord,
   TypedEvent,
   TypedField,
@@ -28,11 +30,15 @@ export type {
   EventStore,
   PruneFilter,
   PruneToSizeResult,
+  PruneOptions,
+  VacuumResult,
   ResolvedPruneFilter,
   TopicPosition,
 } from './store.js';
 export {
   resolvePruneFilter,
+  PER_CONTRACT_STATS_LIMIT,
+  PER_CONTRACT_STATS_TTL_MS,
   MAX_QUERY_LIMIT,
   MAX_QUERY_CONTRACT_IDS,
   DEFAULT_MAX_QUERY_LIMIT,
@@ -62,6 +68,8 @@ export {
   topicType,
   extractAddresses,
   parseMuxedAddress,
+  shortDecodeError,
+  DECODE_ERROR_MAX_LENGTH,
 } from './decode.js';
 export {
   ContractTypedDecoder,

@@ -62,6 +62,13 @@ A contract can emit anything. An undecodable event is stored with
 `decodeError` set and its raw bytes intact. One malformed event must not stall
 the indexer or lose the batch around it.
 
+The reason is kept short: at most 500 characters (`DECODE_ERROR_MAX_LENGTH`),
+one message per position, like `value: invalid base64 input`. It is returned on
+the event by the API (`decodeError`), in CSV, GraphQL and Parquet exports, and
+counted in `lens stats` (`decodeErrorCount`). Migration 17 trims longer
+reasons stored by older builds and indexes the failed rows, which `lens redecode`
+and the count read (#388).
+
 ### Delivery is at-least-once
 
 Module 1 saves its cursor only *after* the consumer asks for the next page. A

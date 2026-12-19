@@ -7,8 +7,8 @@ import {
   type ReadMethod,
   type ReadWorkerData,
 } from './pool-protocol.js';
-import type { EventStore, PruneFilter, PruneToSizeResult } from './store.js';
-import type { ListTopicsOptions } from './types.js';
+import type { EventStore, PruneFilter, PruneOptions, PruneToSizeResult, VacuumResult } from './store.js';
+import type { ListTopicsOptions, StoreStatsOptions } from './types.js';
 import type { DailyRollupRow, IntegrityProblem, TypedFieldValuesPage, TypedFieldValuesQuery } from './analytics.js';
 import type {
   AddressContractSummary,
@@ -302,8 +302,12 @@ export class PooledSqliteEventStore implements EventStore {
     return this.#read('listDailyRollup', [contractId]);
   }
 
-  async getStats(): Promise<StoreStats> {
-    return this.#read('getStats', []);
+  async getStats(options?: StoreStatsOptions): Promise<StoreStats> {
+    return this.#read('getStats', [options]);
+  }
+
+  async vacuum(): Promise<VacuumResult> {
+    return this.#writer.vacuum();
   }
 
   async healthCheck(): Promise<{ ok: boolean; detail: string }> {
@@ -411,8 +415,8 @@ export class PooledSqliteEventStore implements EventStore {
     return this.#writer.pruneBefore(ledger);
   }
 
-  async prune(filter: PruneFilter): Promise<number> {
-    return this.#writer.prune(filter);
+  async prune(filter: PruneFilter, options?: PruneOptions): Promise<number> {
+    return this.#writer.prune(filter, options);
   }
 
   async deleteEvents(ids: string[]): Promise<number> {

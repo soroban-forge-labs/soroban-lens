@@ -2429,3 +2429,26 @@ test('loadContractLabels: missing file is no labels, bad ids fail', async () => 
     await rm(dir, { recursive: true });
   }
 });
+
+test('an event that failed to decode shows its short reason in the API (#388)', async () => {
+  await withServer(async ({ get, store }) => {
+    const base = fixture.events[0];
+    const broken = { ...base, id: '9999999999999999999-0000000001', value: 'AAAA'.repeat(600) + '!!' };
+    await store.insertEvents([broken]);
+    const { res, body } = await get(`/events/${broken.id}`);
+    assert.equal(res.status, 200);
+    assert.match(body.decodeError, /^value: /);
+    assert.ok(body.decodeError.length <= 500);
+  });
+});
+
+test('GET /stats includes rows and approximate bytes per contract (#387)', async () => {
+  await withServer(async ({ get }) => {
+    const { res, body } = await get('/stats');
+    assert.equal(res.status, 200);
+    assert.ok(Array.isArray(body.perContract) && body.perContract.length > 0);
+    const total = body.perContract.reduce((sum, c) => sum + c.eventCount, 0);
+    assert.ok(total <= body.eventCount);
+    assert.ok(body.perContract.every((c) => typeof c.contractId === 'string' && c.approxBytes > 0));
+  });
+});

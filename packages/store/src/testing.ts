@@ -958,6 +958,39 @@ export function runEventStoreSuite(options: EventStoreSuiteOptions): void {
     }
   });
 
+  test(`[${name}] getStats({ perContract }) reports rows and approximate bytes per contract (#387)`, async () => {
+    const store = await seeded();
+    const plain = await store.getStats();
+    assert.equal(plain.perContract, undefined, 'only computed when asked for');
+    const stats = await store.getStats({ perContract: true });
+    assert.ok(stats.perContract && stats.perContract.length > 0);
+    assert.ok(stats.perContractComputedAt);
+    const expected = new Map<string, number>();
+    for (const e of fixtureEvents) expected.set(e.contractId, (expected.get(e.contractId) ?? 0) + 1);
+    assert.equal(stats.perContract.length, Math.min(expected.size, 50));
+    for (const row of stats.perContract) {
+      assert.equal(row.eventCount, expected.get(row.contractId), `row count for ${row.contractId}`);
+      assert.ok(row.approxBytes > 0);
+    }
+    for (let i = 1; i < stats.perContract.length; i++) {
+      assert.ok(stats.perContract[i - 1]!.approxBytes >= stats.perContract[i]!.approxBytes, 'largest first');
+    }
+    await store.close();
+  });
+
+  test(`[${name}] a row that failed to decode keeps a short reason (#388)`, async () => {
+    const store = await createStore();
+    const base = fixtureEvents[0]!;
+    const broken = { ...base, id: '9999999999999999999-0000000001', value: 'AAAA'.repeat(600) + '!!' };
+    await store.insertEvents([broken]);
+    const stored = await store.getEvent(broken.id);
+    assert.ok(stored?.decodeError, 'the reason is stored');
+    assert.match(stored.decodeError, /^value: /);
+    assert.ok(stored.decodeError.length <= 500, 'capped at 500 characters');
+    assert.equal((await store.getStats()).decodeErrorCount, 1);
+    await store.close();
+  });
+
   const typed = options.typed;
   if (typed) {
     async function typedSeeded(): Promise<EventStore> {

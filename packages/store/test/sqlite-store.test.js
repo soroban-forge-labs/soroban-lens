@@ -16,6 +16,8 @@ import {
   normaliseLimit,
   ContractTypedDecoder,
   decodeEvent,
+  shortDecodeError,
+  DECODE_ERROR_MAX_LENGTH,
 } from '../dist/index.js';
 
 /**
@@ -1984,6 +1986,44 @@ test('sorting by a typed field is served by the typed field index (#398)', async
     assert.doesNotMatch(plan, /USE TEMP B-TREE FOR ORDER BY/, plan);
   }
   raw.close();
+  await store.close();
+  await rm(dir, { recursive: true, force: true });
+});
+
+test('shortDecodeError caps a long reason and marks the cut (#388)', () => {
+  assert.equal(shortDecodeError('value: bad'), 'value: bad');
+  const long = shortDecodeError(`value: ${'x'.repeat(2000)}`);
+  assert.equal(long.length, DECODE_ERROR_MAX_LENGTH);
+  assert.ok(long.endsWith('…'));
+});
+
+test('prune without vacuum keeps the file size; vacuum then shrinks it (#386)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'lens-vacuum-'));
+  const path = join(dir, 'lens.db');
+  const store = new SqliteEventStore({ path });
+  // Enough rows that the freed pages dwarf the file's fixed overhead.
+  const events = [];
+  for (let i = 0; i < 6000; i++) {
+    const base = fixture.events[i % fixture.events.length];
+    const ledger = 1_000 + Math.floor(i / 10);
+    const toid = BigInt(ledger) * 4294967296n + BigInt(i % 10) * 4096n;
+    events.push({ ...base, ledger, id: `${toid.toString().padStart(19, '0')}-0000000000` });
+  }
+  for (let i = 0; i < events.length; i += 1000) await store.insertEvents(events.slice(i, i + 1000));
+  await store.checkpoint('TRUNCATE');
+  const full = statSync(path).size;
+
+  const removed = await store.prune({ beforeLedger: 1_000 + 540 }, { vacuum: false });
+  assert.equal(removed, 5400);
+  await store.checkpoint('TRUNCATE');
+  const afterPrune = statSync(path).size;
+  assert.ok(afterPrune >= full * 0.9, `without vacuum the file stays about the same (${full} -> ${afterPrune})`);
+
+  const result = await store.vacuum();
+  const afterVacuum = statSync(path).size;
+  assert.ok(afterVacuum < afterPrune / 2, `vacuum shrinks the file (${afterPrune} -> ${afterVacuum})`);
+  assert.ok(result.afterBytes < result.beforeBytes);
+  assert.equal((await store.getStats()).eventCount, 600);
   await store.close();
   await rm(dir, { recursive: true, force: true });
 });
