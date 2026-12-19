@@ -9,6 +9,7 @@ import {
 } from './pool-protocol.js';
 import type { EventStore, PruneFilter, PruneToSizeResult } from './store.js';
 import type { ListTopicsOptions } from './types.js';
+import type { DailyRollupRow, IntegrityProblem, TypedFieldValuesPage, TypedFieldValuesQuery } from './analytics.js';
 import type {
   AddressContractSummary,
   ContractPage,
@@ -293,6 +294,14 @@ export class PooledSqliteEventStore implements EventStore {
     return this.#read('countByTimeBucket', [query, bucket]);
   }
 
+  async listTypedFieldValues(query: TypedFieldValuesQuery): Promise<TypedFieldValuesPage> {
+    return this.#read('listTypedFieldValues', [query]);
+  }
+
+  async listDailyRollup(contractId?: string): Promise<DailyRollupRow[]> {
+    return this.#read('listDailyRollup', [contractId]);
+  }
+
   async getStats(): Promise<StoreStats> {
     return this.#read('getStats', []);
   }
@@ -317,7 +326,7 @@ export class PooledSqliteEventStore implements EventStore {
     return this.#read('listStreamStates', []);
   }
 
-  async checkIntegrity(): Promise<{ kind: 'event' | 'contract_summary'; id: string; problems: string[] }[]> {
+  async checkIntegrity(): Promise<IntegrityProblem[]> {
     return this.#read('checkIntegrity', []);
   }
 
@@ -345,6 +354,10 @@ export class PooledSqliteEventStore implements EventStore {
 
   async rebuildSearchIndex(): Promise<void> {
     return this.#writer.rebuildSearchIndex();
+  }
+
+  async rebuildDailyRollup(): Promise<number> {
+    return this.#writer.rebuildDailyRollup();
   }
 
   /** Writes: `VACUUM INTO` a temp file, then reads it back through a second connection. */

@@ -39,7 +39,8 @@ Usage:
   lens tail   [filters] [--json]     Follow events as they are indexed, colourised or as NDJSON.
   lens prune [bounds]                Delete events by ledger, age or contract, and reclaim disk.
   lens redecode [--all]              Re-run the decoder over previously-failed rows.
-  lens verify [--repair]             Check event rows and contract summaries.
+  lens verify [--repair]             Check event rows, contract summaries and batch checksums.
+  lens rollup rebuild                Recompute the daily (contract, topic, day) rollup table.
   lens migrate --down --to <n>       Roll back migrations above version <n>.
   lens export <path> [filters]       Write events as NDJSON, backend-portable. Filters:
                                     -c <id>, --from-ledger/--to-ledger <n>,
@@ -479,11 +480,15 @@ async function main(argv: string[]): Promise<number> {
           return 0;
         }
         for (const { kind, id, problems: rowProblems } of problems) {
-          const label = kind === 'contract_summary' ? `contract summary ${id}` : id;
+          const label =
+            kind === 'contract_summary' ? `contract summary ${id}` : kind === 'batch' ? `insert batch ${id}` : id;
           process.stderr.write(`[lens] ${label}: ${rowProblems.join('; ')}\n`);
         }
         if (values.repair) {
           for (const { kind, id } of problems) {
+            // A checksum mismatch means the raw XDR itself changed; there is
+            // nothing to recompute it from, so --repair reports it and moves on.
+            if (kind === 'batch') continue;
             if (kind === 'contract_summary') await store.repairContractSummary(id);
             else await store.repairRow(id);
           }
@@ -497,6 +502,21 @@ async function main(argv: string[]): Promise<number> {
         }
         process.stderr.write(`[lens] verify: ${problems.length} problem(s). Re-run with --repair to fix.\n`);
         return 1;
+      } finally {
+        await store.close();
+      }
+    }
+
+    case 'rollup': {
+      if (positionals[0] !== 'rebuild') {
+        process.stderr.write('[lens] usage: lens rollup rebuild\n');
+        return 2;
+      }
+      const store = new SqliteEventStore({ path: config.dbPath });
+      try {
+        const rows = await store.rebuildDailyRollup();
+        process.stderr.write(`[lens] rollup: rebuilt ${rows} (contract, topic, day) row(s)\n`);
+        return 0;
       } finally {
         await store.close();
       }
@@ -773,7 +793,7 @@ function generateCompletion(shell: string): string {
   local cur prev commands options
   cur="\${COMP_WORDS[COMP_CWORD]}"
   prev="\${COMP_WORDS[COMP_CWORD-1]}"
-  commands="doctor index seed stats tail prune redecode verify migrate export import backup restore spec completion config"
+  commands="doctor index seed stats tail prune redecode verify rollup migrate export import backup restore spec completion config"
   options="-c --contract -n --network -r --rpc-url -d --db --data-dir --start-ledger --page-size --page-size-min --page-size-max --reorg-depth --poll-interval --once --max-events --fixture --before-ledger --force --fix --topic --address --tx-hash --search --successful-only --from-ledger --to-ledger --from-time --to-time --json --only-missing --concurrency --end-ledger --type -h --help"
 
   if [ $COMP_CWORD -eq 1 ]; then

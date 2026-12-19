@@ -85,3 +85,20 @@ $ curl -s localhost:8080/contracts/CB3IUO2Y5NFH7LDX5EOLA63WO7QSYJSOBMMZESLBC62DE
 `lens seed` loads `fixtures/testnet-specs.json` alongside the event fixture —
 the real specs of the fixture's 20 contracts, captured from testnet — so a
 seeded instance shows typed events with no network at all.
+
+## Sorting by a typed field and listing distinct values
+
+With the typed field index on (`typedFieldIndex: true`):
+
+- `queryEvents({ sortTypedField: 'amount' })` orders by that field as a 64-bit
+  integer (the default; set `sortTypedAs: 'text'` to compare as text), with the
+  event id breaking ties. Events that lack the field are left out. Page with the
+  returned `nextCursor`, an opaque cursor holding the typed value and the event id,
+  so ties never repeat or skip rows. `direction: 'backward'` is not supported here.
+  The `(field_name, value, event_id)` indexes on `typed_event_fields` serve both the
+  filter and the `ORDER BY`. `packages/store/test/sqlite-store.test.js` checks this
+  with `EXPLAIN QUERY PLAN`.
+- `listTypedFieldValues({ contractId, eventName, field, limit, cursor })` returns
+  the most common values of one field for one contract and event name, with
+  counts, for filter dropdowns. Pages hold at most 100 values (default 20), and
+  you page with `nextCursor`.

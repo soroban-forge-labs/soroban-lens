@@ -19,7 +19,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { EventStore } from './store.js';
-import type { RawEventInput } from './types.js';
+import type { ContractSpecRecord, RawEventInput } from './types.js';
+import { decodeEvent, topicKey } from './decode.js';
+import { decodeTypedFields, decoderFromRecord } from './typed-fields.js';
 
 export interface EventStoreSuiteOptions {
   /** Human-readable name, used as the test suite's label. */
@@ -34,6 +36,21 @@ export interface EventStoreSuiteOptions {
    * failure. `fixtures/testnet-events.json` satisfies all of this.
    */
   fixtureEvents: RawEventInput[];
+  /**
+   * Opt-in typed-field coverage (#398, #399): a factory for a store with the
+   * typed field index on, the specs to load, and one contract/event/field
+   * combination in the fixture to exercise.
+   */
+  typed?: {
+    createStore: () => Promise<EventStore>;
+    specs: ContractSpecRecord[];
+    contractId: string;
+    eventName: string;
+    /** A field with repeated values, for distinct values and text-sort ties. */
+    valueField: string;
+    /** An integer field, for the numeric sort. */
+    numericField: string;
+  };
 }
 
 export function runEventStoreSuite(options: EventStoreSuiteOptions): void {
@@ -826,6 +843,143 @@ export function runEventStoreSuite(options: EventStoreSuiteOptions): void {
     assert.ok(page.events.every((e) => second.has(e.id)));
     await store.close();
   });
+
+  test(`[${name}] the daily rollup equals a rebuild and a raw recount, through replays and prunes (#400)`, async () => {
+    const store = await createStore();
+    const half = Math.floor(fixtureEvents.length / 2);
+    await store.insertEvents(fixtureEvents.slice(0, half));
+    await store.insertEvents(fixtureEvents.slice(half));
+    await store.insertEvents(fixtureEvents.slice(0, 3)); // a replayed batch must not double count
+    const ledgers = [...new Set(fixtureEvents.map((e) => e.ledger))].sort((a, b) => a - b);
+    await store.pruneBefore(ledgers[1]!);
+
+    const incremental = await store.listDailyRollup();
+    assert.ok(incremental.length > 0);
+    const total = incremental.reduce((sum, row) => sum + row.count, 0);
+    assert.equal(total, (await store.getStats()).eventCount);
+
+    assert.equal(await store.rebuildDailyRollup(), incremental.length);
+    assert.deepEqual(await store.listDailyRollup(), incremental, 'rebuild gives the same rows as incremental updates');
+
+    for (const contractId of contractIds) {
+      // fromLedger: 0 matches everything but forces the raw-row path.
+      const raw = await store.countByTimeBucket({ contractId, fromLedger: 0 }, 'day');
+      assert.deepEqual(await store.countByTimeBucket({ contractId }, 'day'), raw);
+    }
+    const topics = await store.countByTopic(1000);
+    for (const { topic, count } of topics) {
+      const page = await store.queryEvents({ topics: [topic], limit: 1000 });
+      assert.equal(count, page.total, `countByTopic for ${topic}`);
+    }
+    await store.close();
+  });
+
+  test(`[${name}] every freshly inserted batch passes its checksum, including after a prune (#395)`, async () => {
+    const store = await seeded();
+    await store.insertEvents(fixtureEvents.slice(0, 2)); // replay: nothing new, no new batch
+    const ledgers = [...new Set(fixtureEvents.map((e) => e.ledger))].sort((a, b) => a - b);
+    await store.pruneBefore(ledgers[1]!);
+    const batchProblems = (await store.checkIntegrity()).filter((p) => p.kind === 'batch');
+    assert.deepEqual(batchProblems, []);
+    await store.close();
+  });
+
+  const typed = options.typed;
+  if (typed) {
+    async function typedSeeded(): Promise<EventStore> {
+      const store = await typed!.createStore();
+      for (const spec of typed!.specs) await store.saveContractSpec(spec);
+      await store.insertEvents(fixtureEvents);
+      return store;
+    }
+
+    test(`[${name}] listTypedFieldValues returns capped, paginated distinct values with counts (#399)`, async () => {
+      const record = typed.specs.find((spec) => spec.contractId === typed.contractId)!;
+      const decoder = decoderFromRecord(record);
+      const expected = new Map<string, number>();
+      for (const raw of fixtureEvents) {
+        if (raw.contractId !== typed.contractId) continue;
+        const event = decodeEvent(raw);
+        if (topicKey(event.topics[0]) !== typed.eventName) continue;
+        for (const field of decodeTypedFields(decoder, event)) {
+          if (field.name === typed.valueField) expected.set(field.textValue, (expected.get(field.textValue) ?? 0) + 1);
+        }
+      }
+      assert.ok(expected.size >= 2, 'fixture needs at least two distinct values');
+
+      const store = await typedSeeded();
+      const seen: { value: string; count: number }[] = [];
+      let cursor: string | undefined;
+      do {
+        const page = await store.listTypedFieldValues({
+          contractId: typed.contractId,
+          eventName: typed.eventName,
+          field: typed.valueField,
+          limit: 1,
+          cursor,
+        });
+        assert.ok(page.values.length <= 1);
+        seen.push(...page.values);
+        cursor = page.nextCursor ?? undefined;
+      } while (cursor);
+      assert.deepEqual(new Map(seen.map((v) => [v.value, v.count])), expected);
+      for (let i = 1; i < seen.length; i++) {
+        assert.ok(seen[i - 1]!.count >= seen[i]!.count, 'most common first');
+      }
+      const all = await store.listTypedFieldValues({
+        contractId: typed.contractId,
+        eventName: typed.eventName,
+        field: typed.valueField,
+        limit: 10_000,
+      });
+      assert.ok(all.values.length <= 100, 'limit is capped');
+      await store.close();
+    });
+
+    for (const [label, field, sortTypedAs] of [
+      ['numeric', typed.numericField, 'numeric'],
+      ['text', typed.valueField, 'text'],
+    ] as const) {
+      test(`[${name}] sorting by a ${label} typed field pages stably through ties (#398)`, async () => {
+        const store = await typedSeeded();
+        for (const order of ['asc', 'desc'] as const) {
+          const whole = await store.queryEvents({ sortTypedField: field, sortTypedAs, order, limit: 1000 });
+          assert.ok(whole.events.length > 3);
+          const walked: string[] = [];
+          let cursor: string | undefined;
+          do {
+            const page = await store.queryEvents({ sortTypedField: field, sortTypedAs, order, limit: 3, cursor });
+            walked.push(...page.events.map((e) => e.id));
+            cursor = page.nextCursor ?? undefined;
+          } while (cursor);
+          assert.deepEqual(walked, whole.events.map((e) => e.id), 'paging visits every row once, in order');
+
+          const record = new Map(typed.specs.map((spec) => [spec.contractId, decoderFromRecord(spec)]));
+          const keyOf = (id: string): string => {
+            const event = whole.events.find((e) => e.id === id)!;
+            const row = decodeTypedFields(record.get(event.contractId) ?? null, event).find((f) => f.name === field)!;
+            return sortTypedAs === 'numeric' ? row.numericValue! : row.textValue;
+          };
+          let ties = 0;
+          for (let i = 1; i < walked.length; i++) {
+            const a = keyOf(walked[i - 1]!);
+            const b = keyOf(walked[i]!);
+            if (a !== b) {
+              if (sortTypedAs === 'numeric') {
+                assert.ok(order === 'asc' ? BigInt(a) < BigInt(b) : BigInt(a) > BigInt(b), 'ordered by value');
+              }
+              continue;
+            }
+            ties++;
+            assert.ok(order === 'asc' ? walked[i - 1]! < walked[i]! : walked[i - 1]! > walked[i]!, 'ties by event id');
+          }
+          if (sortTypedAs === 'text') assert.ok(ties > 0, 'the fixture has tied values to page through');
+        }
+        await assert.rejects(() => store.queryEvents({ sortTypedField: field, cursor: 'not-a-cursor' }));
+        await store.close();
+      });
+    }
+  }
 
   test(`[${name}] close() does not throw`, async () => {
     const store = await createStore();
