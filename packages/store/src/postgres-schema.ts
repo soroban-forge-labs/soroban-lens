@@ -274,4 +274,29 @@ export const POSTGRES_MIGRATIONS: PostgresMigration[] = [
       DROP TABLE IF EXISTS typed_event_fields;
     `,
   },
+  {
+    version: 13,
+    name: 'contract-metadata',
+    up: `
+      CREATE TABLE contracts (
+        contract_id   TEXT    PRIMARY KEY,
+        wasm_hash     TEXT,
+        first_ledger  BIGINT  NOT NULL,
+        last_ledger   BIGINT  NOT NULL,
+        event_count   BIGINT  NOT NULL DEFAULT 0,
+        updated_at    TEXT    NOT NULL
+      );
+
+      INSERT INTO contracts (contract_id, wasm_hash, first_ledger, last_ledger, event_count, updated_at)
+      SELECT e.contract_id,
+             (SELECT cs.wasm_hash FROM contract_specs cs WHERE cs.contract_id = e.contract_id),
+             MIN(e.ledger), MAX(e.ledger), COUNT(*), MAX(e.ledger_closed_at)
+        FROM events e
+       GROUP BY e.contract_id
+      ON CONFLICT (contract_id) DO NOTHING;
+    `,
+    down: `
+      DROP TABLE IF EXISTS contracts;
+    `,
+  },
 ];

@@ -374,6 +374,33 @@ export const MIGRATIONS: Migration[] = [
       DROP TABLE IF EXISTS typed_event_fields;
     `,
   },
+  {
+    version: 13,
+    name: 'contract-metadata',
+    up: `
+      -- Current Wasm hash, first/last seen ledger and event count per
+      -- contract, maintained during ingest (#183) so /contracts can answer
+      -- without scanning events. Distinct from contract_summaries (event
+      -- counts only, no Wasm hash) and contract_specs (spec entries only).
+      CREATE TABLE contracts (
+        contract_id   TEXT    PRIMARY KEY,
+        wasm_hash     TEXT,
+        first_ledger  INTEGER NOT NULL,
+        last_ledger   INTEGER NOT NULL,
+        event_count   INTEGER NOT NULL DEFAULT 0,
+        updated_at    TEXT    NOT NULL
+      ) WITHOUT ROWID;
+
+      -- Backfill from existing events plus any already-known Wasm hash.
+      INSERT OR IGNORE INTO contracts (contract_id, wasm_hash, first_ledger, last_ledger, event_count, updated_at)
+      SELECT e.contract_id,
+             (SELECT cs.wasm_hash FROM contract_specs cs WHERE cs.contract_id = e.contract_id),
+             MIN(e.ledger), MAX(e.ledger), COUNT(*), MAX(e.ledger_closed_at)
+        FROM events e
+       GROUP BY e.contract_id;
+    `,
+    down: `DROP TABLE IF EXISTS contracts;`,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION: number = MIGRATIONS.reduce(
