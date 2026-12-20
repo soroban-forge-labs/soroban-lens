@@ -19,6 +19,7 @@ export type {
   StreamState,
   StoreStats,
   ContractSpecRecord,
+  ContractSpecVersion,
   TypedEvent,
   TypedField,
   ListTopicsOptions,
@@ -65,6 +66,8 @@ export {
 } from './decode.js';
 export {
   ContractTypedDecoder,
+  ContractSpecTimeline,
+  executableUpdateWasmHash,
   SpecCache,
   STELLAR_ASSET_SPEC_ENTRIES,
   specEntriesFromWasm,

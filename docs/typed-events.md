@@ -38,6 +38,48 @@ A definite "no spec" is remembered and re-checked after six hours, because a
 contract that does not exist yet can be deployed, and one can be upgraded.
 After an upgrade you know about, `lens spec fetch -c <id>` refreshes it now.
 
+## Contract upgrades
+
+A contract upgraded to new Wasm can rename an event's fields, retype them or
+drop the event. Reading an old event with the new spec would give it the wrong
+names, or quietly no typed view at all, so specs are kept per Wasm version
+([ADR-010](adr/010-spec-per-wasm-version.md)): each event is decoded with the
+spec that was live at its ledger, and `typed.wasmHash` says which one that was.
+
+```jsonc
+"typed": {
+  "name": "transfer",
+  "source": "wasm",
+  "wasmHash": "247438c22fdb5710b4232e4422bac01099b9c75eb04ba9465d13dc6e13725837",
+  "fields": [ … ]
+}
+```
+
+A refresh that finds a new Wasm hash starts a new version. The ledger it
+starts at comes from, in order:
+
+1. `--from-ledger <n>` on `lens spec import`, when you know it;
+2. the `executable_update` system event the network emits on every upgrade,
+   when the indexer stored it — it does unless `--type` / `LENS_EVENT_TYPE`
+   limits it to contract events;
+3. otherwise the ledger after the newest event already stored for the
+   contract: everything indexed so far is taken to predate the upgrade.
+
+The third is a guess, and refreshing soon after an upgrade keeps it close.
+`lens spec versions -c <id>` shows the history, and importing a Wasm with
+`--from-ledger` corrects it:
+
+```bash
+lens spec versions -c CB3I…ULC
+lens spec import -c CB3I…ULC ./old-build.wasm --from-ledger 0
+lens spec import -c CB3I…ULC ./new-build.wasm --from-ledger 51203117
+```
+
+A contract's first version covers everything before it too, so a contract
+never upgraded decodes exactly as before. Databases from earlier releases
+migrate in place: each stored spec becomes its contract's first version,
+with no re-fetch.
+
 ## What it never does
 
 - **Replace the generic decoding.** `topics` and `value` are always present.
@@ -46,7 +88,8 @@ After an upgrade you know about, `lens spec fetch -c <id>` refreshes it now.
   wrong one.
 - **Rewrite generic event rows.** The typed view is still computed when the API
   reads an event, from the raw XDR that is always kept. A spec fetched today
-  also backfills the optional `typed_event_fields` side index for older events.
+  also backfills the optional `typed_event_fields` side index for older events,
+  each with the version live at its own ledger.
 
 ## Filtering typed fields
 

@@ -1,5 +1,6 @@
 import type {
   ContractSpecRecord,
+  ContractSpecVersion,
   TimeBucket,
   TimeBucketCount,
   TopicCount,
@@ -141,13 +142,38 @@ export interface EventStore {
   getStats(): Promise<StoreStats>;
 
   /**
-   * Record what a spec lookup found for one contract (#33), replacing any
-   * earlier record — a refresh after a Wasm upgrade overwrites, not appends.
+   * Record what a spec lookup found for one contract (#33).
+   *
+   * The contract's current record is replaced, but its spec history is kept
+   * (#157): a record carrying a `wasmHash` is stored per Wasm hash, and a hash
+   * that differs from the contract's current one starts a new version, so
+   * events from before an upgrade keep decoding with the spec they were
+   * emitted under. The new version starts at:
+   *
+   * 1. `record.fromLedger`, when the caller knows it;
+   * 2. else the ledger of a stored `executable_update` system event that
+   *    switched the contract to this hash — exact, when system events are
+   *    indexed;
+   * 3. else the ledger after the contract's newest stored event: everything
+   *    already indexed is taken to predate the upgrade.
+   *
+   * A contract's first version starts at ledger 0. Saving the same hash again
+   * (a refresh that found no upgrade) adds no version. Importing an older
+   * Wasm with an explicit `fromLedger` below the current version's adds that
+   * version to the history without replacing the current record.
    */
   saveContractSpec(record: ContractSpecRecord): Promise<void>;
 
   /** The stored spec record for a contract, or `null` if it was never looked up. */
   getContractSpec(contractId: string): Promise<ContractSpecRecord | null>;
+
+  /**
+   * Every Wasm version of a contract's spec, oldest first, entries included
+   * (#157). Empty for a contract with no Wasm hash on record — a Stellar Asset
+   * Contract, or one never looked up — whose events decode with
+   * `getContractSpec` alone.
+   */
+  listContractSpecVersions(contractId: string): Promise<ContractSpecVersion[]>;
 
   /** Every stored spec record, without the entries themselves, ordered by contract id. */
   listContractSpecs(): Promise<Omit<ContractSpecRecord, 'entriesXdr'>[]>;

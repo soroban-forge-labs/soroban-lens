@@ -83,6 +83,13 @@ export interface TypedEvent {
   name: string;
   /** Where the spec came from: the contract's own Wasm, or the built-in Stellar Asset Contract spec. */
   source: 'wasm' | 'stellar-asset';
+  /**
+   * Hex hash of the Wasm whose spec decoded this event (#157). A contract
+   * upgraded to new Wasm keeps one spec per version, and each event is read
+   * with the version that was live at its ledger; this says which one that
+   * was. Absent for the built-in Stellar Asset Contract spec.
+   */
+  wasmHash?: string;
   fields: TypedField[];
 }
 
@@ -101,6 +108,14 @@ export interface ContractSpecRecord {
   source: 'wasm' | 'stellar-asset' | 'none';
   /** Hex hash of the Wasm the entries were read from, so an upgrade is detectable. */
   wasmHash?: string | undefined;
+  /**
+   * The first ledger at which this Wasm was the contract's code, when the
+   * caller knows it (#157) — `lens spec import --from-ledger`. On save, a
+   * `wasmHash` that differs from the contract's current one starts a new spec
+   * version here; without it the store finds the ledger itself (see
+   * `EventStore.saveContractSpec`). Ignored for records without a `wasmHash`.
+   */
+  fromLedger?: number | undefined;
   /** Base64 XDR `ScSpecEntry` values. Empty unless `source` is `wasm`. */
   entriesXdr: string[];
   /** How many SEP-48 events the spec declares — zero means nothing will ever match. */
@@ -108,6 +123,30 @@ export interface ContractSpecRecord {
   /** Why the lookup produced nothing, when `source` is `none`. */
   error?: string | undefined;
   /** ISO 8601. */
+  fetchedAt: string;
+}
+
+/**
+ * One Wasm version of a contract's spec (#157): the entries read from that
+ * Wasm, and the ledger from which it was the contract's code. A contract that
+ * was never upgraded has one version, starting at ledger 0. Specs are stored
+ * per Wasm hash, so two contracts running the same Wasm share its entries.
+ */
+export interface ContractSpecVersion {
+  contractId: string;
+  /** Hex hash of the Wasm. */
+  wasmHash: string;
+  /**
+   * First ledger this version covers; it runs until the next version's
+   * `fromLedger`. An event older than a contract's first recorded version is
+   * read with that first version, the closest spec known for it.
+   */
+  fromLedger: number;
+  /** Base64 XDR `ScSpecEntry` values. Empty when the Wasm carries no readable spec. */
+  entriesXdr: string[];
+  /** How many SEP-48 events this version declares. */
+  eventCount: number;
+  /** ISO 8601: when this Wasm's spec was first stored. */
   fetchedAt: string;
 }
 

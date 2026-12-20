@@ -8,7 +8,7 @@ import {
   type ReadWorkerData,
 } from './pool-protocol.js';
 import type { EventStore, PruneFilter, PruneToSizeResult } from './store.js';
-import type { ListTopicsOptions } from './types.js';
+import type { ContractSpecVersion, ListTopicsOptions } from './types.js';
 import type {
   AddressContractSummary,
   ContractPage,
@@ -303,6 +303,10 @@ export class PooledSqliteEventStore implements EventStore {
 
   async getContractSpec(contractId: string): Promise<ContractSpecRecord | null> {
     return this.#read('getContractSpec', [contractId]);
+  }
+
+  async listContractSpecVersions(contractId: string): Promise<ContractSpecVersion[]> {
+    return this.#read('listContractSpecVersions', [contractId]);
   }
 
   async listContractSpecs(): Promise<Omit<ContractSpecRecord, 'entriesXdr'>[]> {

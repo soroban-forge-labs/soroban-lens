@@ -21,6 +21,7 @@ import { restoreBackup } from './backup.js';
 import { assertContractIds, isContractId, CONTRACT_ID_HINT, loadContractIdsFromFile, ContractFileParseError } from '@soroban-lens/ingest';
 import {
   describeSpecRecord,
+  describeSpecVersion,
   lookupContractSpec,
   recordFromWasmFile,
   rpcSpecSource,
@@ -50,7 +51,9 @@ Usage:
   lens spec [list]                   Show which contracts have a spec for typed decoding.
   lens spec fetch -c <id>            Look a contract's spec up on-chain now (refreshes it).
   lens spec refresh [--only-missing] Re-fetch every stored contract's spec (or only the missing ones).
-  lens spec import -c <id> <wasm>    Use a local Wasm build's spec for a contract.
+  lens spec import -c <id> <wasm>    Use a local Wasm build's spec for a contract. With
+                                    --from-ledger <n>, as the version live from that ledger.
+  lens spec versions -c <id>         Show each Wasm version of a contract's spec and its first ledger.
   lens config [options]              Print each resolved setting, its value and where it came from
                                      (flag, env or default).
   lens completion [bash|zsh|fish]    Generate shell auto-completion script.
@@ -658,8 +661,8 @@ async function main(argv: string[]): Promise<number> {
           for (const record of records) process.stdout.write(`${describeSpecRecord(record)}\n`);
           return 0;
         }
-        if (sub !== 'fetch' && sub !== 'import' && sub !== 'refresh') {
-          process.stderr.write(`error: unknown spec subcommand "${sub}" (list | fetch | refresh | import)\n`);
+        if (sub !== 'fetch' && sub !== 'import' && sub !== 'refresh' && sub !== 'versions') {
+          process.stderr.write(`error: unknown spec subcommand "${sub}" (list | fetch | refresh | import | versions)\n`);
           return 2;
         }
 
@@ -719,13 +722,38 @@ async function main(argv: string[]): Promise<number> {
         }
         assertContractIds(config.contractIds);
 
+        if (sub === 'versions') {
+          for (const id of config.contractIds) {
+            const versions = await store.listContractSpecVersions(id);
+            if (versions.length === 0) {
+              const record = await store.getContractSpec(id);
+              process.stdout.write(
+                record ? `${describeSpecRecord(record)} (no Wasm versions)\n` : `${id}: no spec stored\n`,
+              );
+            }
+            for (const version of versions) process.stdout.write(`${describeSpecVersion(version)}\n`);
+          }
+          return 0;
+        }
+
         if (sub === 'import') {
           const wasmPath = positionals[1];
           if (!wasmPath || config.contractIds.length !== 1) {
             process.stderr.write('error: lens spec import takes exactly one -c <id> and a .wasm path\n');
             return 2;
           }
-          const record = await recordFromWasmFile(config.contractIds[0]!, wasmPath);
+          let fromLedger: number | undefined;
+          if (values['from-ledger'] !== undefined) {
+            fromLedger = Number(values['from-ledger']);
+            if (!Number.isInteger(fromLedger) || fromLedger < 0) {
+              process.stderr.write(`error: --from-ledger must be a non-negative integer, got "${values['from-ledger']}"\n`);
+              return 2;
+            }
+          }
+          const record = {
+            ...(await recordFromWasmFile(config.contractIds[0]!, wasmPath)),
+            ...(fromLedger !== undefined ? { fromLedger } : {}),
+          };
           await store.saveContractSpec(record);
           process.stdout.write(`${describeSpecRecord(record)}\n`);
           return record.source === 'none' ? 1 : 0;
@@ -814,7 +842,7 @@ _lens() {
     'migrate:Roll migrations forward or back'
     'export:Write an NDJSON snapshot'
     'import:Load an NDJSON snapshot'
-    'spec:Contract specs for typed decoding (list|fetch|refresh|import)'
+    'spec:Contract specs for typed decoding (list|fetch|refresh|import|versions)'
     'config:Print the resolved configuration'
     'completion:Generate shell autocompletions'
   )

@@ -2112,6 +2112,14 @@
             ],
             "description": "`wasm`: the contract's own spec. `stellar-asset`: the built-in Stellar Asset Contract spec (CAP-46-6, CAP-67)."
           },
+          "wasmHash": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "Hex SHA-256 of the Wasm whose spec decoded this event. A contract upgraded to new Wasm keeps a spec per version, and each event is read with the version that was live at its ledger; this says which one. Absent for the built-in Stellar Asset Contract spec.",
+            "examples": [
+              "247438c22fdb5710b4232e4422bac01099b9c75eb04ba9465d13dc6e13725837"
+            ]
+          },
           "fields": {
             "type": "array",
             "items": {

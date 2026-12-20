@@ -115,6 +115,9 @@ export const en = {
   detailPositionValue: 'tx {txIndex} / op {opIndex}',
   typedSourceBuiltIn: 'decoded with the built-in Stellar Asset Contract spec',
   typedSourceOwn: "decoded with the contract's own spec",
+  /** Receives the short Wasm hash as {hash} (#157). */
+  typedSourceWasm: "decoded with the contract's own spec, Wasm {hash}",
+  typedWasmHashTitle: 'The Wasm version that was live at this ledger: {hash}',
   topicsHeading: 'Topics',
   valueHeading: 'Value',
   rawXdr: 'Raw XDR',

@@ -27,6 +27,7 @@ export const READ_METHODS = [
   'getStats',
   'healthCheck',
   'getContractSpec',
+  'listContractSpecVersions',
   'listContractSpecs',
   'loadStreamState',
   'listStreamStates',

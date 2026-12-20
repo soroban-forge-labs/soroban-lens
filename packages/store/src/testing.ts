@@ -640,6 +640,50 @@ export function runEventStoreSuite(options: EventStoreSuiteOptions): void {
     await store.close();
   });
 
+  test(`[${name}] contract specs keep one version per Wasm hash (#157)`, async () => {
+    const store = await createStore();
+    const id = 'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC';
+    const v1 = {
+      contractId: id, source: 'wasm' as const, wasmHash: '11'.repeat(32), entriesXdr: ['AAAA'],
+      eventCount: 1, fetchedAt: '2026-01-01T00:00:00Z',
+    };
+    const v2 = { ...v1, wasmHash: '22'.repeat(32), entriesXdr: ['BBBB'], fetchedAt: '2026-01-02T00:00:00Z' };
+    assert.deepEqual(await store.listContractSpecVersions(id), []);
+
+    await store.saveContractSpec(v1);
+    await store.saveContractSpec(v1);
+    await store.saveContractSpec({ ...v2, fromLedger: 500 });
+    assert.deepEqual(
+      (await store.listContractSpecVersions(id)).map((v) => [v.fromLedger, v.wasmHash, v.entriesXdr]),
+      [[0, v1.wasmHash, ['AAAA']], [500, v2.wasmHash, ['BBBB']]],
+      'a re-save of the same Wasm adds nothing; a new hash starts a version',
+    );
+    assert.equal((await store.getContractSpec(id))?.wasmHash, v2.wasmHash);
+
+    // An older Wasm learned about later joins the history without becoming current.
+    await store.saveContractSpec({ ...v1, wasmHash: '33'.repeat(32), fromLedger: 100 });
+    assert.deepEqual((await store.listContractSpecVersions(id)).map((v) => v.fromLedger), [0, 100, 500]);
+    assert.equal((await store.getContractSpec(id))?.wasmHash, v2.wasmHash);
+    assert.equal((await store.listContractSpecs()).length, 1, 'still one current record per contract');
+    await store.close();
+  });
+
+  test(`[${name}] an upgrade saved with no ledger starts after the newest stored event (#157)`, async () => {
+    const store = await seeded();
+    const last = Math.max(...fixtureEvents.filter((e) => e.contractId === someContract).map((e) => e.ledger));
+    const v1 = {
+      contractId: someContract, source: 'wasm' as const, wasmHash: '44'.repeat(32), entriesXdr: [],
+      eventCount: 0, fetchedAt: '2026-01-01T00:00:00Z',
+    };
+    await store.saveContractSpec(v1);
+    await store.saveContractSpec({ ...v1, wasmHash: '55'.repeat(32) });
+    assert.deepEqual(
+      (await store.listContractSpecVersions(someContract)).map((v) => v.fromLedger),
+      [0, last + 1],
+    );
+    await store.close();
+  });
+
   test(`[${name}] checkIntegrity reports nothing on a freshly-inserted store`, async () => {
     const store = await seeded();
     assert.deepEqual(await store.checkIntegrity(), []);

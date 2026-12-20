@@ -374,6 +374,53 @@ export const MIGRATIONS: Migration[] = [
       DROP TABLE IF EXISTS typed_event_fields;
     `,
   },
+  {
+    version: 13,
+    name: 'contract-spec-versions',
+    up: `
+      -- A spec per Wasm hash, and the ledger from which each contract ran
+      -- each Wasm (#157). contract_specs stays as the contract's current
+      -- lookup; these two keep its history, so an event from before an
+      -- upgrade still decodes with the spec it was emitted under.
+      --
+      -- Keyed by hash because the hash is the Wasm: two contracts running
+      -- the same code share one row of entries.
+      CREATE TABLE wasm_specs (
+        wasm_hash    TEXT    PRIMARY KEY,
+        entries_xdr  TEXT    NOT NULL DEFAULT '[]',
+        event_count  INTEGER NOT NULL DEFAULT 0,
+        fetched_at   TEXT    NOT NULL
+      ) WITHOUT ROWID;
+
+      -- One row per Wasm a contract has run: it covers from_ledger up to
+      -- the next row's from_ledger.
+      CREATE TABLE contract_spec_versions (
+        contract_id  TEXT    NOT NULL,
+        from_ledger  INTEGER NOT NULL,
+        wasm_hash    TEXT    NOT NULL REFERENCES wasm_specs (wasm_hash),
+        PRIMARY KEY (contract_id, from_ledger)
+      ) WITHOUT ROWID;
+
+      -- Existing lookups become each contract's first version, from ledger
+      -- 0, out of what is already stored: no re-fetch. A record without a
+      -- hash (a Stellar Asset Contract) has no Wasm to version and keeps
+      -- decoding from contract_specs alone.
+      INSERT OR IGNORE INTO wasm_specs (wasm_hash, entries_xdr, event_count, fetched_at)
+      SELECT wasm_hash, entries_xdr, event_count, fetched_at
+        FROM contract_specs
+       WHERE wasm_hash IS NOT NULL AND source <> 'stellar-asset'
+       ORDER BY source = 'wasm' DESC, fetched_at;
+
+      INSERT INTO contract_spec_versions (contract_id, from_ledger, wasm_hash)
+      SELECT contract_id, 0, wasm_hash
+        FROM contract_specs
+       WHERE wasm_hash IS NOT NULL AND source <> 'stellar-asset';
+    `,
+    down: `
+      DROP TABLE IF EXISTS contract_spec_versions;
+      DROP TABLE IF EXISTS wasm_specs;
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION: number = MIGRATIONS.reduce(
