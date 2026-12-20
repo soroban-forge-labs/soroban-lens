@@ -96,6 +96,12 @@ export interface WebhookFilter {
   /** Topic prefix, as on the REST routes; `null` is a wildcard for that position. */
   topics?: (string | null)[];
   address?: string;
+  typedField?: string;
+  typedValue?: string;
+  typedGt?: string;
+  typedGte?: string;
+  typedLt?: string;
+  typedLte?: string;
 }
 
 export interface DeadLetter {
@@ -390,7 +396,7 @@ interface Subscription {
   deadLetters: DeadLetter[];
 }
 
-const FILTER_KEYS = new Set(['contractId', 'topics', 'address']);
+const FILTER_KEYS = new Set(['contractId', 'topics', 'address', 'typedField', 'typedValue', 'typedGt', 'typedGte', 'typedLt', 'typedLte']);
 
 export class WebhookManager {
   private readonly subs = new Map<string, Subscription>();
@@ -563,7 +569,7 @@ export class WebhookManager {
     for (const key of Object.keys(input)) {
       if (!FILTER_KEYS.has(key)) {
         throw ApiError.badRequest(
-          `Unknown filter field "${key}". Supported: contractId, topics, address.`,
+          `Unknown filter field "${key}". Supported: contractId, topics, address, typedField, typedValue, typedGt, typedGte, typedLt, typedLte.`,
           'filter',
         );
       }
@@ -584,6 +590,15 @@ export class WebhookManager {
       }
       for (const topic of topics as (string | null)[]) params.append('topic', topic ?? '*');
     }
+    for (const key of ['typedField', 'typedValue', 'typedGt', 'typedGte', 'typedLt', 'typedLte'] as const) {
+      const value = input[key];
+      if (value !== undefined) {
+        if (typeof value !== 'string') {
+          throw ApiError.badRequest(`"filter.${key}" must be a string.`, 'filter');
+        }
+        params.set(key, value);
+      }
+    }
     const query = parseEventQuery(params);
     const contractId =
       typeof input['contractId'] === 'string' ? assertContractId(input['contractId']) : undefined;
@@ -591,6 +606,12 @@ export class WebhookManager {
       ...(contractId !== undefined ? { contractId } : {}),
       ...(query.topics ? { topics: query.topics } : {}),
       ...(query.address ? { address: query.address } : {}),
+      ...(query.typedField !== undefined ? { typedField: query.typedField } : {}),
+      ...(query.typedValue !== undefined ? { typedValue: query.typedValue } : {}),
+      ...(query.typedGt !== undefined ? { typedGt: query.typedGt } : {}),
+      ...(query.typedGte !== undefined ? { typedGte: query.typedGte } : {}),
+      ...(query.typedLt !== undefined ? { typedLt: query.typedLt } : {}),
+      ...(query.typedLte !== undefined ? { typedLte: query.typedLte } : {}),
     };
   }
 

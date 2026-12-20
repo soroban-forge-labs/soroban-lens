@@ -14,7 +14,7 @@ const UNKNOWN_CONTRACT = 'CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5
 
 // Routes the spec documents that are exercised elsewhere or are not JSON bodies:
 // the SSE stream's success case, and the opt-in POST/DELETE/GraphQL surfaces.
-const NOT_COVERED_HERE = new Set(['/openapi.json', '/graphql', '/webhooks', '/webhooks/{webhookId}', '/webhooks/{webhookId}/dead-letters']);
+const NOT_COVERED_HERE = new Set(['/openapi.json', '/graphql', '/webhooks', '/webhooks/{webhookId}', '/webhooks/{webhookId}/dead-letters', '/batch']);
 
 // [template, concrete path, expected status]
 const CASES = [

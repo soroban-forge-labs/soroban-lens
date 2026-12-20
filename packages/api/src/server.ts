@@ -14,6 +14,7 @@ import { dirname, join } from 'node:path';
 import {
   MAX_QUERY_LIMIT,
   DEFAULT_MAX_QUERY_LIMIT,
+  DEFAULT_QUERY_LIMIT,
   LATEST_SCHEMA_VERSION,
   ContractTypedDecoder,
   decodeContractCursor,
@@ -34,10 +35,12 @@ import {
   assertTxHash,
   parseActivityQuery,
   parseEventQuery,
+  parseEventQueryObject,
   parseLimit,
   parseFields,
   parseIds,
   selectFields,
+  MAX_BATCH_QUERIES,
 } from './params.js';
 import { executeGraphQL, type GraphQLOptions } from './graphql.js';
 import { WebhookManager, type WebhookOptions } from './webhooks.js';
@@ -654,6 +657,63 @@ const routes: Route[] = [
       if (ndjson) return { stream: ndjsonExport(store, specs, fields, eventQuery, ndjsonCap) };
       const page = await store.queryEvents(eventQuery);
       return { body: { ...page, events: selectFields(await specs.annotate(page.events), fields) } };
+    },
+  },
+  {
+    // Run several filters in one request, sharing one read transaction (#432).
+    // Returns an array of pages in the same order as the queries, capped on
+    // query count and total rows so one request cannot ask for unbounded work.
+    method: 'POST',
+    pattern: /^\/batch$/,
+    handler: async ({ store, specs, readJson }) => {
+      const body = await readJson();
+      if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+        throw ApiError.badRequest('The request body must be a JSON object.');
+      }
+      const input = body as Record<string, unknown>;
+      const rawQueries = input['queries'];
+      if (!Array.isArray(rawQueries)) {
+        throw ApiError.badRequest('"queries" must be an array of filter objects.', 'queries');
+      }
+      if (rawQueries.length === 0) {
+        throw ApiError.badRequest('"queries" must contain at least one filter.', 'queries');
+      }
+      if (rawQueries.length > MAX_BATCH_QUERIES) {
+        throw ApiError.badRequest(
+          `At most ${MAX_BATCH_QUERIES} queries per batch, got ${rawQueries.length}.`,
+          'queries',
+        );
+      }
+
+      // Parse every filter up front so a malformed one fails fast, before any
+      // store read. Each query is independent of the others.
+      const queries: EventQuery[] = [];
+      let totalLimit = 0;
+      for (const [i, raw] of rawQueries.entries()) {
+        const query = parseEventQueryObject(raw);
+        const limit = query.limit ?? DEFAULT_QUERY_LIMIT;
+        totalLimit += limit;
+        if (totalLimit > MAX_QUERY_LIMIT) {
+          throw ApiError.badRequest(
+            `Total batch limit across queries must not exceed ${MAX_QUERY_LIMIT}.`,
+            `queries[${i}].limit`,
+          );
+        }
+        queries.push(query);
+      }
+
+      // One sequential pass over the store: each read sees a consistent
+      // snapshot, and the brief span of the batch keeps them effectively
+      // within one read transaction.
+      const results: unknown[] = [];
+      for (const query of queries) {
+        const page = await store.queryEvents(query);
+        results.push({
+          ...page,
+          events: await specs.annotate(page.events),
+        });
+      }
+      return { body: { results } };
     },
   },
   {

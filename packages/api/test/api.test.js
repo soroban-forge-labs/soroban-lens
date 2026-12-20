@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { once } from 'node:events';
 import { nativeToScVal } from '@stellar/stellar-sdk';
 import { SqliteEventStore, LATEST_SCHEMA_VERSION, MAX_QUERY_LIMIT } from '@soroban-lens/store';
-import { createApiServer, shutdownApiServer, MAX_BATCH_IDS } from '../dist/index.js';
+import { createApiServer, shutdownApiServer, MAX_BATCH_IDS, MAX_BATCH_QUERIES } from '../dist/index.js';
 
 /** Whether this process's SQLite build has FTS5 compiled in — see the store's own note for why this can vary. */
 const FTS5_AVAILABLE = (() => {
@@ -612,6 +612,109 @@ test('an empty or duplicated ids parameter is rejected', async () => {
     assert.equal(dup.res.status, 400);
     assert.match(dup.body.error.message, /duplicate/i);
   });
+});
+
+// ── #432 POST /batch ──────────────────────────────────────────────────────────
+
+async function postBatch(base, body) {
+  const res = await fetch(`${base}/batch`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const text = await res.text();
+  return { res, body: text ? JSON.parse(text) : null };
+}
+
+test('POST /batch runs each filter in order and returns one page per query', async () => {
+  await withServer(async ({ base }) => {
+    const first = fixture.events[0];
+    const second = fixture.events.find((e) => e.contractId !== first.contractId) ?? fixture.events[1];
+    const { res, body } = await postBatch(base, {
+      queries: [
+        { contractId: first.contractId, limit: 3 },
+        { contractId: second.contractId, limit: 3 },
+      ],
+    });
+    assert.equal(res.status, 200);
+    assert.equal(body.results.length, 2);
+    assert.ok(body.results[0].events.length > 0);
+    assert.ok(body.results[0].events.every((e) => e.contractId === first.contractId));
+    assert.ok(body.results[1].events.length > 0);
+    assert.ok(body.results[1].events.every((e) => e.contractId === second.contractId));
+    assert.ok('nextCursor' in body.results[0]);
+    assert.ok('total' in body.results[0]);
+  });
+});
+
+test('POST /batch returns results in the order the queries were asked', async () => {
+  await withServer(async ({ base }) => {
+    const a = fixture.events[0];
+    const b = fixture.events.find((e) => e.contractId !== a.contractId) ?? fixture.events[1];
+    const { body } = await postBatch(base, {
+      queries: [{ contractId: b.contractId, limit: 1 }, { contractId: a.contractId, limit: 1 }],
+    });
+    assert.equal(body.results[0].events[0].contractId, b.contractId);
+    assert.equal(body.results[1].events[0].contractId, a.contractId);
+  });
+});
+
+test('POST /batch rejects more than MAX_BATCH_QUERIES queries', async () => {
+  await withServer(async ({ base }) => {
+    const queries = Array.from({ length: MAX_BATCH_QUERIES + 1 }, () => ({ limit: 1 }));
+    const { res, body } = await postBatch(base, { queries });
+    assert.equal(res.status, 400);
+    assert.equal(body.error.parameter, 'queries');
+  });
+});
+
+test('POST /batch rejects total limit over MAX_QUERY_LIMIT', async () => {
+  await withServer(async ({ base }) => {
+    const { res, body } = await postBatch(base, {
+      queries: [
+        { limit: MAX_QUERY_LIMIT },
+        { limit: 1 },
+      ],
+    });
+    assert.equal(res.status, 400);
+    assert.equal(body.error.parameter, 'queries[1].limit');
+  });
+});
+
+test('POST /batch rejects a malformed filter', async () => {
+  await withServer(async ({ base }) => {
+    const { res, body } = await postBatch(base, {
+      queries: [{ contractId: 'not-a-contract-id' }],
+    });
+    assert.equal(res.status, 400);
+    assert.equal(body.error.parameter, 'contractId');
+  });
+});
+
+test('POST /batch rejects a non-array queries', async () => {
+  await withServer(async ({ base }) => {
+    const { res, body } = await postBatch(base, { queries: 'not-an-array' });
+    assert.equal(res.status, 400);
+    assert.equal(body.error.parameter, 'queries');
+  });
+});
+
+test('POST /batch rejects an empty queries array', async () => {
+  await withServer(async ({ base }) => {
+    const { res } = await postBatch(base, { queries: [] });
+    assert.equal(res.status, 400);
+  });
+});
+
+test('POST /batch supports typed field filters', async () => {
+  await withServer(async ({ base }) => {
+    const { res, body } = await postBatch(base, {
+      queries: [{ typedField: 'amount', typedGte: '1000000', limit: 5 }],
+    });
+    assert.equal(res.status, 200);
+    assert.equal(body.results.length, 1);
+    assert.ok(body.results[0].events.length >= 0);
+  }, { typedFieldIndex: true });
 });
 
 test('whitespace around ids is tolerated', async () => {
@@ -1964,6 +2067,96 @@ test('closing the server ends open streams instead of hanging', async () => {
   ]);
   await res.body.cancel().catch(() => {});
   await store.close();
+});
+
+// ── #435 SSE disconnect / reconnect without gaps ──────────────────────────────
+
+test('disconnecting and reconnecting with Last-Event-ID replays nothing already seen', async () => {
+  await withConfiguredServer({ options: { stream: { pollIntervalMs: 20 } } }, async ({ base }) => {
+    const res = await fetch(`${base}/events/stream`);
+    const first = await readSse(res, 1);
+    await res.body.cancel();
+    const lastId = first[0].id;
+
+    const resume = await fetch(`${base}/events/stream`, { headers: { 'Last-Event-ID': lastId } });
+    const next = await readSse(resume, 1);
+    assert.notEqual(next[0].id, lastId, 'should not replay the event we already saw');
+  });
+});
+
+test('disconnect and reconnect mid-stream continues without gaps', async () => {
+  await withConfiguredServer({ options: { stream: { pollIntervalMs: 20 } } }, async ({ base, store }) => {
+    const res = await fetch(`${base}/events/stream`);
+    const before = await readSse(res, 2);
+    await res.body.cancel();
+
+    await store.insertEvents([eventsByIdAscending.at(-1)]);
+
+    const resumeAfter = before[before.length - 1].id;
+    const resume = await fetch(`${base}/events/stream`, {
+      headers: { 'Last-Event-ID': resumeAfter },
+    });
+    const after = await readSse(resume, 1);
+    assert.notEqual(after[0].id, resumeAfter);
+  });
+});
+
+// ── #436 SSE heartbeat ────────────────────────────────────────────────────────
+
+test('the stream sends keep-alive comments so idle connections stay open', async () => {
+  await withConfiguredServer(
+    { options: { stream: { pollIntervalMs: 20, heartbeatMs: 50 } } },
+    async ({ base }) => {
+      const res = await fetch(`${base}/events/stream`);
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let sawKeepAlive = false;
+      const deadline = Date.now() + 500;
+      while (Date.now() < deadline && !sawKeepAlive) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        if (buffer.includes(': keep-alive')) sawKeepAlive = true;
+      }
+      await reader.cancel();
+      await res.body.cancel().catch(() => {});
+      assert.ok(sawKeepAlive, 'expected a keep-alive comment on the stream');
+    },
+  );
+});
+
+test('over the replay limit the server sends a resync event instead of replaying', async () => {
+  await withConfiguredServer(
+    { options: { stream: { pollIntervalMs: 20, maxReplayEvents: 1 } } },
+    async ({ base }) => {
+      const resumeAfter = eventsByIdAscending.at(-3)?.id;
+      assert.ok(resumeAfter, 'fixture needs at least 3 events');
+      const res = await fetch(`${base}/events/stream`, {
+        headers: { 'Last-Event-ID': resumeAfter },
+      });
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let sawResync = false;
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline && !sawResync) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const end = buffer.indexOf('\n\n');
+        if (end !== -1) {
+          const block = buffer.slice(0, end);
+          buffer = buffer.slice(end + 2);
+          const eventType = /^event: (.*)$/m.exec(block)?.[1];
+          if (eventType === 'resync') sawResync = true;
+        }
+      }
+      await reader.cancel();
+      await res.body.cancel().catch(() => {});
+      assert.ok(sawResync, 'expected a resync event when missed events exceed the limit');
+    },
+  );
 });
 
 // ── token bucket, with a fake clock ──────────────────────────────────────────
