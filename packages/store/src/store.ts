@@ -167,6 +167,14 @@ export interface EventStore {
   verifyCursors(): Promise<CursorCheck[]>;
 
   /**
+   * Drop the decoded form (`topics`/`value`) for events closed more than
+   * `olderThanDays` ago, keeping the raw XDR so they can be re-decoded on
+   * read (#413/#188). A no-op rerun only touches rows not already cold.
+   * @returns the number of rows marked cold.
+   */
+  dropDecodedBefore(olderThanDays: number): Promise<number>;
+
+  /**
    * Read-only liveness: the store is readable and at the expected schema.
    *
    * Safe to call on every request, so this is what the API's `/health` serves.

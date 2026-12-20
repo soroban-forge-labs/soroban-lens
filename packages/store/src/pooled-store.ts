@@ -419,6 +419,10 @@ export class PooledSqliteEventStore implements EventStore {
     return this.#writer.repairAllContractSummaries();
   }
 
+  async dropDecodedBefore(olderThanDays: number): Promise<number> {
+    return this.#writer.dropDecodedBefore(olderThanDays);
+  }
+
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;

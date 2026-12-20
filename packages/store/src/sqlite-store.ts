@@ -7,7 +7,16 @@ import { createReadStream } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
-import { decodeEvent, topicKey, topicType, extractAddresses, parseMuxedAddress, transferToMuxedId } from './decode.js';
+import {
+  decodeEvent,
+  decodeScVal,
+  topicKey,
+  topicType,
+  extractAddresses,
+  parseMuxedAddress,
+  transferToMuxedId,
+  COLD_MARKER,
+} from './decode.js';
 import { decodeTypedFields, decoderFromRecord, validateTypedFieldQuery } from './typed-fields.js';
 import { encodeXdrColumn, decompressXdrColumn } from './xdr-compression.js';
 import type { Logger } from './logger.js';
@@ -137,6 +146,7 @@ export class SqliteEventStore implements EventStore {
   readonly #typedFieldIndex: boolean;
   readonly #readOnly: boolean;
   readonly #countCache = new Map<string, { total: number; expiresAt: number }>();
+  readonly #coldCache = new ColdDecodeCache();
   #statements: Statements | null = null;
   #checkpointTimer: ReturnType<typeof setInterval> | undefined;
   #searchAvailable = false;
@@ -481,7 +491,7 @@ export class SqliteEventStore implements EventStore {
 
   async getEvent(id: string): Promise<LensEvent | null> {
     const row = this.#prepared().byId.get(id) as unknown as EventRow | undefined;
-    return row ? rowToEvent(row) : null;
+    return row ? rowToEvent(row, this.#coldCache) : null;
   }
 
   async queryEvents(query: EventQuery): Promise<EventPage> {
@@ -543,7 +553,7 @@ export class SqliteEventStore implements EventStore {
         : null;
 
     return {
-      events: page.map(rowToEvent),
+      events: page.map((row) => rowToEvent(row, this.#coldCache)),
       nextCursor,
       prevCursor,
       total,
@@ -846,7 +856,7 @@ export class SqliteEventStore implements EventStore {
             .prepare('SELECT * FROM events WHERE contract_id = ?')
             .all(record.contractId) as unknown as EventRow[];
           for (const row of rows) {
-            const event = rowToEvent(row);
+            const event = rowToEvent(row, this.#coldCache);
             for (const field of decodeTypedFields(decoder, event)) {
               this.#prepared().insertTypedField.run(
                 event.id,
@@ -1168,6 +1178,26 @@ export class SqliteEventStore implements EventStore {
     return rows.length;
   }
 
+  /**
+   * Replace `topics_json`/`value_json` with `COLD_MARKER` for every row whose
+   * `ledger_closed_at` is older than `olderThanDays` (#413/#188). The raw XDR
+   * columns are untouched, so the event is fully recoverable — `rowToEvent`
+   * re-decodes it on read, through `#coldCache` — this only stops paying to
+   * store a decoded copy of rows that are rarely read.
+   * @returns the number of rows marked cold.
+   */
+  async dropDecodedBefore(olderThanDays: number): Promise<number> {
+    this.#ensureWritable('dropDecodedBefore');
+    const cutoffUnix = this.#now() / 1000 - olderThanDays * 86400;
+    const result = this.#db
+      .prepare(
+        `UPDATE events SET topics_json = ?, value_json = ?
+         WHERE closed_at_unix < ? AND topics_json != ? AND value_json != ?`,
+      )
+      .run(COLD_MARKER_JSON, COLD_MARKER_JSON, cutoffUnix, COLD_MARKER_JSON, COLD_MARKER_JSON);
+    return Number(result.changes);
+  }
+
   async checkIntegrity(): Promise<{ kind: 'event' | 'contract_summary'; id: string; problems: string[] }[]> {
     const rows = this.#db
       .prepare(
@@ -1189,6 +1219,10 @@ export class SqliteEventStore implements EventStore {
 
     const results: { kind: 'event' | 'contract_summary'; id: string; problems: string[] }[] = [];
     for (const row of rows) {
+      // A cold row (#413/#188) deliberately holds the marker instead of a
+      // decoded shape; checking it against topic0..3 would just flag the
+      // intentional gap as corruption.
+      if (row.topics_json === COLD_MARKER_JSON || row.value_json === COLD_MARKER_JSON) continue;
       const problems: string[] = [];
 
       let topics: DecodedValue[] | undefined;
@@ -1470,7 +1504,7 @@ export class SqliteEventStore implements EventStore {
         .all(...values) as unknown as EventRow[];
       const out = createWriteStream(destPath, { encoding: 'utf8' });
       try {
-        for (const row of rows) out.write(`${JSON.stringify(rowToEvent(row))}
+        for (const row of rows) out.write(`${JSON.stringify(rowToEvent(row, this.#coldCache))}
 `);
       } finally {
         await new Promise<void>((resolve, reject) => {
@@ -1670,7 +1704,51 @@ function insertParams(e: LensEvent): SqlParam[] {
   ];
 }
 
-function rowToEvent(row: EventRow): LensEvent {
+/** JSON-encoded form of `COLD_MARKER`, as stored in the TEXT columns. */
+const COLD_MARKER_JSON = JSON.stringify(COLD_MARKER);
+
+/**
+ * Tiny read-through cache for cold rows' re-decoded form, keyed by event id.
+ * Bounded so a `queryEvents` scan over a long cold range cannot grow this
+ * without limit; a plain Map eviction (delete+re-set oldest) is enough since
+ * this is a convenience cache, not a correctness-bearing one.
+ */
+class ColdDecodeCache {
+  readonly #max: number;
+  readonly #map = new Map<string, { topics: DecodedValue[]; value: DecodedValue }>();
+  constructor(max = 500) {
+    this.#max = max;
+  }
+  get(id: string): { topics: DecodedValue[]; value: DecodedValue } | undefined {
+    return this.#map.get(id);
+  }
+  set(id: string, entry: { topics: DecodedValue[]; value: DecodedValue }): void {
+    if (this.#map.size >= this.#max) {
+      const oldest = this.#map.keys().next().value;
+      if (oldest !== undefined) this.#map.delete(oldest);
+    }
+    this.#map.set(id, entry);
+  }
+}
+
+function rowToEvent(row: EventRow, coldCache?: ColdDecodeCache): LensEvent {
+  const topicsXdr = JSON.parse(decompressXdrColumn(row.topics_xdr_json)) as string[];
+  const valueXdr = decompressXdrColumn(row.value_xdr);
+  let topics: DecodedValue[];
+  let value: DecodedValue;
+  if (row.topics_json === COLD_MARKER_JSON || row.value_json === COLD_MARKER_JSON) {
+    const cached = coldCache?.get(row.id);
+    if (cached) {
+      ({ topics, value } = cached);
+    } else {
+      topics = topicsXdr.map((t) => decodeScVal(t));
+      value = decodeScVal(valueXdr);
+      coldCache?.set(row.id, { topics, value });
+    }
+  } else {
+    topics = JSON.parse(row.topics_json) as DecodedValue[];
+    value = JSON.parse(row.value_json) as DecodedValue;
+  }
   return {
     id: row.id,
     contractId: row.contract_id,
@@ -1681,10 +1759,10 @@ function rowToEvent(row: EventRow): LensEvent {
     transactionIndex: row.transaction_index,
     operationIndex: row.operation_index,
     inSuccessfulContractCall: row.in_successful_call === 1,
-    topics: JSON.parse(row.topics_json) as DecodedValue[],
-    topicsXdr: JSON.parse(decompressXdrColumn(row.topics_xdr_json)) as string[],
-    value: JSON.parse(row.value_json) as DecodedValue,
-    valueXdr: decompressXdrColumn(row.value_xdr),
+    topics,
+    topicsXdr,
+    value,
+    valueXdr,
     decodeError: row.decode_error ?? undefined,
     indexedAt: row.indexed_at,
   };

@@ -20,6 +20,14 @@ import type { DecodedValue, JsonValue, LensEvent, RawEventInput } from './types.
  *    `JSON.stringify` usefully (`BigInt` throws, `Uint8Array` becomes
  *    `{"0":46,"1":170,...}`), so both are normalised here.
  */
+/**
+ * Marker stored in `topics_json`/`value_json` in place of the real decoded
+ * form, for a row whose decode was dropped to save space (#413/#188). Both
+ * columns are otherwise always an array or object, so this scalar string can
+ * never collide with a real decoded shape.
+ */
+export const COLD_MARKER = '__lens_cold__';
+
 export function decodeScVal(base64: string): DecodedValue {
   const scv = xdr.ScVal.fromXDR(base64, 'base64');
   return { type: scValTypeName(scv), value: scValToJson(scv) };
