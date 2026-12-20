@@ -114,6 +114,16 @@ export interface PollerOptions {
   /** Ledger to start from when no cursor is stored. Defaults to "as far back as retention allows". */
   startLedger?: number;
   /**
+   * Start streams that have no saved cursor at the node's latest ledger,
+   * resolved once at startup (#361), instead of backfilling from retention.
+   * Streams that already have a cursor are unaffected: a warm restart resumes
+   * from its cursor and logs that this option was ignored.
+   *
+   * Mutually exclusive with `startLedger` at the CLI layer; when both reach
+   * the poller, `startLedger` wins (it is the more explicit of the two).
+   */
+  fromNow?: boolean;
+  /**
    * Last ledger to read, inclusive. The stream ends cleanly once the range
    * is exhausted.
    */

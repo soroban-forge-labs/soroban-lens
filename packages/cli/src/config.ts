@@ -25,6 +25,12 @@ export interface LensConfig {
    */
   endLedger: number | undefined;
   /**
+   * Start streams that have no saved cursor at the node's latest ledger
+   * instead of backfilling from retention (#361). `LENS_FROM_NOW` or the
+   * `--from-now` flag; mutually exclusive with `startLedger`.
+   */
+  fromNow: boolean;
+  /**
    * Topic filters, from `--topic` / `LENS_TOPIC` / `LENS_TOPICS`. Empty means
    * every event. Parsed and validated by the ingest package so `lens index`
    * and `soroban-lens-ingest` accept exactly the same syntax.
@@ -94,6 +100,7 @@ export interface ConfigOverrides {
   port?: number | undefined;
   startLedger?: number | undefined;
   endLedger?: number | undefined;
+  fromNow?: boolean | undefined;
   topic?: string[] | undefined;
   type?: string | undefined;
   pageSize?: number | undefined;
@@ -418,6 +425,7 @@ export function resolveConfig(
       undefined as number | undefined,
     ),
     endLedger: overrides.endLedger ?? optionalNumber(env.LENS_END_LEDGER),
+    fromNow: resolveFromNow(overrides.fromNow, env.LENS_FROM_NOW, overrides.startLedger ?? optionalNumber(env.LENS_START_LEDGER)),
     topics: parseTopicFilters(overrides.topic ?? splitList(env.LENS_TOPIC), splitList(env.LENS_TOPICS)) ?? [],
     eventType: resolveEventType(overrides.type ?? env.LENS_EVENT_TYPE),
     pageSize,
@@ -489,6 +497,21 @@ function pageSizeBounds(
 ): { min: number; max: number } | undefined {
   if (min === undefined && max === undefined) return undefined;
   return { min: min ?? Math.min(pageSize, max ?? pageSize), max: max ?? Math.max(pageSize, min ?? pageSize) };
+}
+
+/**
+ * Resolve --from-now: a per-run flag (no config-file key), and contradictory
+ * with --start-ledger. `startLedger` is whatever the caller already resolved,
+ * so the check catches a flag/env mix as well as both being flags.
+ */
+function resolveFromNow(flag: boolean | undefined, envValue: string | undefined, startLedger: number | undefined): boolean {
+  const fromFlag = flag === true;
+  const fromEnv = envValue !== undefined && /^(1|true|yes|on)$/i.test(envValue.trim());
+  const fromNow = fromFlag || fromEnv;
+  if (fromNow && startLedger !== undefined) {
+    throw new Error('--from-now and --start-ledger are mutually exclusive: use one or the other');
+  }
+  return fromNow;
 }
 
 export function splitList(value: string | undefined): string[] {

@@ -38,6 +38,7 @@ import type {
   TopicCount,
   TimeBucket,
   TimeBucketCount,
+  TransactionRecord,
 } from './types.js';
 
 /**
@@ -770,6 +771,39 @@ export class PostgresEventStore implements EventStore {
     return rows.map(specSummary);
   }
 
+  async saveTransaction(record: TransactionRecord): Promise<void> {
+    await this.#pool.query(
+      `INSERT INTO transactions (tx_hash, ledger, fee_charged, resource_fee, instructions, disk_read_bytes, write_bytes, result_meta_xdr, captured_at, decode_error)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+       ON CONFLICT (tx_hash) DO UPDATE SET ledger = EXCLUDED.ledger,
+                                            fee_charged = EXCLUDED.fee_charged,
+                                            resource_fee = EXCLUDED.resource_fee,
+                                            instructions = EXCLUDED.instructions,
+                                            disk_read_bytes = EXCLUDED.disk_read_bytes,
+                                            write_bytes = EXCLUDED.write_bytes,
+                                            result_meta_xdr = EXCLUDED.result_meta_xdr,
+                                            captured_at = EXCLUDED.captured_at,
+                                            decode_error = EXCLUDED.decode_error`,
+      [
+        record.txHash,
+        record.ledger,
+        record.feeCharged,
+        record.resourceFee,
+        record.instructions,
+        record.diskReadBytes,
+        record.writeBytes,
+        record.resultMetaXdr,
+        record.capturedAt,
+        record.decodeError ?? null,
+      ],
+    );
+  }
+
+  async getTransaction(txHash: string): Promise<TransactionRecord | null> {
+    const { rows } = await this.#pool.query('SELECT * FROM transactions WHERE tx_hash = $1', [txHash]);
+    return rows[0] ? transactionOf(rows[0]) : null;
+  }
+
   async saveStreamState(state: StreamState): Promise<void> {
     await this.#pool.query(
       `INSERT INTO stream_state (key, cursor, ledger, updated_at, latest_ledger, latest_ledger_seen_at)
@@ -1348,6 +1382,24 @@ function contractSpecFromRow(row: Record<string, unknown>): ContractSpecRecord {
   return {
     ...specSummary(row),
     entriesXdr: JSON.parse(String(row['entries_xdr'])) as string[],
+  };
+}
+
+function transactionOf(row: Record<string, unknown>): TransactionRecord {
+  const nullable = (v: unknown): string | null => (v === null || v === undefined ? null : String(v));
+  const nullableInt = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
+  const decodeError = row['decode_error'];
+  return {
+    txHash: String(row['tx_hash']),
+    ledger: Number(row['ledger']),
+    feeCharged: nullable(row['fee_charged']),
+    resourceFee: nullable(row['resource_fee']),
+    instructions: nullableInt(row['instructions']),
+    diskReadBytes: nullableInt(row['disk_read_bytes']),
+    writeBytes: nullableInt(row['write_bytes']),
+    resultMetaXdr: nullable(row['result_meta_xdr']),
+    capturedAt: String(row['captured_at']),
+    ...(decodeError !== null && decodeError !== undefined ? { decodeError: String(decodeError) } : {}),
   };
 }
 

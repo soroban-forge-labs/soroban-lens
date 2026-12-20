@@ -72,6 +72,9 @@ Options:
   -d, --db <path>         SQLite file. (env LENS_DB_PATH, default ./data/lens.db)
       --data-dir <path>   Working directory for state. (env LENS_DATA_DIR)
       --start-ledger <n>  First ledger when no cursor is stored. (env LENS_START_LEDGER)
+      --from-now          Start uncursored streams at the node's latest ledger, not the
+                          oldest retained one. Ignored, with a log line, for streams that
+                          already have a cursor. Mutually exclusive with --start-ledger.
       --end-ledger <n>    Stop after this ledger; index exits once reached. (env LENS_END_LEDGER)
       --topic <t>         Topic filter, positional and repeatable; '*' matches any one
                           position. (env LENS_TOPICS)
@@ -84,6 +87,8 @@ Options:
       --poll-max-interval <n> Maximum idle wait after repeated empty polls. (env LENS_POLL_MAX_INTERVAL_MS)
       --once              index: stop once caught up to the network tip.
       --max-events <n>    index: stop after this many events.
+      --dry-run           index: fetch and decode as normal, print a per-page summary,
+                          write nothing and leave cursors as they are.
       --fixture <path>    seed: file to load (default fixtures/testnet-events.json).
       --before-ledger <n> prune: delete events with ledger below this.
       --older-than-days <n>
@@ -154,6 +159,8 @@ async function main(argv: string[]): Promise<number> {
       'retry-base-delay': { type: 'string' },
       'retry-max-delay': { type: 'string' },
       once: { type: 'boolean' },
+      'from-now': { type: 'boolean' },
+      'dry-run': { type: 'boolean' },
       all: { type: 'boolean' },
       repair: { type: 'boolean' },
       force: { type: 'boolean' },
@@ -213,8 +220,11 @@ async function main(argv: string[]): Promise<number> {
     contractIds = values.contract;
   }
 
-  const config = resolveConfig({
-    ...(values.network !== undefined ? { network: values.network } : {}),
+  let config;
+  try {
+    config = resolveConfig({
+      ...(values['from-now'] ? { fromNow: true } : {}),
+      ...(values.network !== undefined ? { network: values.network } : {}),
     ...(values['rpc-url'] !== undefined ? { rpcUrl: values['rpc-url'] } : {}),
     ...(values['rpc-url-list'] !== undefined ? { rpcUrls: values['rpc-url-list'] } : {}),
     ...(values['archive-url'] !== undefined ? { archiveUrl: values['archive-url'] } : {}),
@@ -235,7 +245,14 @@ async function main(argv: string[]): Promise<number> {
     ...(values['retry-attempts'] !== undefined ? { retryAttempts: Number(values['retry-attempts']) } : {}),
     ...(values['retry-base-delay'] !== undefined ? { retryBaseDelay: Number(values['retry-base-delay']) } : {}),
     ...(values['retry-max-delay'] !== undefined ? { retryMaxDelay: Number(values['retry-max-delay']) } : {}),
-  });
+    });
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('--from-now and --start-ledger')) {
+      process.stderr.write(`error: ${error.message}\n`);
+      return 2;
+    }
+    throw error;
+  }
 
   switch (command) {
     case 'doctor': {
@@ -333,6 +350,7 @@ async function main(argv: string[]): Promise<number> {
         log: (m) => process.stderr.write(`[lens] ${m}\n`),
         ...(values['max-events'] ? { maxEvents: Number(values['max-events']) } : {}),
         ...(values.once ? { stopWhenCaughtUp: true } : {}),
+        ...(values['dry-run'] ? { dryRun: true } : {}),
       });
       process.stderr.write(
         `[lens] stopped: ${result.inserted} new event(s) of ${result.seen} seen, through ledger ${result.lastLedger}\n`,
@@ -774,7 +792,7 @@ function generateCompletion(shell: string): string {
   cur="\${COMP_WORDS[COMP_CWORD]}"
   prev="\${COMP_WORDS[COMP_CWORD-1]}"
   commands="doctor index seed stats tail prune redecode verify migrate export import backup restore spec completion config"
-  options="-c --contract -n --network -r --rpc-url -d --db --data-dir --start-ledger --page-size --page-size-min --page-size-max --reorg-depth --poll-interval --once --max-events --fixture --before-ledger --force --fix --topic --address --tx-hash --search --successful-only --from-ledger --to-ledger --from-time --to-time --json --only-missing --concurrency --end-ledger --type -h --help"
+  options="-c --contract -n --network -r --rpc-url -d --db --data-dir --start-ledger --page-size --page-size-min --page-size-max --reorg-depth --poll-interval --once --dry-run --max-events --fixture --before-ledger --force --fix --topic --address --tx-hash --search --successful-only --from-ledger --to-ledger --from-time --to-time --json --only-missing --concurrency --end-ledger --type -h --help"
 
   if [ $COMP_CWORD -eq 1 ]; then
     COMPREPLY=( $(compgen -W "$commands" -- "$cur") )

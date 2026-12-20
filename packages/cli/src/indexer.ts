@@ -51,6 +51,24 @@ export class StoreBackedCursors implements CursorStore {
  * Adapts the `EventStore` to Module 1's `ReorgStore` (#3): the poller reads
  * back what was stored for its newest ledgers, and hands over repairs.
  */
+export class DryRunCursorStore implements CursorStore {
+  readonly #inner: CursorStore;
+  constructor(inner: CursorStore) {
+    this.#inner = inner;
+  }
+  /**
+   * Delegate load: a dry run must resume from the real saved position, which
+   * is the whole point of "check a new filter against the live RPC".
+   */
+  async load(key: string): Promise<CursorState | null> {
+    return this.#inner.load(key);
+  }
+  /** No-op: the poller still calls save()/clear() after every page, and
+   * dry-run swallows them so cursors are left exactly as they were (#360). */
+  async save(): Promise<void> {}
+  async clear(): Promise<void> {}
+}
+
 export class StoreBackedReorgs implements ReorgStore {
   readonly #store: EventStore;
   readonly #contracts: Set<string> | null;
@@ -105,6 +123,14 @@ export interface IndexerOptions {
   maxEvents?: number;
   /** Stop as soon as the stream reaches the network tip. */
   stopWhenCaughtUp?: boolean;
+  /**
+   * Fetch and decode as normal, print a per-page summary, and write nothing:
+   * no events, no stream-state cursor, no contract specs, no heartbeat (#360).
+   * Cursors are *read* (so the run resumes from the real position) but never
+   * advanced; the store is opened writable so the schema exists, but no
+   * insertEvents / saveStreamState call is made.
+   */
+  dryRun?: boolean;
 }
 
 export interface IndexerResult {
@@ -192,6 +218,90 @@ export async function pruneToSize(
 export async function runIndexer(options: IndexerOptions): Promise<IndexerResult> {
   const { config } = options;
   const log = options.log ?? (() => {});
+  // Dry-run: fetch and decode as normal, print a per-page summary, write
+  // nothing. Returns here so none of the normal path's side effects (metrics
+  // server, spec fetching, archive backfill, size pruning, heartbeat) ever
+  // start — a dry run must be safe to invoke with any existing config (#360).
+  if (options.dryRun) {
+    const store = new SqliteEventStore({ path: config.dbPath });
+    const client = new FailoverRpcClient({
+      rpcUrls: config.rpcUrls,
+      ...(Object.keys(config.rpcHeaders).length > 0 ? { headers: config.rpcHeaders } : {}),
+      retry: {
+        ...config.retry,
+        onRetry: (attempt, delay, error) =>
+          log(`rpc retry ${attempt} in ${delay}ms: ${error instanceof Error ? error.message : String(error)}`),
+      },
+    });
+    const cursors = new DryRunCursorStore(new StoreBackedCursors(store));
+    const logDry = (m: string): void => log(`[dry-run] ${m}`);
+    const poller = new EventPoller(
+      {
+        contractIds: config.contractIds,
+        pageSize: config.pageSize,
+        pollIntervalMs: config.pollIntervalMs,
+        maxPollIntervalMs: config.maxPollIntervalMs,
+        networkPassphrase: config.network.networkPassphrase,
+        reorgDepth: 0, // a reorg check reads + writes; dry-run skips it
+        ...(config.pageSizeBounds ? { pageSizeBounds: config.pageSizeBounds } : {}),
+        ...(config.startLedger !== undefined ? { startLedger: config.startLedger } : {}),
+        ...(config.fromNow ? { fromNow: true } : {}),
+        ...(config.endLedger !== undefined ? { endLedger: config.endLedger } : {}),
+        ...(config.topics && config.topics.length > 0 ? { topics: config.topics } : {}),
+        ...(config.eventType !== undefined ? { eventType: config.eventType } : {}),
+      },
+      {
+        client,
+        cursors,
+        ...(options.signal ? { signal: options.signal } : {}),
+        log: logDry,
+      },
+    );
+
+    let seen = 0;
+    let wouldInsert = 0;
+    let lastLedger = 0;
+    try {
+      logDry(
+        `dry-run: indexing ${config.network.name} (${config.network.rpcUrl}) against ${config.dbPath}; ` +
+          `${config.contractIds.length || 'all'} contract(s), stream "${poller.cursorKey}" (writes nothing)`,
+      );
+      for await (const batch of poller.stream()) {
+        // "new" is computed against what is already stored, not assumed — a
+        // dry run over already-indexed history must not report everything new.
+        let newInPage = 0;
+        for (const e of batch.events) {
+          if ((await store.getEvent(e.id)) === null) newInPage++;
+        }
+        seen += batch.events.length;
+        wouldInsert += newInPage;
+        lastLedger = batch.progress.ledger;
+        const { lagLedgers, lagSeconds, measuredLagSeconds } = batch.progress;
+        const lagText = measuredLagSeconds !== null ? `${measuredLagSeconds}s` : `~${lagSeconds}s est.`;
+        logDry(
+          `ledger ${batch.progress.ledger}/${batch.progress.latestLedger}: ` +
+            `${newInPage} would be new of ${batch.events.length} (${wouldInsert} total, ${seen} seen)` +
+            (lagLedgers > 0 ? `, ~${lagLedgers} ledgers behind (${lagText})` : ', caught up'),
+        );
+        if (options.maxEvents !== undefined && seen >= options.maxEvents) {
+          logDry(`reached maxEvents (${options.maxEvents})`);
+          break;
+        }
+        if (options.stopWhenCaughtUp && batch.progress.caughtUp) {
+          logDry(`caught up at ledger ${batch.progress.latestLedger}`);
+          break;
+        }
+        if (config.endLedger !== undefined && batch.progress.ledger >= config.endLedger) {
+          logDry(`reached endLedger (${config.endLedger})`);
+          break;
+        }
+      }
+    } finally {
+      await store.close();
+    }
+    return { inserted: 0, seen, lastLedger };
+  }
+
   const metricsPort = parseMetricsPort(process.env.LENS_METRICS_PORT);
   const metrics = new IngestMetrics();
 

@@ -374,6 +374,49 @@ export const MIGRATIONS: Migration[] = [
       DROP TABLE IF EXISTS typed_event_fields;
     `,
   },
+  {
+    version: 13,
+    name: 'index-in-successful-call',
+    up: `
+      -- #357: the API now excludes unsuccessful events by default, so every
+      -- list query carries in_successful_call = 1. Without an index that
+      -- is a full scan on the table every page reads. Partial, not a plain
+      -- index: rows with in_successful_call = 0 are the minority and are only
+      -- read when a caller opts in, so indexing them costs space and buys
+      -- nothing on the default path.
+      CREATE INDEX idx_events_successful_id
+        ON events (id DESC) WHERE in_successful_call = 1;
+    `,
+    down: `
+      DROP INDEX IF EXISTS idx_events_successful_id;
+    `,
+  },
+  {
+    version: 14,
+    name: 'transactions',
+    up: `
+      CREATE TABLE transactions (
+        tx_hash         TEXT    PRIMARY KEY,
+        ledger          INTEGER NOT NULL,
+        fee_charged     TEXT,
+        resource_fee    TEXT,
+        instructions    INTEGER,
+        disk_read_bytes INTEGER,
+        write_bytes     INTEGER,
+        result_meta_xdr TEXT,
+        captured_at     TEXT    NOT NULL,
+        decode_error    TEXT
+      ) WITHOUT ROWID;
+
+      -- "Transactions for this ledger" is the natural companion query to
+      -- events.fromLedger, and a fee spike is easiest to spot per ledger.
+      CREATE INDEX idx_transactions_ledger ON transactions (ledger);
+    `,
+    down: `
+      DROP INDEX IF EXISTS idx_transactions_ledger;
+      DROP TABLE IF EXISTS transactions;
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION: number = MIGRATIONS.reduce(

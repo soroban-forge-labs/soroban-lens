@@ -23,6 +23,7 @@ import type {
   TimeBucket,
   TimeBucketCount,
   TopicCount,
+  TransactionRecord,
 } from './types.js';
 
 export interface PooledStoreOptions extends SqliteStoreOptions {
@@ -317,6 +318,10 @@ export class PooledSqliteEventStore implements EventStore {
     return this.#read('listStreamStates', []);
   }
 
+  async getTransaction(txHash: string): Promise<TransactionRecord | null> {
+    return this.#read('getTransaction', [txHash]);
+  }
+
   async checkIntegrity(): Promise<{ kind: 'event' | 'contract_summary'; id: string; problems: string[] }[]> {
     return this.#read('checkIntegrity', []);
   }
@@ -375,6 +380,10 @@ export class PooledSqliteEventStore implements EventStore {
 
   async saveStreamState(state: StreamState): Promise<void> {
     return this.#writer.saveStreamState(state);
+  }
+
+  async saveTransaction(record: TransactionRecord): Promise<void> {
+    return this.#writer.saveTransaction(record);
   }
 
   /** Writes on purpose, and takes the write lock. Never a read worker's job. */

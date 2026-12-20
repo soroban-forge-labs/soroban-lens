@@ -61,6 +61,42 @@ export interface LensEvent {
   indexedAt: string;
 }
 
+/**
+ * Fee and Soroban resource usage for one transaction (#359).
+ *
+ * One row per transaction hash; a transaction emits N events (see `events.tx_hash`)
+ * and the two tables join on `txHash`. Kept separate from `events` on purpose:
+ * duplicating fee and resource usage on every event row would be waste, and
+ * "give me the transaction" is a point lookup, not a GROUP BY.
+ *
+ * Every numeric field is a decimal string (i128 convention) except the three
+ * counters, which are u32 and fit a JS safe integer. `resultMetaXdr` is kept
+ * raw for the same reason `events.value_xdr` is: a decoder fix applies
+ * retroactively without re-fetching from the network.
+ */
+export interface TransactionRecord {
+  /** 64-character hex transaction hash. */
+  txHash: string;
+  /** Ledger the transaction was included in. */
+  ledger: number;
+  /** Envelope fee plus the resource fee, decimal stroops string. */
+  feeCharged: string | null;
+  /** The resource fee the meta reports, decimal stroops string. */
+  resourceFee: string | null;
+  /** Soroban instruction count. */
+  instructions: number | null;
+  /** Disk read bytes. */
+  diskReadBytes: number | null;
+  /** Write bytes. */
+  writeBytes: number | null;
+  /** Base64 `TransactionMeta`, kept for retroactive decode. */
+  resultMetaXdr: string | null;
+  /** When this row was written, ISO 8601. */
+  capturedAt: string;
+  /** Non-fatal decode issue; the successful fields are still populated. */
+  decodeError?: string | undefined;
+}
+
 /** One named, typed field of a spec-decoded event (#33). */
 export interface TypedField {
   /** Parameter name as declared in the contract's event spec. */
@@ -190,7 +226,11 @@ export interface EventQuery {
   typedGte?: string | undefined;
   typedLt?: string | undefined;
   typedLte?: string | undefined;
-  /** Restrict to successful contract calls. Omitted means "both". */
+  /**
+   * Restrict to successful contract calls. Omitted means "both" at the store
+   * layer; the HTTP API sets this to true by default (#357) and exposes
+   * `includeUnsuccessful=true` to opt back into the failed-call rows.
+   */
   successfulOnly?: boolean | undefined;
   /** 1..1000. Defaults to 50. */
   limit?: number | undefined;

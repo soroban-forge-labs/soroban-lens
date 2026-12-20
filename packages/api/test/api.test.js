@@ -113,12 +113,12 @@ test('CORS headers allow a browser UI on another origin', async () => {
 test('keyset pagination via nextCursor covers every event exactly once', async () => {
   await withServer(async ({ get }) => {
     const seen = [];
-    let path = '/events?limit=8';
+    let path = '/events?limit=8&includeUnsuccessful=true';
     for (let guard = 0; guard < 50; guard++) {
       const { body } = await get(path);
       seen.push(...body.events.map((e) => e.id));
       if (!body.nextCursor) break;
-      path = `/events?limit=8&cursor=${encodeURIComponent(body.nextCursor)}`;
+      path = `/events?limit=8&includeUnsuccessful=true&cursor=${encodeURIComponent(body.nextCursor)}`;
     }
     assert.equal(seen.length, fixture.events.length);
     assert.equal(new Set(seen).size, seen.length);
@@ -179,12 +179,35 @@ test('typed field filters support exact equality and numeric ranges', async () =
   }, { typedFieldIndex: true });
 });
 
-test('successfulOnly=true drops failed contract calls', async () => {
+test('events exclude failed contract calls by default (#357)', async () => {
   await withServer(async ({ get }) => {
-    const all = await get('/events?limit=1000');
-    const ok = await get('/events?limit=1000&successfulOnly=true');
-    assert.ok(ok.body.total < all.body.total);
+    const ok = await get('/events?limit=1000');
     assert.ok(ok.body.events.every((e) => e.inSuccessfulContractCall));
+    assert.ok(ok.body.total < fixture.events.length, 'the fixture has one unsuccessful event, which the default hides');
+  });
+});
+
+test('includeUnsuccessful=true reveals the failed-call events (#357)', async () => {
+  await withServer(async ({ get }) => {
+    const all = await get('/events?limit=1000&includeUnsuccessful=true');
+    assert.equal(all.body.total, fixture.events.length);
+    assert.ok(all.body.events.some((e) => !e.inSuccessfulContractCall));
+  });
+});
+
+test('successfulOnly=false is still accepted and means the same as includeUnsuccessful', async () => {
+  await withServer(async ({ get }) => {
+    const byFlag = await get('/events?limit=1000&successfulOnly=false');
+    const byOpt = await get('/events?limit=1000&includeUnsuccessful=true');
+    assert.equal(byFlag.body.total, byOpt.body.total);
+  });
+});
+
+test('includeUnsuccessful and successfulOnly together are rejected', async () => {
+  await withServer(async ({ get }) => {
+    const { res, body } = await get('/events?includeUnsuccessful=true&successfulOnly=false');
+    assert.equal(res.status, 400);
+    assert.equal(body.error.parameter, 'includeUnsuccessful');
   });
 });
 
@@ -330,8 +353,8 @@ test('transactionIndex filters independently of txHash', async () => {
 
 test('index 0 filters rather than being dropped as falsy', async () => {
   await withServer(async ({ get }) => {
-    const { body: all } = await get('/events?limit=1000');
-    const { body: zero } = await get('/events?operationIndex=0&limit=1000');
+    const { body: all } = await get('/events?limit=1000&includeUnsuccessful=true');
+    const { body: zero } = await get('/events?operationIndex=0&limit=1000&includeUnsuccessful=true');
     const expected = fixture.events.filter((e) => e.operationIndex === 0).length;
     assert.equal(zero.total, expected);
     assert.ok(zero.total <= all.total);
@@ -625,7 +648,7 @@ test('whitespace around ids is tolerated', async () => {
 
 test('without ids, /events still behaves as a filtered query', async () => {
   await withServer(async ({ get }) => {
-    const { res, body } = await get('/events?limit=5');
+    const { res, body } = await get('/events?limit=5&includeUnsuccessful=true');
     assert.equal(res.status, 200);
     assert.equal(body.events.length, 5);
     assert.equal(body.total, fixture.events.length);
@@ -868,7 +891,7 @@ describe('search (#32)', { skip: !FTS5_AVAILABLE && 'this SQLite build has no FT
 
 test('a large page is compressed when the client advertises gzip support', async () => {
   await withServer(async ({ base }) => {
-    const compressed = await fetch(`${base}/events?limit=1000`, { headers: { 'Accept-Encoding': 'gzip' } });
+    const compressed = await fetch(`${base}/events?limit=1000&includeUnsuccessful=true`, { headers: { 'Accept-Encoding': 'gzip' } });
     assert.equal(compressed.headers.get('content-encoding'), 'gzip');
     // Accept as well: the event lists negotiate JSON versus CSV on it (#41).
     assert.equal(compressed.headers.get('vary'), 'Accept, Accept-Encoding');
@@ -893,7 +916,7 @@ test('a client sending no Accept-Encoding still gets valid, uncompressed JSON', 
   await withServer(async ({ base }) => {
     // No Accept-Encoding header at all — not even "identity" — is the
     // "sends no Accept-Encoding" case the issue names explicitly.
-    const res = await fetch(`${base}/events?limit=1000`, { headers: { 'Accept-Encoding': '' } });
+    const res = await fetch(`${base}/events?limit=1000&includeUnsuccessful=true`, { headers: { 'Accept-Encoding': '' } });
     assert.equal(res.headers.get('content-encoding'), null);
     const body = await res.json();
     assert.equal(body.events.length, 60);
@@ -913,7 +936,7 @@ test('a small response is not compressed even when the client supports it', asyn
 
 test('deflate is honoured when a client does not advertise gzip', async () => {
   await withServer(async ({ base }) => {
-    const res = await fetch(`${base}/events?limit=1000`, { headers: { 'Accept-Encoding': 'deflate' } });
+    const res = await fetch(`${base}/events?limit=1000&includeUnsuccessful=true`, { headers: { 'Accept-Encoding': 'deflate' } });
     assert.equal(res.headers.get('content-encoding'), 'deflate');
     const body = await res.json();
     assert.equal(body.events.length, 60);
@@ -1068,7 +1091,7 @@ test('events from a contract with a spec carry a typed view next to the generic 
 
 test('the typed view is on every event-returning route', async () => {
   await withSpecs(async ({ get }) => {
-    const { body: page } = await get('/events?limit=100');
+    const { body: page } = await get('/events?limit=100&includeUnsuccessful=true');
     const typedEvent = page.events.find((e) => e.typed);
     assert.ok(typedEvent);
     const { body: single } = await get(`/events/${typedEvent.id}`);
@@ -1080,7 +1103,7 @@ test('the typed view is on every event-returning route', async () => {
 
 test('events from a contract with no spec have no typed field at all', async () => {
   await withServer(async ({ get }) => {
-    const { body } = await get('/events?limit=100');
+    const { body } = await get('/events?limit=100&includeUnsuccessful=true');
     assert.ok(body.events.every((e) => !('typed' in e)));
   });
 });
@@ -1172,8 +1195,8 @@ test('a 405 on a multi-method route lists every method', async () => {
 
 test('?fields= returns only the selected event properties; the default is unchanged', async () => {
   await withServer(async ({ get }) => {
-    const full = await get(`/contracts/${SAC}/events?limit=5`);
-    const sparse = await get(`/contracts/${SAC}/events?limit=5&fields=id,ledger,topics,value`);
+    const full = await get(`/contracts/${SAC}/events?limit=5&includeUnsuccessful=true`);
+    const sparse = await get(`/contracts/${SAC}/events?limit=5&fields=id,ledger,topics,value&includeUnsuccessful=true`);
     assert.equal(sparse.res.status, 200);
     assert.equal(sparse.body.events.length, full.body.events.length);
     for (const event of sparse.body.events) {
@@ -1202,7 +1225,11 @@ test('?fields= rejects unknown or empty field names', async () => {
 
 test('GET /contracts/{id}/activity returns correct counts per bucket', async () => {
   await withServer(async ({ get }) => {
-    const mine = fixture.events.filter((e) => e.contractId === SAC);
+    // The activity endpoint excludes unsuccessful calls by default (#357);
+    // this asserts the default. The contract has both kinds in the fixture.
+    const mine = fixture.events.filter(
+      (e) => e.contractId === SAC && e.inSuccessfulContractCall,
+    );
     const expected = new Map();
     for (const e of mine) {
       const start = Math.floor(Date.parse(e.ledgerClosedAt) / 1000 / 3600) * 3600;
@@ -1359,8 +1386,8 @@ const i128 = (v) => ({ type: 'i128', native: BigInt(v), value: v });
 describe('CSV export', () => {
   test('?format=csv streams one row per event, in the same order as the JSON list', async () => {
     await withServer(async ({ base, get }) => {
-      const json = await get('/events?limit=1000');
-      const res = await fetch(`${base}/events?format=csv`);
+      const json = await get('/events?limit=1000&includeUnsuccessful=true');
+      const res = await fetch(`${base}/events?format=csv&includeUnsuccessful=true`);
 
       assert.equal(res.status, 200);
       assert.match(res.headers.get('content-type'), /^text\/csv/);
@@ -1414,8 +1441,8 @@ describe('CSV export', () => {
 
   test('works on /contracts/{id}/events too, filtered, and names the file after the contract', async () => {
     await withServer(async ({ base, get }) => {
-      const json = await get(`/contracts/${SAC}/events?limit=1000`);
-      const res = await fetch(`${base}/contracts/${SAC}/events?format=csv`);
+      const json = await get(`/contracts/${SAC}/events?limit=1000&includeUnsuccessful=true`);
+      const res = await fetch(`${base}/contracts/${SAC}/events?format=csv&includeUnsuccessful=true`);
 
       assert.match(res.headers.get('content-disposition'), new RegExp(`filename="${SAC}-events\\.csv"`));
       const rows = asObjects(parseCsv(await res.text()));
@@ -1426,7 +1453,7 @@ describe('CSV export', () => {
 
   test('filters apply to the export, and `limit` caps the total rows', async () => {
     await withServer(async ({ base }) => {
-      const limited = asObjects(parseCsv(await (await fetch(`${base}/events?format=csv&limit=3`)).text()));
+      const limited = asObjects(parseCsv(await (await fetch(`${base}/events?format=csv&limit=3&includeUnsuccessful=true`)).text()));
       assert.equal(limited.length, 3);
 
       const none = parseCsv(await (await fetch(`${base}/events?format=csv&txHash=${'f'.repeat(64)}`)).text());
@@ -1496,11 +1523,11 @@ describe('CSV export', () => {
       const events = Array.from({ length: 1234 }, (_, i) => syntheticEvent(i + 1, { topics: [sym('t')], value: sym('v') }));
       await store.insertDecoded(events);
 
-      const rows = asObjects(parseCsv(await (await fetch(`${base}/events?format=csv`)).text()));
+      const rows = asObjects(parseCsv(await (await fetch(`${base}/events?format=csv&includeUnsuccessful=true`)).text()));
       assert.equal(rows.length, 1234);
       assert.equal(new Set(rows.map((r) => r.id)).size, 1234, 'no event repeated across pages');
 
-      const asc = asObjects(parseCsv(await (await fetch(`${base}/events?format=csv&order=asc`)).text()));
+      const asc = asObjects(parseCsv(await (await fetch(`${base}/events?format=csv&order=asc&includeUnsuccessful=true`)).text()));
       assert.deepEqual(asc.map((r) => r.id), [...rows.map((r) => r.id)].reverse());
     }, { seed: false });
   });
@@ -1526,7 +1553,7 @@ describe('CSV export', () => {
     await withServer(async ({ base }) => {
       // fetch sends Accept-Encoding and transparently decodes, so asserting on
       // the decoded rows proves the compressed stream was well-formed.
-      const res = await fetch(`${base}/events?format=csv`, { headers: { 'Accept-Encoding': 'gzip' } });
+      const res = await fetch(`${base}/events?format=csv&includeUnsuccessful=true`, { headers: { 'Accept-Encoding': 'gzip' } });
       assert.equal(res.headers.get('content-encoding'), 'gzip');
       assert.equal(asObjects(parseCsv(await res.text())).length, fixture.events.length);
     });

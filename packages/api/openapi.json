@@ -4,7 +4,7 @@
     "title": "soroban-lens Query API",
     "version": "0.1.0",
     "summary": "Read-only HTTP API over indexed Soroban contract events.",
-    "description": "Serves events indexed from a Soroban RPC node. Read-only. Unauthenticated and unlimited by default; an operator can turn on per-IP rate limiting (`LENS_RATE_LIMIT_RPS`) and API keys (`LENS_API_KEYS`), in which case every route except `/health`, `/openapi.json` and `/docs` requires a key sent as `X-API-Key` or `Authorization: Bearer`, and a client over its limit receives `429` with `Retry-After`.\n\nPagination is keyset-based: pass the `nextCursor` from a response back as `cursor`. Pass the `prevCursor` back as `cursor` together with `direction=backward` to return to the previous page; paging forward and then back returns the original page exactly. Pages stay stable while the indexer writes new events behind them, which offset pagination cannot promise.\n\n`GET /events` and `GET /contracts/{contractId}/events` carry an `ETag` derived from the newest indexed event id and the request's filter. Send it back as `If-None-Match` and an unchanged poll is answered with `304` and no body. `GET /events/stream` pushes new events as Server-Sent Events instead of polling.\n\nDecoded integer values are JSON **strings**, not numbers. Soroban `i128`/`u128` amounts routinely exceed `Number.MAX_SAFE_INTEGER`, so treating them as numbers loses precision on large transfers. Decoded `bytes` are lower-case hex strings.\n\nEvery route below also accepts `HEAD`, which returns the same status and headers as `GET` with an empty body \u2014 including the `Content-Length` the body would have had. The `head` operations are not listed separately.\n\nResponses of 1KB or more are gzip- or deflate-compressed when the request's `Accept-Encoding` header allows it, with `Vary: Accept-Encoding` set so a cache in front of this API knows the body varies by that header. A request sending no `Accept-Encoding` \u2014 or `identity` \u2014 always gets uncompressed JSON.\n\nTwo features are **off by default** because they widen what the server does: `/graphql` (a query endpoint over the same data) and `/webhooks` (the server POSTs events to client-supplied URLs). Both answer `404` until an operator enables them; see the API README. When API keys are also enabled, send the key as `X-API-Key` so `Authorization: Bearer` stays free for the webhook token.",
+    "description": "Serves events indexed from a Soroban RPC node. Read-only. Unauthenticated and unlimited by default; an operator can turn on per-IP rate limiting (`LENS_RATE_LIMIT_RPS`) and API keys (`LENS_API_KEYS`), in which case every route except `/health`, `/openapi.json` and `/docs` requires a key sent as `X-API-Key` or `Authorization: Bearer`, and a client over its limit receives `429` with `Retry-After`.\n\nPagination is keyset-based: pass the `nextCursor` from a response back as `cursor`. Pass the `prevCursor` back as `cursor` together with `direction=backward` to return to the previous page; paging forward and then back returns the original page exactly. Pages stay stable while the indexer writes new events behind them, which offset pagination cannot promise.\n\n`GET /events` and `GET /contracts/{contractId}/events` carry an `ETag` derived from the newest indexed event id and the request's filter. Send it back as `If-None-Match` and an unchanged poll is answered with `304` and no body. `GET /events/stream` pushes new events as Server-Sent Events instead of polling.\n\nDecoded integer values are JSON **strings**, not numbers. Soroban `i128`/`u128` amounts routinely exceed `Number.MAX_SAFE_INTEGER`, so treating them as numbers loses precision on large transfers. Decoded `bytes` are lower-case hex strings.\n\nEvery route below also accepts `HEAD`, which returns the same status and headers as `GET` with an empty body — including the `Content-Length` the body would have had. The `head` operations are not listed separately.\n\nResponses of 1KB or more are gzip- or deflate-compressed when the request's `Accept-Encoding` header allows it, with `Vary: Accept-Encoding` set so a cache in front of this API knows the body varies by that header. A request sending no `Accept-Encoding` — or `identity` — always gets uncompressed JSON.\n\nEvents emitted by unsuccessful contract calls are **excluded by default** from `GET /events`, `GET /contracts/{contractId}/events`, `GET /events/stream` and `GET /contracts/{contractId}/activity` (#357). Pass `includeUnsuccessful=true` to include them; the `inSuccessfulContractCall` field on every event says which kind it is.\n\nTwo features are **off by default** because they widen what the server does: `/graphql` (a query endpoint over the same data) and `/webhooks` (the server POSTs events to client-supplied URLs). Both answer `404` until an operator enables them; see the API README. When API keys are also enabled, send the key as `X-API-Key` so `Authorization: Bearer` stays free for the webhook token.",
     "license": {
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
@@ -59,7 +59,7 @@
             }
           },
           "503": {
-            "description": "Degraded \u2014 store unwritable or schema out of date",
+            "description": "Degraded — store unwritable or schema out of date",
             "content": {
               "application/json": {
                 "schema": {
@@ -178,6 +178,9 @@
               }
             }
           },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
@@ -186,9 +189,6 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
-          },
-          "400": {
-            "$ref": "#/components/responses/BadRequest"
           }
         }
       }
@@ -274,6 +274,9 @@
             "$ref": "#/components/parameters/SuccessfulOnly"
           },
           {
+            "$ref": "#/components/parameters/IncludeUnsuccessful"
+          },
+          {
             "$ref": "#/components/parameters/Fields"
           },
           {
@@ -320,6 +323,9 @@
           "400": {
             "$ref": "#/components/responses/BadRequest"
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "404": {
             "description": "No event has ever been indexed for this contract id: it may not exist, or this instance may not index it.",
             "content": {
@@ -334,9 +340,6 @@
                 }
               }
             }
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -374,6 +377,9 @@
           },
           {
             "$ref": "#/components/parameters/SuccessfulOnly"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeUnsuccessful"
           }
         ],
         "responses": {
@@ -423,6 +429,9 @@
           "400": {
             "$ref": "#/components/responses/BadRequest"
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "404": {
             "description": "No indexed events for this contract",
             "content": {
@@ -437,9 +446,6 @@
                 }
               }
             }
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -456,7 +462,7 @@
           "contracts"
         ],
         "summary": "What typed decoding knows about a contract",
-        "description": "Where the contract's spec came from \u2014 its own Wasm, or the built-in Stellar Asset Contract spec \u2014 and which SEP-48 events it declares. Events from a contract with a spec carry a `typed` view alongside the generic decoding. Returns 404 when no lookup has been made yet; a lookup that found nothing is a 200 with `source: \"none\"` and the reason in `error`.",
+        "description": "Where the contract's spec came from — its own Wasm, or the built-in Stellar Asset Contract spec — and which SEP-48 events it declares. Events from a contract with a spec carry a `typed` view alongside the generic decoding. Returns 404 when no lookup has been made yet; a lookup that found nothing is a 200 with `source: \"none\"` and the reason in `error`.",
         "operationId": "getContractSpec",
         "parameters": [
           {
@@ -477,6 +483,9 @@
           "400": {
             "$ref": "#/components/responses/BadRequest"
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "404": {
             "description": "No spec lookup has been made for this contract",
             "content": {
@@ -491,9 +500,6 @@
                 }
               }
             }
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -669,6 +675,9 @@
             "$ref": "#/components/parameters/SuccessfulOnly"
           },
           {
+            "$ref": "#/components/parameters/IncludeUnsuccessful"
+          },
+          {
             "$ref": "#/components/parameters/Fields"
           },
           {
@@ -768,11 +777,11 @@
               }
             }
           },
-          "404": {
-            "$ref": "#/components/responses/NotFound"
-          },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -839,6 +848,9 @@
           },
           {
             "$ref": "#/components/parameters/SuccessfulOnly"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeUnsuccessful"
           }
         ],
         "responses": {
@@ -1053,7 +1065,7 @@
         ],
         "summary": "Register a webhook",
         "operationId": "createWebhook",
-        "description": "Matching events are POSTed as JSON `{ deliveryId, subscriptionId, event }` to `url`, in event order, starting with events indexed after registration. Each request carries `X-Lens-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of \"<t>.<raw body>\" keyed with the secret>`, plus `X-Lens-Delivery` (stable across retries \u2014 de-duplicate on it), `X-Lens-Event-Id` and `X-Lens-Attempt`. A non-2xx answer or a network error is retried with exponential backoff (up to 5 attempts; 4xx other than 408/429 is not retried); after that the event is recorded as a dead letter. Redirects are not followed. Delivery attempts are rate limited per webhook and per target host, and targets must be public hosts. Webhooks and dead letters are held in memory and are lost when the API restarts.",
+        "description": "Matching events are POSTed as JSON `{ deliveryId, subscriptionId, event }` to `url`, in event order, starting with events indexed after registration. Each request carries `X-Lens-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of \"<t>.<raw body>\" keyed with the secret>`, plus `X-Lens-Delivery` (stable across retries — de-duplicate on it), `X-Lens-Event-Id` and `X-Lens-Attempt`. A non-2xx answer or a network error is retried with exponential backoff (up to 5 attempts; 4xx other than 408/429 is not retried); after that the event is recorded as a dead letter. Redirects are not followed. Delivery attempts are rate limited per webhook and per target host, and targets must be public hosts. Webhooks and dead letters are held in memory and are lost when the API restarts.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1303,11 +1315,11 @@
           "400": {
             "$ref": "#/components/responses/BadRequest"
           },
-          "404": {
-            "$ref": "#/components/responses/NotFound"
-          },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -1443,7 +1455,7 @@
       "Cursor": {
         "name": "cursor",
         "in": "query",
-        "description": "Keyset cursor \u2014 the `nextCursor` of a previous response (or, with `direction=backward`, its `prevCursor`).",
+        "description": "Keyset cursor — the `nextCursor` of a previous response (or, with `direction=backward`, its `prevCursor`).",
         "schema": {
           "type": "string"
         }
@@ -1464,7 +1476,7 @@
       "Topic": {
         "name": "topic",
         "in": "query",
-        "description": "Topic prefix filter, positional and repeatable. `?topic=transfer` matches events whose first topic is `transfer`; `?topic=*&topic=order` matches events whose second topic is `order`. At most 4, because only the first four topic positions are indexed \u2014 note that events themselves may carry more than four topics.",
+        "description": "Topic prefix filter, positional and repeatable. `?topic=transfer` matches events whose first topic is `transfer`; `?topic=*&topic=order` matches events whose second topic is `order`. At most 4, because only the first four topic positions are indexed — note that events themselves may carry more than four topics.",
         "explode": true,
         "schema": {
           "type": "array",
@@ -1541,7 +1553,7 @@
       "SuccessfulOnly": {
         "name": "successfulOnly",
         "in": "query",
-        "description": "Exclude events from unsuccessful contract calls. Omitted returns both.",
+        "description": "Exclude events from unsuccessful contract calls. Still accepted for compatibility, but the event routes already exclude them by default (#357); use `includeUnsuccessful=true` to include them. Omitted and `includeUnsuccessful` both unset is the default successful-only view.",
         "schema": {
           "type": "boolean"
         }
@@ -1656,7 +1668,7 @@
       "Address": {
         "name": "address",
         "in": "query",
-        "description": "Match any event mentioning this address anywhere \u2014 a topic segment (indexed or beyond the 4-segment ceiling) or nested inside the decoded value. Accepts G/C StrKeys with 55 characters or an M muxed-account StrKey with 68 characters.",
+        "description": "Match any event mentioning this address anywhere — a topic segment (indexed or beyond the 4-segment ceiling) or nested inside the decoded value. Accepts G/C StrKeys with 55 characters or an M muxed-account StrKey with 68 characters.",
         "required": false,
         "schema": {
           "type": "string",
@@ -1667,7 +1679,7 @@
       "AddressPosition": {
         "name": "addressPosition",
         "in": "query",
-        "description": "Narrow `address` to where it appears: `topic0`\u2026`topicN`, or `value` for anywhere in the event data. For a SAC transfer, `topic1` is the sender and `topic2` the recipient. Requires `address`.",
+        "description": "Narrow `address` to where it appears: `topic0`…`topicN`, or `value` for anywhere in the event data. For a SAC transfer, `topic1` is the sender and `topic2` the recipient. Requires `address`.",
         "required": false,
         "schema": {
           "type": "string",
@@ -1678,7 +1690,7 @@
       "Search": {
         "name": "search",
         "in": "query",
-        "description": "Substring match against a decoded event's topics and value, via a trigram full-text index. At least 3 characters \u2014 shorter terms match nothing, since trigram indexing works on 3-character runs.",
+        "description": "Substring match against a decoded event's topics and value, via a trigram full-text index. At least 3 characters — shorter terms match nothing, since trigram indexing works on 3-character runs.",
         "required": false,
         "schema": {
           "type": "string"
@@ -1816,6 +1828,15 @@
         "description": "Only events from this contract. Mutually exclusive with `contractIds`.",
         "schema": {
           "$ref": "#/components/schemas/ContractIdString"
+        }
+      },
+      "IncludeUnsuccessful": {
+        "name": "includeUnsuccessful",
+        "in": "query",
+        "description": "Include events emitted by failed contract calls. By default `/events`, `/contracts/{contractId}/events`, `/events/stream` and `/contracts/{contractId}/activity` exclude them; pass `includeUnsuccessful=true` to see every stored event. Mutually exclusive with `successfulOnly`.",
+        "schema": {
+          "type": "boolean",
+          "default": false
         }
       }
     },
@@ -2057,7 +2078,7 @@
           },
           "topics": {
             "type": "array",
-            "description": "Full decoded topic list. May contain more than four entries \u2014 the four-segment limit applies to RPC filters, not to emitted events.",
+            "description": "Full decoded topic list. May contain more than four entries — the four-segment limit applies to RPC filters, not to emitted events.",
             "items": {
               "$ref": "#/components/schemas/DecodedValue"
             }
@@ -2213,7 +2234,7 @@
           },
           "eventCount": {
             "type": "integer",
-            "description": "Event declarations in the spec. Zero means no event will ever have a typed view \u2014 typically a contract built before soroban-sdk 23."
+            "description": "Event declarations in the spec. Zero means no event will ever have a typed view — typically a contract built before soroban-sdk 23."
           },
           "error": {
             "type": "string",
@@ -2275,7 +2296,7 @@
           },
           "totalIsEstimate": {
             "type": "boolean",
-            "description": "True when `total` came from a short-lived cache rather than a fresh COUNT(*) \u2014 accurate as of a couple of seconds ago, not necessarily this instant. Omitted entirely on an exact, freshly-computed count."
+            "description": "True when `total` came from a short-lived cache rather than a fresh COUNT(*) — accurate as of a couple of seconds ago, not necessarily this instant. Omitted entirely on an exact, freshly-computed count."
           },
           "emptyReason": {
             "type": "string",
@@ -2508,7 +2529,7 @@
               },
               "requestId": {
                 "type": "string",
-                "description": "Matches the X-Request-Id response header and every structured log record for this request (#46) \u2014 quote it in a bug report to find the whole story server-side."
+                "description": "Matches the X-Request-Id response header and every structured log record for this request (#46) — quote it in a bug report to find the whole story server-side."
               }
             }
           }

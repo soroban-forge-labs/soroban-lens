@@ -30,6 +30,7 @@ export const READ_METHODS = [
   'listContractSpecs',
   'loadStreamState',
   'listStreamStates',
+  'getTransaction',
   'checkIntegrity',
 ] as const satisfies readonly (keyof EventStore)[];
 

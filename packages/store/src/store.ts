@@ -13,6 +13,7 @@ import type {
   RawEventInput,
   StoreStats,
   StreamState,
+  TransactionRecord,
 } from './types.js';
 
 /**
@@ -153,6 +154,16 @@ export interface EventStore {
   listContractSpecs(): Promise<Omit<ContractSpecRecord, 'entriesXdr'>[]>;
 
   saveStreamState(state: StreamState): Promise<void>;
+
+  /**
+   * Record a transaction's fee and resource usage (#359). Upsert on `txHash`:
+   * a re-observed transaction replaces the row rather than appending, matching
+   * how `saveContractSpec` behaves.
+   */
+  saveTransaction(record: TransactionRecord): Promise<void>;
+
+  /** The stored transaction record, or `null` if capture is off or the transaction was never seen. */
+  getTransaction(txHash: string): Promise<TransactionRecord | null>;
   loadStreamState(key: string): Promise<StreamState | null>;
   listStreamStates(): Promise<StreamState[]>;
 

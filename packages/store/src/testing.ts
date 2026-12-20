@@ -618,6 +618,64 @@ export function runEventStoreSuite(options: EventStoreSuiteOptions): void {
     await store.close();
   });
 
+  test(`[${name}] transaction fee and resource usage round-trip (#359)`, async () => {
+    const store = await createStore();
+    const txHash = 'a'.repeat(64);
+    assert.equal(await store.getTransaction(txHash), null);
+    const record = {
+      txHash,
+      ledger: 12345,
+      feeCharged: '100000',
+      resourceFee: '25000',
+      instructions: 123456,
+      diskReadBytes: 4096,
+      writeBytes: 1024,
+      resultMetaXdr: 'AAAA',
+      capturedAt: '2026-01-01T00:00:00Z',
+    };
+    await store.saveTransaction(record);
+    const loaded = await store.getTransaction(txHash);
+    assert.deepEqual(loaded, record);
+
+    // A second save replaces rather than appends, and a decode error does not
+    // block the fields that did decode.
+    await store.saveTransaction({
+      ...record,
+      feeCharged: '200000',
+      instructions: null,
+      decodeError: 'bad resource xdr',
+    });
+    const updated = await store.getTransaction(txHash);
+    assert.equal(updated?.feeCharged, '200000');
+    assert.equal(updated?.instructions, null);
+    assert.equal(updated?.decodeError, 'bad resource xdr');
+    assert.equal(updated?.diskReadBytes, 4096, 'fields not touched by the update stay');
+    await store.close();
+  });
+
+  test(`[${name}] transactions survive a prune of the events they emitted (#359)`, async () => {
+    // A transaction record is fee/resource metadata independent of the events
+    // table: pruning events does not remove the transaction, so a cost audit
+    // can still see what a call cost after its event rows are gone.
+    const store = await createStore();
+    const txHash = fixtureEvents[0]!.txHash;
+    await store.insertEvents(fixtureEvents);
+    await store.saveTransaction({
+      txHash,
+      ledger: fixtureEvents[0]!.ledger,
+      feeCharged: '50000',
+      resourceFee: null,
+      instructions: 100,
+      diskReadBytes: 10,
+      writeBytes: 5,
+      resultMetaXdr: null,
+      capturedAt: '2026-01-01T00:00:00Z',
+    });
+    await store.pruneBefore(Number.MAX_SAFE_INTEGER);
+    assert.ok(await store.getTransaction(txHash), 'pruning events must not delete transaction rows');
+    await store.close();
+  });
+
   test(`[${name}] contract specs round-trip, upsert, and list without their entries`, async () => {
     const store = await createStore();
     const id = 'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC';
