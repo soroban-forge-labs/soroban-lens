@@ -277,6 +277,19 @@ export interface StreamState {
   latestLedgerSeenAt?: string;
 }
 
+/**
+ * Result of comparing one stream's saved cursor against the events actually
+ * stored for it (#415/#190) — a cursor must never point past the newest row
+ * on disk, or a restart resumes the RPC past data that was never written.
+ */
+export interface CursorCheck {
+  key: string;
+  cursorLedger: number;
+  maxStoredLedger: number | null;
+  /** True when `cursorLedger` is ahead of everything actually stored. */
+  aheadOfStorage: boolean;
+}
+
 /** One topic and how many events carry it in the first position. */
 export interface TopicCount {
   topic: string;

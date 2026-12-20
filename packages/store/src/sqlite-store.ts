@@ -26,6 +26,7 @@ import type {
   AddressContractSummary,
   ContractPage,
   ContractSummary,
+  CursorCheck,
   DecodedValue,
   EventPage,
   EventQuery,
@@ -916,6 +917,21 @@ export class SqliteEventStore implements EventStore {
       .prepare('SELECT * FROM stream_state ORDER BY key')
       .all() as unknown as StreamStateRow[];
     return rows.map(streamStateOf);
+  }
+
+  async verifyCursors(): Promise<CursorCheck[]> {
+    const states = await this.listStreamStates();
+    const { maxLedger } = this.#db.prepare('SELECT MAX(ledger) AS maxLedger FROM events').get() as {
+      maxLedger: number | null;
+    };
+    return states
+      .filter((s) => s.cursor !== '')
+      .map((s) => ({
+        key: s.key,
+        cursorLedger: s.ledger,
+        maxStoredLedger: maxLedger,
+        aheadOfStorage: maxLedger !== null ? s.ledger > maxLedger : s.ledger > 0,
+      }));
   }
 
   /** Read-only. Serves the API's `/health`, so it must not take the write lock. */

@@ -13,6 +13,7 @@ import type {
   RawEventInput,
   StoreStats,
   StreamState,
+  CursorCheck,
 } from './types.js';
 
 /**
@@ -155,6 +156,15 @@ export interface EventStore {
   saveStreamState(state: StreamState): Promise<void>;
   loadStreamState(key: string): Promise<StreamState | null>;
   listStreamStates(): Promise<StreamState[]>;
+
+  /**
+   * For `lens verify` (#415/#190): compares every saved stream cursor's
+   * ledger against the newest ledger actually present in `events`. A cursor
+   * ahead of storage means a crash or a reordered write left the resume
+   * position pointing past data that was never written, so a restart would
+   * skip those events rather than refetch them.
+   */
+  verifyCursors(): Promise<CursorCheck[]>;
 
   /**
    * Read-only liveness: the store is readable and at the expected schema.

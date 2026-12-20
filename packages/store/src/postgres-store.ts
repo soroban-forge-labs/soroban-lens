@@ -27,6 +27,7 @@ import type {
   AddressContractSummary,
   ContractPage,
   ContractSummary,
+  CursorCheck,
   DecodedValue,
   EventPage,
   EventQuery,
@@ -798,6 +799,22 @@ export class PostgresEventStore implements EventStore {
   async listStreamStates(): Promise<StreamState[]> {
     const { rows } = await this.#pool.query('SELECT * FROM stream_state ORDER BY key COLLATE "C"');
     return rows.map(streamState);
+  }
+
+  async verifyCursors(): Promise<CursorCheck[]> {
+    const states = await this.listStreamStates();
+    const { rows } = await this.#pool.query('SELECT MAX(ledger) AS max_ledger FROM events');
+    const maxLedger = rows[0]?.['max_ledger'] === null || rows[0]?.['max_ledger'] === undefined
+      ? null
+      : Number(rows[0]['max_ledger']);
+    return states
+      .filter((s) => s.cursor !== '')
+      .map((s) => ({
+        key: s.key,
+        cursorLedger: s.ledger,
+        maxStoredLedger: maxLedger,
+        aheadOfStorage: maxLedger !== null ? s.ledger > maxLedger : s.ledger > 0,
+      }));
   }
 
   // ---------------------------------------------------------------------------
