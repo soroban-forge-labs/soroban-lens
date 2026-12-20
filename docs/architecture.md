@@ -114,7 +114,9 @@ mainnet.
 
 ## Data model
 
-One table, `events`, plus `stream_state` for indexer progress.
+One table, `events`, plus `stream_state` for indexer progress. See
+[`schema.md`](./schema.md) for every table and column across both backends,
+generated from the migrations themselves.
 
 The topic columns are the interesting part:
 
