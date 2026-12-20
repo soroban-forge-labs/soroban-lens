@@ -1679,6 +1679,15 @@ function buildWhere(query: EventQuery): { clause: string; values: SqlParam[] } {
   const values: SqlParam[] = [];
   validateTypedFieldQuery(query);
 
+  if (query.topicsJsonPath !== undefined) {
+    // SQLite's json_extract takes a path to one value, not a predicate
+    // language (#410): there is no SQLite equivalent of Postgres'
+    // jsonb_path_exists over a jsonpath with its own `?` filter expressions.
+    // Rejected outright rather than silently ignored, so a query written
+    // against Postgres fails loudly here instead of quietly matching too much.
+    throw new RangeError('topicsJsonPath is only supported on PostgresEventStore');
+  }
+
   // contractId and contractIds are the same restriction written two ways —
   // honouring both would AND them, which silently means "the overlap only".
   if (query.contractId !== undefined && query.contractIds !== undefined) {

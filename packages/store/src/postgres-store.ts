@@ -1466,6 +1466,17 @@ function buildWhere(query: EventQuery): { clause: string; values: unknown[] } {
     if (type !== null) conditions.push(`${column}_type = ${param(type)}`);
   }
 
+  if (query.topicsJsonPath !== undefined) {
+    if (query.topicsJsonPath.trim() === '') {
+      throw new RangeError('topicsJsonPath must not be empty');
+    }
+    // A malformed path otherwise fails deep inside query execution with a
+    // driver-specific "invalid input syntax for type jsonpath" message;
+    // jsonb_path_exists is still what performs the real parse/validation,
+    // this just rejects the one trivially-wrong input up front.
+    conditions.push(`jsonb_path_exists(topics_json, ${param(query.topicsJsonPath)}::jsonpath)`);
+  }
+
   return { clause: conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '', values };
 }
 

@@ -215,6 +215,21 @@ export interface EventQuery {
   skipTotal?: boolean | undefined;
   /** "desc" (newest first, the default) or "asc". */
   order?: 'asc' | 'desc' | undefined;
+  /**
+   * Postgres-only (#410): a SQL/JSON path expression matched against the
+   * decoded `topics_json` array via `jsonb_path_exists`, e.g.
+   * `'$[*].value ? (@ == "transfer")'` or `'$[2].value.to ? (@ starts with "G")'`.
+   * `topics`/`topicTypes` only let a filter name a fixed position's exact
+   * rendered value; this reaches into nested map/vec topics and supports
+   * jsonpath's own predicates, at the cost of being un-indexed (a sequential
+   * `jsonb_path_exists` scan, not the GIN index `topics_json @>` uses).
+   * `PostgresEventStore` rejects an empty string with `RangeError`; any other
+   * malformed expression surfaces as Postgres' own "invalid input syntax for
+   * type jsonpath" error from the query itself. `SqliteEventStore` rejects
+   * this field outright, since SQLite's `json_extract` has no equivalent
+   * predicate language.
+   */
+  topicsJsonPath?: string | undefined;
 }
 
 /** A page of query results plus the token for the next page. */
