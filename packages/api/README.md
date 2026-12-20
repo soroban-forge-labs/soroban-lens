@@ -111,14 +111,27 @@ curl -s localhost:8080/graphql -H 'content-type: application/json' -d '{
 ```
 
 The schema covers events, contracts and topics: `events(...)`, `event(id)`,
-`contracts(limit)`, `contract(id)` and `topics(contractId, limit)`. `events`
+`contracts(limit)`, `contractsConnection(first, after)`, `contract(id)` and
+`topics(contractId, limit)`. `events`
 takes the same filters as the REST routes (`topics`, `fromLedger`, `toLedger`,
 `fromTime`, `toTime`, `txHash`, `address`, `search`, `successfulOnly`, `limit`,
 `topicTypes`, `addressPosition`,
 `cursor`, `order`) and validates them with the same code. `Event.contract`
 joins an event to its contract summary; `Contract.events` and `Contract.topics`
-go the other way. Queries only: mutations, subscriptions and introspection are
-rejected.
+go the other way. Mutations and introspection are rejected.
+
+**Relay connections.** Event pages (`Query.events`, `Contract.events`) and
+`contractsConnection` follow the Relay connection spec: `edges { cursor node }`,
+`nodes`, `pageInfo { hasNextPage hasPreviousPage startCursor endCursor }` and
+`totalCount`, paged with `first`/`after` (forward) or `last`/`before`
+(backward). The older `events`/`nextCursor`/`total` fields stay, so existing
+queries keep working.
+
+**Subscriptions.** `subscription { events(contractId: "C…") { id ledger } }`
+sent with `Accept: text/event-stream` streams one GraphQL result per newly
+indexed matching event over Server-Sent Events (the GraphQL-over-SSE
+"distinct connections" protocol that `graphql-sse` clients speak). It shares
+the live broadcast behind `GET /events/stream`.
 
 **Unbounded queries are refused before the store is touched.** Every document is
 analysed first and rejected with `400` if it is deeper than `maxDepth`
@@ -127,13 +140,18 @@ analysed first and rejected with `400` if it is deeper than `maxDepth`
 field once and multiplies list fields by the number of items they can return, so
 nested pagination is what gets expensive: `contracts(limit: 100) { events(limit: 100) { events { id } } }`
 is far over the default, while one page of 50 events with a few fields is not.
-Documents longer than 10 000 characters are refused too. Error codes appear in
-`errors[].extensions.code`: `QUERY_TOO_DEEP`, `QUERY_TOO_COMPLEX`,
+Documents longer than `maxQueryLength` (`LENS_GRAPHQL_MAX_QUERY_LENGTH`, default
+10 000 characters) are refused too. A limit error also reports the limit, the
+measured value and the setting to change in `extensions` (for example
+`{ "code": "QUERY_TOO_DEEP", "maxDepth": 8, "depth": 9, "setting": "LENS_GRAPHQL_MAX_DEPTH" }`).
+Error codes appear in `errors[].extensions.code`: `QUERY_TOO_DEEP`, `QUERY_TOO_COMPLEX`,
 `QUERY_TOO_LARGE`, `GRAPHQL_PARSE_FAILED`, `GRAPHQL_VALIDATION_FAILED`,
 `BAD_USER_INPUT`.
 
 The implementation is a small hand-written parser and executor rather than
-`graphql-js`, to keep the API free of new runtime dependencies.
+`graphql-js`, to keep the API free of new runtime dependencies. The full schema,
+the cost model, pagination and subscription examples are in
+[docs/graphql.md](../../docs/graphql.md).
 
 ## Webhook subscriptions (optional)
 
@@ -159,7 +177,8 @@ Each matching event is POSTed as `{ "deliveryId", "subscriptionId", "event" }` w
 
 | Header | Meaning |
 |---|---|
-| `X-Lens-Signature` | `t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw body>">`, keyed with the secret. Reject old `t` values to limit replay. `verifyWebhookSignature` (exported) implements the check. |
+| `X-Lens-Timestamp` | When this attempt was sent, in unix seconds. Signed: it is the `t` in `X-Lens-Signature`. |
+| `X-Lens-Signature` | `t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw body>">`, keyed with the secret. Reject a `t` more than 300 s from your clock to stop replays. `verifyWebhookSignature` (exported) implements the check; see [docs/webhooks.md](../../docs/webhooks.md) for receiver examples. |
 | `X-Lens-Delivery` | Stable across retries of one delivery — de-duplicate on it. |
 | `X-Lens-Event-Id` | The event id. |
 | `X-Lens-Attempt` | 1-based attempt number. |

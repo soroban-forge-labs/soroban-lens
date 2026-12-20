@@ -299,35 +299,95 @@ class RateLimiter {
 
 // ── Delivery ─────────────────────────────────────────────────────────────────
 
-function sign(secret: string, timestamp: number, body: string): string {
+/**
+ * How far a delivery's timestamp may be from the receiver's clock before
+ * `verifyWebhookSignature` rejects it (#441). Five minutes covers ordinary
+ * clock skew plus the request timeout; a captured delivery replayed later than
+ * that fails the check.
+ */
+export const WEBHOOK_SIGNATURE_TOLERANCE_SECONDS = 300;
+
+/**
+ * The signature a delivery carries: hex HMAC-SHA256, keyed with the webhook
+ * secret, of `"<timestamp>.<raw body>"`. The timestamp is part of the signed
+ * string, so it cannot be changed without invalidating the signature, which is
+ * what stops a captured delivery being replayed with a fresh timestamp (#441).
+ */
+export function signWebhookPayload(secret: string, timestamp: number, body: string): string {
   return createHmac('sha256', secret).update(`${timestamp}.${body}`).digest('hex');
 }
 
+const sign = signWebhookPayload;
+
+export interface VerifyWebhookOptions {
+  /** Largest allowed |now - t|, in seconds. @default WEBHOOK_SIGNATURE_TOLERANCE_SECONDS */
+  toleranceSeconds?: number;
+  /** The receiver's clock, in unix seconds. Injectable for tests. */
+  nowSeconds?: number;
+  /**
+   * The `X-Lens-Timestamp` header, when the receiver has it. If given it must
+   * equal the signed `t`, so a proxy or log that only shows the header cannot
+   * disagree with what was signed.
+   */
+  timestampHeader?: string | undefined;
+}
+
 /**
- * Verify a delivery on the receiving side. Exported so receivers (and tests) use
- * the same definition: `X-Lens-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256
- * of "<t>.<raw body>">`. Rejects timestamps older than `toleranceSeconds` to
- * limit replay.
+ * Verify a delivery on the receiving side (#441). Exported so receivers (and
+ * tests) use the same definition:
+ *
+ *   X-Lens-Timestamp: <t>
+ *   X-Lens-Signature: t=<t>,v1=<hex HMAC-SHA256 of "<t>.<raw body>">
+ *
+ * Returns true only when `t` is within the tolerance window of the receiver's
+ * clock (in either direction) and one of the `v1` values matches. Several `v1`
+ * entries are accepted so a sender can sign with an old and a new secret while
+ * a secret is being rotated. `body` must be the raw request body, byte for
+ * byte: re-serialising parsed JSON changes it.
+ *
+ * The positional `toleranceSeconds` / `nowSeconds` form is kept for existing
+ * callers; new code can pass an options object instead.
  */
 export function verifyWebhookSignature(
   secret: string,
   header: string,
   body: string,
-  toleranceSeconds = 300,
-  nowSeconds = Math.floor(Date.now() / 1000),
+  toleranceOrOptions: number | VerifyWebhookOptions = WEBHOOK_SIGNATURE_TOLERANCE_SECONDS,
+  nowSecondsArg?: number,
 ): boolean {
-  const parts = Object.fromEntries(
-    header.split(',').map((kv) => {
-      const i = kv.indexOf('=');
-      return [kv.slice(0, i).trim(), kv.slice(i + 1).trim()];
-    }),
-  ) as Record<string, string | undefined>;
-  const t = Number(parts['t']);
-  const v1 = parts['v1'];
-  if (!Number.isInteger(t) || !v1 || Math.abs(nowSeconds - t) > toleranceSeconds) return false;
+  const opts: VerifyWebhookOptions =
+    typeof toleranceOrOptions === 'number'
+      ? { toleranceSeconds: toleranceOrOptions, ...(nowSecondsArg !== undefined ? { nowSeconds: nowSecondsArg } : {}) }
+      : toleranceOrOptions;
+  const toleranceSeconds = opts.toleranceSeconds ?? WEBHOOK_SIGNATURE_TOLERANCE_SECONDS;
+  const nowSeconds = opts.nowSeconds ?? Math.floor(Date.now() / 1000);
+
+  let t: number | undefined;
+  const signatures: string[] = [];
+  for (const kv of header.split(',')) {
+    const i = kv.indexOf('=');
+    if (i < 0) continue;
+    const key = kv.slice(0, i).trim();
+    const value = kv.slice(i + 1).trim();
+    if (key === 't') {
+      if (t !== undefined || !/^\d+$/.test(value)) return false;
+      t = Number(value);
+    } else if (key === 'v1' && /^[0-9a-f]{64}$/i.test(value)) {
+      signatures.push(value.toLowerCase());
+    }
+  }
+  if (t === undefined || !Number.isSafeInteger(t) || signatures.length === 0) return false;
+  if (opts.timestampHeader !== undefined && opts.timestampHeader.trim() !== String(t)) return false;
+  if (Math.abs(nowSeconds - t) > toleranceSeconds) return false;
+
   const expected = Buffer.from(sign(secret, t, body), 'hex');
-  const given = Buffer.from(v1, 'hex');
-  return expected.length === given.length && timingSafeEqual(expected, given);
+  let ok = false;
+  // Compare against every candidate, without stopping early, in constant time each.
+  for (const candidate of signatures) {
+    const given = Buffer.from(candidate, 'hex');
+    if (given.length === expected.length && timingSafeEqual(expected, given)) ok = true;
+  }
+  return ok;
 }
 
 function postJson(
@@ -680,6 +740,10 @@ export class WebhookManager {
           sub.url,
           body,
           {
+            // The timestamp is signed together with the body (#441); it is also
+            // sent on its own so a receiver can reject a stale delivery before
+            // doing any HMAC work.
+            'X-Lens-Timestamp': String(timestamp),
             'X-Lens-Signature': `t=${timestamp},v1=${sign(sub.secret, timestamp, body)}`,
             'X-Lens-Delivery': deliveryId,
             'X-Lens-Event-Id': event.id,

@@ -891,9 +891,9 @@
         "tags": [
           "graphql"
         ],
-        "summary": "Run a GraphQL query (query string)",
+        "summary": "Run a GraphQL query or subscription (query string)",
         "operationId": "graphqlGet",
-        "description": "Disabled by default (`404`); enable with `LENS_GRAPHQL=1`. Read-only: queries only. The schema covers `events`, `event`, `contracts`, `contract` and `topics`, with `Event.contract` joining an event to its contract summary. Documents are rejected before execution when deeper than `maxDepth` (default 8) or costlier than `maxComplexity` (default 5000). Introspection is not supported.",
+        "description": "Disabled by default (`404`); enable with `LENS_GRAPHQL=1`. Read-only: queries and subscriptions, no mutations. The schema covers `events`, `event`, `contracts`, `contractsConnection`, `contract` and `topics`, with `Event.contract` joining an event to its contract summary. Event pages and `contractsConnection` are Relay connections (`edges { cursor node }`, `pageInfo`, `totalCount`; arguments `first`/`after`/`last`/`before`). Documents are rejected before execution, with `400` and `extensions.code` `QUERY_TOO_DEEP`, `QUERY_TOO_COMPLEX` or `QUERY_TOO_LARGE`, when deeper than `maxDepth` (default 8, `LENS_GRAPHQL_MAX_DEPTH`), costlier than `maxComplexity` (default 5000, `LENS_GRAPHQL_MAX_COMPLEXITY`) or longer than `maxQueryLength` (default 10000, `LENS_GRAPHQL_MAX_QUERY_LENGTH`). With `Accept: text/event-stream` the operation is served over Server-Sent Events (GraphQL over SSE, distinct-connections mode): a `subscription { events(...) { ... } }` streams one `event: next` message per newly indexed matching event, and a query answers with one `next` then `complete`. Introspection is not supported. See docs/graphql.md.",
         "parameters": [
           {
             "name": "query",
@@ -927,6 +927,12 @@
                 "schema": {
                   "$ref": "#/components/schemas/GraphQLResponse"
                 }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string",
+                  "description": "With `Accept: text/event-stream`: `event: next` messages whose `data` is a GraphQL response, then `event: complete` when the operation ends. A subscription stays open and carries `id:` lines, so a reconnecting client can resume with `Last-Event-ID`."
+                }
               }
             }
           },
@@ -952,7 +958,7 @@
         "tags": [
           "graphql"
         ],
-        "summary": "Run a GraphQL query (JSON body)",
+        "summary": "Run a GraphQL query or subscription (JSON body)",
         "operationId": "graphqlPost",
         "requestBody": {
           "required": true,
@@ -971,6 +977,12 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/GraphQLResponse"
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string",
+                  "description": "With `Accept: text/event-stream`: `event: next` messages whose `data` is a GraphQL response, then `event: complete` when the operation ends. A subscription stays open and carries `id:` lines, so a reconnecting client can resume with `Last-Event-ID`."
                 }
               }
             }
@@ -1006,7 +1018,8 @@
           "503": {
             "$ref": "#/components/responses/Unavailable"
           }
-        }
+        },
+        "description": "Disabled by default (`404`); enable with `LENS_GRAPHQL=1`. Read-only: queries and subscriptions, no mutations. The schema covers `events`, `event`, `contracts`, `contractsConnection`, `contract` and `topics`, with `Event.contract` joining an event to its contract summary. Event pages and `contractsConnection` are Relay connections (`edges { cursor node }`, `pageInfo`, `totalCount`; arguments `first`/`after`/`last`/`before`). Documents are rejected before execution, with `400` and `extensions.code` `QUERY_TOO_DEEP`, `QUERY_TOO_COMPLEX` or `QUERY_TOO_LARGE`, when deeper than `maxDepth` (default 8, `LENS_GRAPHQL_MAX_DEPTH`), costlier than `maxComplexity` (default 5000, `LENS_GRAPHQL_MAX_COMPLEXITY`) or longer than `maxQueryLength` (default 10000, `LENS_GRAPHQL_MAX_QUERY_LENGTH`). With `Accept: text/event-stream` the operation is served over Server-Sent Events (GraphQL over SSE, distinct-connections mode): a `subscription { events(...) { ... } }` streams one `event: next` message per newly indexed matching event, and a query answers with one `next` then `complete`. Introspection is not supported. See docs/graphql.md."
       }
     },
     "/webhooks": {
@@ -1053,7 +1066,7 @@
         ],
         "summary": "Register a webhook",
         "operationId": "createWebhook",
-        "description": "Matching events are POSTed as JSON `{ deliveryId, subscriptionId, event }` to `url`, in event order, starting with events indexed after registration. Each request carries `X-Lens-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of \"<t>.<raw body>\" keyed with the secret>`, plus `X-Lens-Delivery` (stable across retries \u2014 de-duplicate on it), `X-Lens-Event-Id` and `X-Lens-Attempt`. A non-2xx answer or a network error is retried with exponential backoff (up to 5 attempts; 4xx other than 408/429 is not retried); after that the event is recorded as a dead letter. Redirects are not followed. Delivery attempts are rate limited per webhook and per target host, and targets must be public hosts. Webhooks and dead letters are held in memory and are lost when the API restarts.",
+        "description": "Matching events are POSTed as JSON `{ deliveryId, subscriptionId, event }` to `url`, in event order, starting with events indexed after registration. Each request carries `X-Lens-Timestamp: <unix seconds>` and `X-Lens-Signature: t=<the same timestamp>,v1=<hex HMAC-SHA256 of \"<t>.<raw body>\" keyed with the secret>`. Receivers should reject a `t` more than 300 seconds from their own clock (replay protection) and compare signatures in constant time; see docs/webhooks.md. It also carries `X-Lens-Delivery` (stable across retries \u2014 de-duplicate on it), `X-Lens-Event-Id` and `X-Lens-Attempt`. A non-2xx answer or a network error is retried with exponential backoff (up to 5 attempts; 4xx other than 408/429 is not retried); after that the event is recorded as a dead letter. Redirects are not followed. Delivery attempts are rate limited per webhook and per target host, and targets must be public hosts. Webhooks and dead letters are held in memory and are lost when the API restarts.",
         "requestBody": {
           "required": true,
           "content": {
