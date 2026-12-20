@@ -45,6 +45,8 @@ export {
 export { SqliteEventStore, INDEXED_TOPIC_DEPTH } from './sqlite-store.js';
 export type { SqliteStoreOptions } from './sqlite-store.js';
 
+export { MemoryEventStore } from './memory-store.js';
+
 export { PooledSqliteEventStore } from './pooled-store.js';
 export type { PooledStoreOptions } from './pooled-store.js';
 
