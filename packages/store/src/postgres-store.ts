@@ -74,6 +74,21 @@ export interface PostgresStoreOptions {
   schema?: string;
   /** Maximum pool size when opening one. Defaults to the `pg` default (10). */
   max?: number;
+  /**
+   * `postgres://user:pass@replica-host:5432/db` for a read replica (#403).
+   * When set, every read-only query (`getEvent`, `queryEvents`,
+   * `listContracts`, stats, etc.) runs against this pool instead of the
+   * primary, so reporting/analytics traffic does not compete with the
+   * indexer's writes. Writes, transactions and migrations always use the
+   * primary pool. Falls back to the primary pool when unset — replica lag
+   * means a read right after a write can observe stale data, which is an
+   * accepted tradeoff for callers that opt in.
+   */
+  replicaConnectionString?: string;
+  /** An existing pool to use for reads instead of opening one from `replicaConnectionString`. Not ended by `close()`. */
+  replicaPool?: PgPool;
+  /** Maximum pool size for the replica pool when opening one. Defaults to `max`. */
+  replicaMax?: number;
   /** Run migrations on connect. Defaults to true. */
   migrateOnOpen?: boolean;
   /** Structured logger for migration events. Defaults to a no-op. */
@@ -124,7 +139,9 @@ async function loadPg(): Promise<{ Pool: new (config: Record<string, unknown>) =
  */
 export class PostgresEventStore implements EventStore {
   readonly #pool: PgPool;
+  readonly #readPool: PgPool;
   readonly #ownsPool: boolean;
+  readonly #ownsReadPool: boolean;
   readonly #log: Logger;
   readonly #countCacheTtlMs: number;
   readonly #now: () => number;
@@ -132,9 +149,17 @@ export class PostgresEventStore implements EventStore {
   readonly #typedFieldIndex: boolean;
   readonly #countCache = new Map<string, { total: number; expiresAt: number }>();
 
-  constructor(pool: PgPool, options: PostgresStoreOptions = {}, ownsPool = false) {
+  constructor(
+    pool: PgPool,
+    options: PostgresStoreOptions = {},
+    ownsPool = false,
+    readPool?: PgPool,
+    ownsReadPool = false,
+  ) {
     this.#pool = pool;
     this.#ownsPool = ownsPool;
+    this.#readPool = readPool ?? pool;
+    this.#ownsReadPool = ownsReadPool;
     this.#log = options.log ?? noopLogger;
     this.#countCacheTtlMs = options.countCacheTtlMs ?? 2000;
     this.#now = options.now ?? Date.now;
@@ -176,7 +201,25 @@ export class PostgresEventStore implements EventStore {
       ownsPool = true;
     }
 
-    const store = new PostgresEventStore(pool, options, ownsPool);
+    let readPool: PgPool | undefined;
+    let ownsReadPool = false;
+    if (options.replicaPool) {
+      readPool = options.replicaPool;
+    } else if (options.replicaConnectionString) {
+      const { Pool } = await loadPg();
+      readPool = new Pool({
+        connectionString: options.replicaConnectionString,
+        ...(options.replicaMax !== undefined
+          ? { max: options.replicaMax }
+          : options.max !== undefined
+            ? { max: options.max }
+            : {}),
+        ...(options.schema ? { options: `-c search_path="${options.schema}",public` } : {}),
+      });
+      ownsReadPool = true;
+    }
+
+    const store = new PostgresEventStore(pool, options, ownsPool, readPool, ownsReadPool);
     if (options.migrateOnOpen !== false) {
       try {
         await store.migrate();
@@ -434,7 +477,7 @@ export class PostgresEventStore implements EventStore {
   // ---------------------------------------------------------------------------
 
   async getEvent(id: string): Promise<LensEvent | null> {
-    const { rows } = await this.#pool.query('SELECT * FROM events WHERE id = $1', [id]);
+    const { rows } = await this.#readPool.query('SELECT * FROM events WHERE id = $1', [id]);
     return rows[0] ? rowToEvent(rows[0]) : null;
   }
 
@@ -460,7 +503,7 @@ export class PostgresEventStore implements EventStore {
       keyset = `${where.clause ? 'AND' : 'WHERE'} id ${backward ? beforeOp : afterOp} $${values.length}`;
     }
     values.push(limit + 1);
-    const { rows } = await this.#pool.query(
+    const { rows } = await this.#readPool.query(
       `SELECT * FROM events ${where.clause} ${keyset} ORDER BY id ${scanOrder} LIMIT $${values.length}`,
       values,
     );
@@ -503,7 +546,7 @@ export class PostgresEventStore implements EventStore {
     id: string,
   ): Promise<boolean> {
     const values = [...where.values, id];
-    const { rows } = await this.#pool.query(
+    const { rows } = await this.#readPool.query(
       `SELECT 1 FROM events ${where.clause} ${where.clause ? 'AND' : 'WHERE'} id ${op} $${values.length} LIMIT 1`,
       values,
     );
@@ -515,7 +558,7 @@ export class PostgresEventStore implements EventStore {
     const where = buildWhere(query);
     // Integer division on BIGINT floors for the non-negative epochs stored here,
     // matching the SQLite store's bucket starts exactly.
-    const { rows } = await this.#pool.query(
+    const { rows } = await this.#readPool.query(
       `SELECT (closed_at_unix / ${width}) * ${width} AS start, COUNT(*)::int AS count,
               MIN(ledger) AS first_ledger, MAX(ledger) AS last_ledger
        FROM events
@@ -533,7 +576,7 @@ export class PostgresEventStore implements EventStore {
   }
 
   async getLatestEventId(): Promise<string | null> {
-    const { rows } = await this.#pool.query('SELECT MAX(id) AS id FROM events');
+    const { rows } = await this.#readPool.query('SELECT MAX(id) AS id FROM events');
     const id = rows[0]?.['id'];
     return id === null || id === undefined ? null : String(id);
   }
@@ -545,7 +588,7 @@ export class PostgresEventStore implements EventStore {
       const cached = this.#countCache.get(key);
       if (cached && cached.expiresAt > this.#now()) return { total: cached.total, isEstimate: true };
     }
-    const { rows } = await this.#pool.query(`SELECT COUNT(*)::int AS n FROM events ${where.clause}`, where.values);
+    const { rows } = await this.#readPool.query(`SELECT COUNT(*)::int AS n FROM events ${where.clause}`, where.values);
     const total = Number(rows[0]?.['n'] ?? 0);
     if (this.#countCacheTtlMs > 0) {
       this.#countCache.set(key, { total, expiresAt: this.#now() + this.#countCacheTtlMs });
@@ -554,7 +597,7 @@ export class PostgresEventStore implements EventStore {
   }
 
   async listContracts(limit = 100): Promise<ContractSummary[]> {
-    const { rows } = await this.#pool.query(
+    const { rows } = await this.#readPool.query(
       `SELECT contract_id,
               event_count,
               first_ledger,
@@ -579,8 +622,8 @@ export class PostgresEventStore implements EventStore {
     const c = cursor ? decodeContractCursor(cursor) : undefined;
     const snapshot =
       c?.snapshot ??
-      Number((await this.#pool.query('SELECT COALESCE(MAX(ledger), 0) AS m FROM events')).rows[0]?.['m'] ?? 0);
-    const { rows } = await this.#pool.query(
+      Number((await this.#readPool.query('SELECT COALESCE(MAX(ledger), 0) AS m FROM events')).rows[0]?.['m'] ?? 0);
+    const { rows } = await this.#readPool.query(
       `WITH snapshot AS (SELECT $1::integer AS ledger),
        affected AS (
          SELECT contract_id FROM contract_summaries
@@ -623,7 +666,7 @@ export class PostgresEventStore implements EventStore {
 
   async summarizeAddress(address: string): Promise<AddressContractSummary[]> {
     const muxedAddress = parseMuxedAddress(address);
-    const { rows } = await this.#pool.query(
+    const { rows } = await this.#readPool.query(
       `SELECT e.contract_id,
               COUNT(DISTINCT e.id)::int AS event_count,
               MIN(e.ledger) AS first_ledger,
@@ -655,7 +698,7 @@ export class PostgresEventStore implements EventStore {
     }
     // `column` comes from TOPIC_COLUMNS, never from the caller, so the
     // interpolated name cannot be an injection vector.
-    const { rows } = await this.#pool.query(
+    const { rows } = await this.#readPool.query(
       `SELECT ${column} AS topic, COUNT(*)::int AS count
        FROM events
        WHERE contract_id = $1 AND ${column} IS NOT NULL
@@ -668,7 +711,7 @@ export class PostgresEventStore implements EventStore {
   }
 
   async countByTopic(limit = 50): Promise<TopicCount[]> {
-    const { rows } = await this.#pool.query(
+    const { rows } = await this.#readPool.query(
       `SELECT topic0 AS topic, COUNT(*)::int AS count
        FROM events
        WHERE topic0 IS NOT NULL
@@ -681,7 +724,7 @@ export class PostgresEventStore implements EventStore {
   }
 
   async getStats(): Promise<StoreStats> {
-    const { rows } = await this.#pool.query(
+    const { rows } = await this.#readPool.query(
       `SELECT COUNT(*)::int AS event_count,
               COUNT(DISTINCT contract_id)::int AS contract_count,
               MIN(ledger) AS min_ledger,
@@ -689,8 +732,8 @@ export class PostgresEventStore implements EventStore {
               COUNT(decode_error)::int AS decode_error_count
        FROM events`,
     );
-    const version = await this.#pool.query('SELECT COALESCE(MAX(version), 0)::int AS v FROM schema_migrations');
-    const size = await this.#pool.query('SELECT pg_database_size(current_database())::text AS bytes');
+    const version = await this.#readPool.query('SELECT COALESCE(MAX(version), 0)::int AS v FROM schema_migrations');
+    const size = await this.#readPool.query('SELECT pg_database_size(current_database())::text AS bytes');
     const row: Record<string, unknown> = rows[0] ?? {};
     const nullable = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
 
@@ -757,13 +800,13 @@ export class PostgresEventStore implements EventStore {
   }
 
   async getContractSpec(contractId: string): Promise<ContractSpecRecord | null> {
-    const { rows } = await this.#pool.query('SELECT * FROM contract_specs WHERE contract_id = $1', [contractId]);
+    const { rows } = await this.#readPool.query('SELECT * FROM contract_specs WHERE contract_id = $1', [contractId]);
     const row = rows[0];
     return row ? { ...specSummary(row), entriesXdr: JSON.parse(String(row['entries_xdr'])) as string[] } : null;
   }
 
   async listContractSpecs(): Promise<Omit<ContractSpecRecord, 'entriesXdr'>[]> {
-    const { rows } = await this.#pool.query(
+    const { rows } = await this.#readPool.query(
       `SELECT contract_id, source, wasm_hash, event_count, error, fetched_at
        FROM contract_specs ORDER BY contract_id COLLATE "C"`,
     );
@@ -791,12 +834,12 @@ export class PostgresEventStore implements EventStore {
   }
 
   async loadStreamState(key: string): Promise<StreamState | null> {
-    const { rows } = await this.#pool.query('SELECT * FROM stream_state WHERE key = $1', [key]);
+    const { rows } = await this.#readPool.query('SELECT * FROM stream_state WHERE key = $1', [key]);
     return rows[0] ? streamState(rows[0]) : null;
   }
 
   async listStreamStates(): Promise<StreamState[]> {
-    const { rows } = await this.#pool.query('SELECT * FROM stream_state ORDER BY key COLLATE "C"');
+    const { rows } = await this.#readPool.query('SELECT * FROM stream_state ORDER BY key COLLATE "C"');
     return rows.map(streamState);
   }
 
@@ -993,7 +1036,7 @@ export class PostgresEventStore implements EventStore {
   }
 
   async #rawRows(whereClause: string, params: unknown[] = []): Promise<Record<string, unknown>[]> {
-    const { rows } = await this.#pool.query(
+    const { rows } = await this.#readPool.query(
       `SELECT id, contract_id, type, ledger, ledger_closed_at, tx_hash,
               transaction_index, operation_index, in_successful_call,
               topics_xdr_json, value_xdr, indexed_at
@@ -1053,7 +1096,7 @@ export class PostgresEventStore implements EventStore {
   }
 
   async checkIntegrity(): Promise<{ kind: 'event' | 'contract_summary'; id: string; problems: string[] }[]> {
-    const { rows } = await this.#pool.query(
+    const { rows } = await this.#readPool.query(
       `SELECT id, topics_json, topics_xdr_json, value_json, topic_count,
               topic0, topic1, topic2, topic3
        FROM events`,
@@ -1093,13 +1136,13 @@ export class PostgresEventStore implements EventStore {
     { kind: 'contract_summary'; id: string; problems: string[] }[]
   > {
     const [actualResult, summaryResult] = await Promise.all([
-      this.#pool.query(
+      this.#readPool.query(
         `SELECT contract_id, COUNT(*)::int AS event_count, MIN(ledger) AS first_ledger,
                 MAX(ledger) AS last_ledger, MAX(ledger_closed_at) AS last_seen_at
          FROM events
          GROUP BY contract_id`,
       ),
-      this.#pool.query(
+      this.#readPool.query(
         'SELECT contract_id, event_count, first_ledger, last_ledger, last_seen_at FROM contract_summaries',
       ),
     ]);
@@ -1167,7 +1210,7 @@ export class PostgresEventStore implements EventStore {
    * this is only for recovery; it is a no-op when the optional migration was skipped.
    */
   async rebuildSearchIndex(): Promise<void> {
-    const { rows } = await this.#pool.query(
+    const { rows } = await this.#readPool.query(
       `SELECT indexname FROM pg_indexes
        WHERE schemaname = current_schema() AND indexname IN ('idx_events_topics_trgm', 'idx_events_value_trgm')`,
     );
@@ -1246,6 +1289,7 @@ export class PostgresEventStore implements EventStore {
 
   async close(): Promise<void> {
     if (this.#ownsPool) await this.#pool.end();
+    if (this.#ownsReadPool) await this.#readPool.end();
   }
 }
 
