@@ -1227,6 +1227,7 @@ export class PostgresEventStore implements EventStore {
     const BATCH_SIZE = 500;
     let batch: LensEvent[] = [];
     let inserted = 0;
+    let lineNumber = 0;
 
     const flush = async (): Promise<void> => {
       if (batch.length === 0) return;
@@ -1235,9 +1236,21 @@ export class PostgresEventStore implements EventStore {
     };
 
     for await (const line of lines) {
+      lineNumber++;
       const trimmed = line.trim();
       if (trimmed === '') continue; // NDJSON: a blank line is not a record
-      batch.push(JSON.parse(trimmed) as LensEvent);
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch (error) {
+        throw new Error(
+          `invalid NDJSON at ${srcPath}:${lineNumber}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error(`invalid NDJSON at ${srcPath}:${lineNumber}: expected a JSON object event`);
+      }
+      batch.push(parsed as LensEvent);
       if (batch.length >= BATCH_SIZE) await flush();
     }
     await flush();
