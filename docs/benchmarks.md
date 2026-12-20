@@ -56,6 +56,23 @@ The contract-list comparison uses the same deterministic fixture and page
 size for both paths. Run the default 1,000,000-event fixture for a representative
 measurement; `npm run bench:quick` is only a smoke test.
 
+## Typed field queries at scale (#193)
+
+`bench/typed-field-query.bench.js` is separate from the main suite above: it
+measures `EventQuery.typedField`/`typedValue`/`typedGte`/`typedLt` lookups
+specifically, with the typed-field index on and off, over a dedicated
+synthetic SAC-transfer dataset (bypassing XDR decode via `insertDecoded`, so
+seeding time isn't dominated by the decoder).
+
+```bash
+node packages/store/bench/typed-field-query.bench.js                    # 200k rows, a smoke run
+node packages/store/bench/typed-field-query.bench.js --rows 10000000    # the target: 10,000,000 rows
+```
+
+Needs `packages/store` built first (`npm run build`). A 10M-row run seeds for
+several minutes before reporting equality and range query latency, indexed vs.
+unindexed, and the resulting speedup factor.
+
 ## Comparing
 
 ```bash
