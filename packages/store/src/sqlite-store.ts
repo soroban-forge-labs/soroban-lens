@@ -1292,6 +1292,21 @@ export class SqliteEventStore implements EventStore {
     }
   }
 
+  async repairAllContractSummaries(): Promise<string[]> {
+    const problems = this.#contractSummaryProblems();
+    const ids = problems.map((p) => p.id);
+    if (ids.length === 0) return [];
+    this.#db.exec('BEGIN');
+    try {
+      this.#refreshContractSummaries(ids);
+      this.#db.exec('COMMIT');
+    } catch (error) {
+      this.#db.exec('ROLLBACK');
+      throw error;
+    }
+    return ids;
+  }
+
   #refreshContractSummaries(contractIds: string[]): void {
     if (contractIds.length === 0) return;
     const remove = this.#db.prepare('DELETE FROM contract_summaries WHERE contract_id = ?');

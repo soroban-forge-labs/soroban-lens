@@ -979,6 +979,14 @@ export class PostgresEventStore implements EventStore {
     await this.#tx((db) => this.#refreshContractSummaries(db, [contractId]));
   }
 
+  async repairAllContractSummaries(): Promise<string[]> {
+    const problems = await this.#contractSummaryProblems();
+    const ids = problems.map((p) => p.id);
+    if (ids.length === 0) return [];
+    await this.#tx((db) => this.#refreshContractSummaries(db, ids));
+    return ids;
+  }
+
   async #refreshContractSummaries(db: PgQueryable, contractIds: string[]): Promise<void> {
     if (contractIds.length === 0) return;
     await db.query('DELETE FROM contract_summaries WHERE contract_id = ANY($1::text[])', [contractIds]);

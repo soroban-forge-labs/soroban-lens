@@ -263,6 +263,17 @@ export interface EventStore {
   /** Recompute one contract's summary from the events table. */
   repairContractSummary(contractId: string): Promise<void>;
 
+  /**
+   * Recompute every contract summary that checkIntegrity() flags as
+   * mismatched, in one pass. Pruning updates summaries for affected
+   * contracts as part of the same transaction as the delete, but this
+   * gives `lens verify`/`lens repair` a way to recover the counters if a
+   * summary ever drifts (e.g. from an older build, a direct DB edit, or a
+   * crash that rolled back the delete but not a concurrent writer's view).
+   * @returns the contract ids that were repaired.
+   */
+  repairAllContractSummaries(): Promise<string[]>;
+
   close(): Promise<void>;
 }
 
