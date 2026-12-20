@@ -1,6 +1,13 @@
 import { decodeEvent, topicKey } from './decode.js';
 import { LATEST_SCHEMA_VERSION } from './schema.js';
-import { normaliseLimit, resolvePruneFilter, type EventStore, type PruneFilter, type PruneToSizeResult } from './store.js';
+import {
+  normaliseLimit,
+  resolvePruneFilter,
+  streamEventsViaPaging,
+  type EventStore,
+  type PruneFilter,
+  type PruneToSizeResult,
+} from './store.js';
 import type {
   AddressContractSummary,
   ContractPage,
@@ -157,6 +164,10 @@ export class MemoryEventStore implements EventStore {
       prevCursor,
       total: query.skipTotal ? 0 : total,
     };
+  }
+
+  streamEvents(query?: EventQuery): AsyncIterable<LensEvent> {
+    return streamEventsViaPaging((q) => this.queryEvents(q), query);
   }
 
   async getLatestEventId(): Promise<string | null> {

@@ -33,6 +33,7 @@ export type {
 } from './store.js';
 export {
   resolvePruneFilter,
+  streamEventsViaPaging,
   MAX_QUERY_LIMIT,
   MAX_QUERY_CONTRACT_IDS,
   DEFAULT_MAX_QUERY_LIMIT,

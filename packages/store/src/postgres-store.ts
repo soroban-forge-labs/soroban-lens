@@ -18,6 +18,7 @@ import {
   normaliseLimit,
   MAX_QUERY_CONTRACT_IDS,
   resolvePruneFilter,
+  streamEventsViaPaging,
   type EventStore,
   type PruneFilter,
   type PruneToSizeResult,
@@ -1256,6 +1257,10 @@ export class PostgresEventStore implements EventStore {
     }
     await flush();
     return inserted;
+  }
+
+  streamEvents(query?: EventQuery): AsyncIterable<LensEvent> {
+    return streamEventsViaPaging((q) => this.queryEvents(q), query);
   }
 
   async close(): Promise<void> {

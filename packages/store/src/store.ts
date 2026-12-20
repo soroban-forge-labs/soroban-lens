@@ -94,6 +94,23 @@ export interface EventStore {
   queryEvents(query: EventQuery): Promise<EventPage>;
 
   /**
+   * Stream every event matching `query`, paging internally (#192).
+   *
+   * For a caller that wants "all matching events" — an export, a backfill, a
+   * batch job — rather than one page at a time: `queryEvents` forces it to
+   * hold the whole cursor-paging loop itself, and a naive `limit:
+   * Number.MAX_SAFE_INTEGER` call forces the backend to materialise every
+   * row before the caller sees the first one. `streamEvents` pages
+   * internally with a bounded page size and yields events as each page
+   * arrives, so memory stays bounded by one page, not by the result size.
+   *
+   * `query.cursor`/`direction` are honoured as the starting point; `limit` is
+   * the internal page size (defaults as `queryEvents` does) rather than a cap
+   * on the total — the stream runs to the end of the filtered set.
+   */
+  streamEvents(query?: EventQuery): AsyncIterable<LensEvent>;
+
+  /**
    * The greatest event id in the store, or `null` when it is empty. Cheap enough
    * to call on every request: the API derives its `ETag` from it and the live
    * stream polls it to learn whether anything new was indexed.
@@ -273,6 +290,28 @@ export interface EventStore {
  * are not countable this way; see `INDEXED_TOPIC_DEPTH`.
  */
 export type TopicPosition = 0 | 1 | 2 | 3;
+
+/**
+ * Shared implementation of `EventStore.streamEvents` (#192): repeatedly call
+ * `queryEvents`, following `nextCursor`, yielding events page by page.
+ * Every backend's `streamEvents` is a one-line call to this with its own
+ * `queryEvents` bound in, so the paging logic — and its edge cases around
+ * `direction` and an empty result — lives in exactly one place.
+ */
+export async function* streamEventsViaPaging(
+  queryEvents: (query: EventQuery) => Promise<EventPage>,
+  query: EventQuery = {},
+): AsyncGenerator<LensEvent> {
+  let cursor = query.cursor;
+  const direction = query.direction ?? 'forward';
+  for (;;) {
+    const page = await queryEvents({ ...query, cursor, direction, skipTotal: true });
+    for (const event of page.events) yield event;
+    const next = direction === 'backward' ? page.prevCursor : page.nextCursor;
+    if (next === null || page.events.length === 0) return;
+    cursor = next;
+  }
+}
 
 
 
