@@ -329,4 +329,11 @@ export interface StoreStats {
    * the case where the total on disk surprises someone whose volume filled up.
    */
   walSizeBytes: number | null;
+  /**
+   * Compression ratio (stored / raw bytes) of `value_xdr` and
+   * `topics_xdr_json` over a recent sample of rows (#187), via
+   * `compressionRatioOf`. Below 1 means compression is winning on the
+   * sample; `null` when there are no events to sample.
+   */
+  xdrCompressionRatio: number | null;
 }

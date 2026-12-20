@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { decodeEvent, topicKey, topicType, extractAddresses, parseMuxedAddress, transferToMuxedId } from './decode.js';
 import { decodeTypedFields, decoderFromRecord, validateTypedFieldQuery } from './typed-fields.js';
-import { encodeXdrColumn, decompressXdrColumn } from './xdr-compression.js';
+import { encodeXdrColumn, decompressXdrColumn, compressionRatioOf } from './xdr-compression.js';
 import type { Logger } from './logger.js';
 import { LATEST_SCHEMA_VERSION, MIGRATIONS } from './schema.js';
 import {
@@ -798,6 +798,17 @@ export class SqliteEventStore implements EventStore {
       .prepare('SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations')
       .get() as { v: number };
 
+    // Sample the most recent rows rather than every row: decompressing the
+    // whole table on every `getStats()` call would make the one cheap
+    // diagnostic query in this method an O(n) scan.
+    const sample = this.#db
+      .prepare('SELECT value_xdr, topics_xdr_json FROM events ORDER BY id DESC LIMIT 500')
+      .all() as Array<{ value_xdr: string | Uint8Array; topics_xdr_json: string | Uint8Array }>;
+    const xdrValues: Array<string | Uint8Array> = [];
+    for (const r of sample) {
+      xdrValues.push(r.value_xdr, r.topics_xdr_json);
+    }
+
     return {
       eventCount: row.event_count,
       contractCount: row.contract_count,
@@ -805,6 +816,7 @@ export class SqliteEventStore implements EventStore {
       maxLedger: row.max_ledger,
       schemaVersion: version.v,
       decodeErrorCount: row.decode_error_count,
+      xdrCompressionRatio: compressionRatioOf(xdrValues),
       ...this.#sizes(),
     };
   }

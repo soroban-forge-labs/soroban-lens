@@ -705,6 +705,10 @@ export class PostgresEventStore implements EventStore {
       sizeBytes: nullable(size.rows[0]?.['bytes']),
       // Postgres' WAL is cluster-wide and managed by the server, not a file beside the data.
       walSizeBytes: null,
+      // #35's gzip-or-plain-text compression only applies to SQLite's raw-XDR
+      // columns; `value_xdr`/`topics_xdr_json` here are always plain TEXT,
+      // so there is no ratio to report.
+      xdrCompressionRatio: null,
     };
   }
 
