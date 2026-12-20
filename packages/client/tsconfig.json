@@ -1,5 +1,7 @@
 {
   "extends": "../../tsconfig.base.json",
-  "compilerOptions": { "rootDir": "src", "outDir": "dist" },
+  // fetch, AbortController, timers: the client runs in browsers and in Node 18+,
+  // which both provide these globals, and it has no Node-only dependencies.
+  "compilerOptions": { "rootDir": "src", "outDir": "dist", "lib": ["ES2023", "DOM"] },
   "include": ["src/**/*.ts"]
 }
