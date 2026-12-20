@@ -59,6 +59,13 @@ export interface LensEvent {
   decodeError?: string | undefined;
   /** When this row was written, ISO 8601. */
   indexedAt: string;
+  /**
+   * `@soroban-lens/store`'s own version when this row was written (#184),
+   * from `LENS_VERSION`. `undefined` for a row written before this column
+   * existed — there is no way to recover that after the fact, so it is left
+   * unattributed rather than guessed.
+   */
+  writtenByVersion?: string | undefined;
 }
 
 /** One named, typed field of a spec-decoded event (#33). */

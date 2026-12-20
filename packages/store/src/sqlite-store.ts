@@ -10,6 +10,7 @@ import { dirname, join } from 'node:path';
 import { decodeEvent, topicKey, topicType, extractAddresses, parseMuxedAddress, transferToMuxedId } from './decode.js';
 import { decodeTypedFields, decoderFromRecord, validateTypedFieldQuery } from './typed-fields.js';
 import { encodeXdrColumn, decompressXdrColumn, compressionRatioOf } from './xdr-compression.js';
+import { LENS_VERSION } from './lens-version.js';
 import type { Logger } from './logger.js';
 import { LATEST_SCHEMA_VERSION, MIGRATIONS } from './schema.js';
 import {
@@ -1578,6 +1579,7 @@ interface EventRow {
   value_xdr: string | Uint8Array;
   decode_error: string | null;
   indexed_at: string;
+  written_by_version: string | null;
 }
 
 interface Statements {
@@ -1598,8 +1600,8 @@ function buildStatements(db: DatabaseSync): Statements {
         tx_hash, transaction_index, operation_index, in_successful_call,
         topics_json, topics_xdr_json, topic_count, topic0, topic1, topic2, topic3,
         topic0_type, topic1_type, topic2_type, topic3_type,
-        value_type, value_json, value_xdr, decode_error, indexed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        value_type, value_json, value_xdr, decode_error, indexed_at, written_by_version
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `),
     byId: db.prepare('SELECT * FROM events WHERE id = ?'),
     insertAddress: db.prepare(`
@@ -1648,6 +1650,7 @@ function insertParams(e: LensEvent): SqlParam[] {
     encodeXdrColumn(e.valueXdr),
     e.decodeError ?? null,
     e.indexedAt,
+    LENS_VERSION,
   ];
 }
 
@@ -1668,6 +1671,7 @@ function rowToEvent(row: EventRow): LensEvent {
     valueXdr: decompressXdrColumn(row.value_xdr),
     decodeError: row.decode_error ?? undefined,
     indexedAt: row.indexed_at,
+    writtenByVersion: row.written_by_version ?? undefined,
   };
 }
 
