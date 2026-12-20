@@ -30,6 +30,7 @@ export interface ProblemDetails {
 const TITLES: Record<number, string> = {
   400: 'Bad Request',
   401: 'Unauthorized',
+  403: 'Forbidden',
   404: 'Not Found',
   405: 'Method Not Allowed',
   413: 'Payload Too Large',
@@ -88,6 +89,11 @@ export class ApiError extends Error {
     const error = new ApiError(401, 'unauthorized', message);
     error.wwwAuthenticate = 'Bearer realm="soroban-lens"';
     return error;
+  }
+
+  /** The key is valid but lacks the scope the route needs. */
+  static forbidden(message: string): ApiError {
+    return new ApiError(403, 'forbidden', message);
   }
 
   /** The client exhausted its token bucket, with the wait before one token is available. */

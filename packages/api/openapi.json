@@ -36,6 +36,10 @@
     {
       "name": "webhooks",
       "description": "Optional webhook subscriptions"
+    },
+    {
+      "name": "admin",
+      "description": "Operator routes: API keys and the audit log. Need an `admin`-scoped key."
     }
   ],
   "paths": {
@@ -731,7 +735,8 @@
           "503": {
             "$ref": "#/components/responses/Unavailable"
           }
-        }
+        },
+        "description": "Events across every contract, filtered and paged. Content negotiation (#449): send `Accept: text/csv` (or `?format=csv`) for a CSV stream of every matching event, written by the same serializer as `GET /contracts/{contractId}/events?format=csv`; `Accept: application/x-ndjson` streams NDJSON; anything else, including `*/*` and a browser's default `Accept`, gets the JSON page. When both are listed, the higher `q` wins, and `?format` wins over `Accept`. Responses carry `Vary: Accept`."
       }
     },
     "/events/{eventId}": {
@@ -989,7 +994,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "413": {
-            "description": "Body larger than 100 KiB",
+            "description": "Body larger than `maxBodyBytes` (`LENS_MAX_BODY_BYTES`, default 102400 bytes = 100 KiB). Refused from `Content-Length` before the body is read when the header is present.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1413,6 +1418,176 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/admin/keys": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "List API keys and their expiry",
+        "operationId": "listApiKeys",
+        "description": "Every configured key's name, scope and expiry (#452), soonest expiry first. Never the key material. Needs an `admin`-scoped key; answers `404` when `LENS_API_KEYS` is not set. Keys are configured as `name:key:scope[:expiry]`; an expired key is refused with `401`.",
+        "parameters": [
+          {
+            "name": "expiringWithinDays",
+            "in": "query",
+            "schema": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 3650
+            },
+            "description": "Only keys that expire within this many days and have not yet."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The keys.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "keys"
+                  ],
+                  "properties": {
+                    "keys": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ApiKeyInfo"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "No API keys are configured, so admin routes do not exist.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          }
+        }
+      }
+    },
+    "/admin/audit-log": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Admin audit log",
+        "operationId": "listAdminAuditLog",
+        "description": "Admin actions (#451), newest first: creating and deleting webhooks, with the acting key's name, the action, its target and the time. Stored in the `admin_audit_log` table of the database (schema v13). Needs an `admin`-scoped key; answers `404` when `LENS_API_KEYS` is not set.",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500,
+              "default": 50
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "The previous page's `nextCursor`: only entries older than it."
+          },
+          {
+            "name": "action",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Only this action, e.g. `webhook.delete`."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of entries.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "entries",
+                    "nextCursor"
+                  ],
+                  "properties": {
+                    "entries": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/AdminAuditEntry"
+                      }
+                    },
+                    "nextCursor": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "No API keys are configured, so admin routes do not exist.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
           }
         }
       }
@@ -1874,7 +2049,7 @@
         }
       },
       "Unauthorized": {
-        "description": "The instance requires an API key and none, or an invalid one, was sent, or `/webhooks` requires `Authorization: Bearer <token>` and it was missing or wrong. Only returned when the operator has configured `LENS_API_KEYS`.",
+        "description": "The instance requires an API key and none, or an invalid one, was sent, or `/webhooks` requires `Authorization: Bearer <token>` and it was missing or wrong. Only returned when the operator has configured `LENS_API_KEYS`. An expired key (#452) is refused with this status too, and the message names the key and when it expired.",
         "headers": {
           "WWW-Authenticate": {
             "description": "The authentication challenge.",
@@ -1941,6 +2116,21 @@
             "description": "The current validator.",
             "schema": {
               "type": "string"
+            }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "The API key is valid but lacks the scope this route needs (`admin`).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          },
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
             }
           }
         }
@@ -2496,7 +2686,12 @@
                   "not_found",
                   "method_not_allowed",
                   "internal_error",
-                  "unavailable"
+                  "unavailable",
+                  "unauthorized",
+                  "forbidden",
+                  "payload_too_large",
+                  "rate_limited",
+                  "too_many_webhooks"
                 ]
               },
               "message": {
@@ -2862,6 +3057,97 @@
                 "type": "integer"
               }
             }
+          }
+        }
+      },
+      "ApiKeyInfo": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "scope",
+          "expiresAt",
+          "expired",
+          "expiringSoon",
+          "expiresInSeconds"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The key's configured name. The key itself is never shown."
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "read",
+              "admin"
+            ]
+          },
+          "expiresAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the key stops working, or null if it never expires."
+          },
+          "expired": {
+            "type": "boolean"
+          },
+          "expiringSoon": {
+            "type": "boolean",
+            "description": "Expires within the warning window (`LENS_API_KEY_EXPIRY_WARNING_DAYS`, default 14) and has not yet."
+          },
+          "expiresInSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Negative once expired; null if it never expires."
+          }
+        }
+      },
+      "AdminAuditEntry": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "at",
+          "keyName",
+          "action",
+          "target",
+          "requestId"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "Increasing; newer entries have larger ids."
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "keyName": {
+            "type": "string",
+            "description": "Name of the API key that acted (never the key), `webhooks-token` when only `LENS_WEBHOOKS_TOKEN` authorised it, or `anonymous`."
+          },
+          "action": {
+            "type": "string",
+            "examples": [
+              "webhook.create",
+              "webhook.delete"
+            ]
+          },
+          "target": {
+            "type": "string",
+            "description": "What the action was done to, e.g. a webhook id."
+          },
+          "requestId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The request's `X-Request-Id`."
           }
         }
       }

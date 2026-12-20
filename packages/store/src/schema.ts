@@ -374,6 +374,28 @@ export const MIGRATIONS: Migration[] = [
       DROP TABLE IF EXISTS typed_event_fields;
     `,
   },
+  {
+    // #451: a record of every admin action (webhook created, deleted, …): who
+    // (the API key's name, never the key), what, on what, and when. Written by
+    // `SqliteAdminAuditLog`, the API's one narrow writer; read by
+    // `GET /admin/audit-log`. `id` orders entries and is the page cursor.
+    version: 13,
+    name: 'admin-audit-log',
+    up: `
+      CREATE TABLE admin_audit_log (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        at         TEXT    NOT NULL,
+        key_name   TEXT    NOT NULL,
+        action     TEXT    NOT NULL,
+        target     TEXT    NOT NULL,
+        request_id TEXT
+      );
+      CREATE INDEX idx_admin_audit_log_action ON admin_audit_log (action, id);
+    `,
+    down: `
+      DROP TABLE IF EXISTS admin_audit_log;
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION: number = MIGRATIONS.reduce(

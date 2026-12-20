@@ -1,8 +1,15 @@
 #!/usr/bin/env node
 /** `soroban-lens-api` — serve the query API over an indexed database. */
 import { parseArgs } from 'node:util';
-import { PooledSqliteEventStore, SqliteEventStore, createLogger } from '@soroban-lens/store';
-import type { EventStore } from '@soroban-lens/store';
+import {
+  MemoryAdminAuditLog,
+  PooledSqliteEventStore,
+  SqliteAdminAuditLog,
+  SqliteEventStore,
+  createLogger,
+} from '@soroban-lens/store';
+import type { AdminAuditLog, EventStore } from '@soroban-lens/store';
+import { ApiKeyAuthenticator } from './auth.js';
 import { loadContractLabels } from './labels.js';
 import { createApiServer, shutdownApiServer } from './server.js';
 import { ApiMetrics, parseMetricsPort, startApiMetricsServer } from './metrics.js';
@@ -43,7 +50,13 @@ Access control (all off unless set):
   LENS_RATE_LIMIT_RPS    Requests per second allowed per client IP (token bucket).
   LENS_RATE_LIMIT_BURST  Bucket size (default: LENS_RATE_LIMIT_RPS, rounded up).
   LENS_API_KEYS          Comma-separated API keys; when set, requests must send
-                         X-API-Key or Authorization: Bearer <key>.
+                         X-API-Key or Authorization: Bearer <key>. Entries are
+                         key, name:key:scope or name:key:scope:expiry (scope read
+                         or admin; expiry 2027-01-31 or an ISO-8601 time).
+  LENS_API_KEY_EXPIRY_WARNING_DAYS  Warn about keys expiring within this many
+                         days, at startup and in GET /admin/keys (default 14).
+  LENS_MAX_BODY_BYTES    Largest POST body accepted, in bytes; larger gets 413
+                         (default 102400, i.e. 100 KiB).
   LENS_TRUST_PROXY       1 to read the client IP from X-Forwarded-For (behind a proxy).
 
 Performance:
@@ -188,6 +201,45 @@ function envInt(name: string): number | undefined {
 const graphqlMaxDepth = envInt('LENS_GRAPHQL_MAX_DEPTH');
 const graphqlMaxComplexity = envInt('LENS_GRAPHQL_MAX_COMPLEXITY');
 const webhookToken = process.env.LENS_WEBHOOKS_TOKEN;
+
+const maxBodyRaw = process.env.LENS_MAX_BODY_BYTES;
+const maxBodyBytes = envInt('LENS_MAX_BODY_BYTES');
+if (maxBodyRaw !== undefined && maxBodyRaw.trim() !== '' && maxBodyBytes === undefined) {
+  log.error('config', `LENS_MAX_BODY_BYTES must be a positive integer, got "${maxBodyRaw}".`);
+  process.exit(1);
+}
+
+// #452: refuse an unreadable expiry at startup, and say which keys are about to stop working.
+const warningDays = envInt('LENS_API_KEY_EXPIRY_WARNING_DAYS') ?? 14;
+const apiKeyOptions = { expiryWarningMs: warningDays * 24 * 60 * 60 * 1000 };
+try {
+  const keys = new ApiKeyAuthenticator(apiKeys, apiKeyOptions);
+  for (const key of keys.list()) {
+    if (key.expired) {
+      log.warn('api_key_expired', `API key "${key.name}" expired at ${key.expiresAt}; requests using it are refused.`, { name: key.name });
+    } else if (key.expiringSoon) {
+      log.warn('api_key_expiring', `API key "${key.name}" expires at ${key.expiresAt}.`, { name: key.name, expiresAt: key.expiresAt ?? undefined });
+    }
+  }
+} catch (error) {
+  log.error('config', `LENS_API_KEYS: ${error instanceof Error ? error.message : String(error)}`);
+  process.exit(1);
+}
+
+// #451: admin actions go to the admin_audit_log table of the same database,
+// through the API's one narrow writer. On a database the indexer has not yet
+// migrated to v13 they are kept in memory, with a warning, rather than lost.
+let auditLog: AdminAuditLog;
+try {
+  auditLog = new SqliteAdminAuditLog(dbPath);
+} catch (error) {
+  log.warn(
+    'audit_log',
+    `admin actions will be kept in memory only: ${error instanceof Error ? error.message : String(error)}`,
+  );
+  auditLog = new MemoryAdminAuditLog();
+}
+
 const server = createApiServer({
   store,
   timeouts,
@@ -202,6 +254,9 @@ const server = createApiServer({
     : {}),
   log,
   ...(metrics ? { metrics } : {}),
+  ...(maxBodyBytes !== undefined ? { maxBodyBytes } : {}),
+  auditLog,
+  apiKeyOptions,
   graphql: {
     enabled: process.env.LENS_GRAPHQL === '1',
     ...(graphqlMaxDepth !== undefined ? { maxDepth: graphqlMaxDepth } : {}),
@@ -249,7 +304,7 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
       .then(({ forced }) => {
         if (forced) log.warn('shutdown', 'timed out waiting for in-flight requests; dropped them');
         metricsServer?.close();
-        return store.close();
+        return Promise.all([store.close(), auditLog.close()]);
       })
       .finally(() => process.exit(0));
   });

@@ -75,6 +75,8 @@ export { runEventStoreSuite } from './testing.js';
 export type { EventStoreSuiteOptions } from './testing.js';
 
 export { MIGRATIONS, LATEST_SCHEMA_VERSION } from './schema.js';
+export { SqliteAdminAuditLog, MemoryAdminAuditLog, MAX_AUDIT_PAGE } from './audit-log.js';
+export type { AdminAuditLog, AdminAuditEntry, AdminAuditInput, AdminAuditQuery, AdminAuditPage } from './audit-log.js';
 export { createLogger, formatRecord, resolveLogFormat } from './logger.js';
 export type { Logger, LogLevel, LogRecord, LogFields, LogFormat, LoggerOptions } from './logger.js';
 export type { Migration } from './schema.js';
