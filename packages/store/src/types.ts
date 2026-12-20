@@ -286,6 +286,37 @@ export interface TopicCount {
 /** Bucket widths supported by `EventStore.countByTimeBucket`. */
 export type TimeBucket = 'minute' | 'hour' | 'day';
 
+/** Aggregate functions over a numeric typed field. */
+export type AggregateOp = 'sum' | 'count' | 'min' | 'max' | 'avg';
+
+/** One bucket of a time-bucketed aggregate. */
+export interface AggregateBucket {
+  /** Bucket start, seconds since the epoch, aligned to the bucket width. */
+  start: number;
+  value: string;
+}
+
+/** Result of `EventStore.aggregateTypedField`. */
+export interface AggregateResult {
+  op: AggregateOp;
+  typedField: string;
+  bucket?: TimeBucket;
+  /** The single aggregated value when not bucketed. */
+  value?: string;
+  /** One entry per bucket when bucketed, oldest first. */
+  buckets?: AggregateBucket[];
+}
+
+/** A saved, reusable event filter, referenced by a short id. */
+export interface SavedQuery {
+  /** Short, shareable id (e.g. `a1b2c3`). */
+  id: string;
+  /** The stored EventQuery filter. */
+  query: EventQuery;
+  /** ISO 8601 when the query was saved. */
+  createdAt: string;
+}
+
 /** Options for `EventStore.listTopics` (#153). */
 export interface ListTopicsOptions {
   /**

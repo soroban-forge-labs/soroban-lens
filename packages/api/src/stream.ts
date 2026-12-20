@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { WebSocket } from 'ws';
 import type { EventQuery, EventStore, LensEvent, Logger } from '@soroban-lens/store';
 import { ApiError } from './errors.js';
 
@@ -14,15 +15,20 @@ export interface EventStreamOptions {
 }
 
 interface Subscriber {
-  res: ServerResponse;
+  /** Deliver one annotated event to this transport. */
+  send(event: LensEvent): Promise<void>;
+  /** Close the underlying transport. */
+  close(): void;
   query: EventQuery;
   /** The last event id this stream has passed, or ''. Everything after it is still owed. */
   lastId: string;
   draining: boolean;
+  /** Present for SSE subscribers, so the hub can send idle keep-alive comments. */
+  res?: ServerResponse;
 }
 
 /**
- * Fans newly indexed events out to Server-Sent-Event streams.
+ * Fans newly indexed events out to streams (SSE, WebSocket, …).
  *
  * The indexer is a separate process writing to the same database, so there is
  * nothing to subscribe to; instead one shared timer asks the store for its
@@ -30,6 +36,9 @@ interface Subscriber {
  * stream the state is a single id: nothing is buffered, and a client that
  * cannot keep up is skipped until its socket drains, so memory stays flat no
  * matter how many streams are open or how slow they are.
+ *
+ * Subscribers are transport-agnostic: they implement `send(event)`, so SSE
+ * and WebSocket clients share the same poll-and-drain broadcast loop.
  */
 export class EventStreamHub {
   readonly #store: EventStore;
@@ -64,10 +73,10 @@ export class EventStreamHub {
   }
 
   /**
-   * Open a stream. `after` is the `Last-Event-ID` to resume from; without one the
+   * Open an SSE stream. `after` is the `Last-Event-ID` to resume from; without one the
    * stream starts at the present and carries only events indexed from now on.
    */
-  async subscribe(
+  async subscribeSse(
     req: IncomingMessage,
     res: ServerResponse,
     query: EventQuery,
@@ -96,7 +105,18 @@ export class EventStreamHub {
     // `retry` is how long a browser's EventSource waits before reconnecting.
     res.write('retry: 3000\n\n');
 
-    const subscriber: Subscriber = { res, query, lastId, draining: false };
+    const subscriber: Subscriber = {
+      send: async (event: LensEvent) => {
+        res.write(`id: ${event.id}\ndata: ${JSON.stringify(event)}\n\n`);
+      },
+      close: () => {
+        res.end();
+      },
+      res,
+      query,
+      lastId,
+      draining: false,
+    };
     this.#subscribers.add(subscriber);
     this.#start();
     res.on('close', () => {
@@ -109,9 +129,40 @@ export class EventStreamHub {
     if (latest !== null) void this.#drain(subscriber, latest);
   }
 
-  /** End every open stream. Called on shutdown, as an open stream would otherwise hold `server.close()` forever. */
+  /** Open a WebSocket stream. `after` is the `Last-Event-ID` to resume from. */
+  subscribeWs(ws: WebSocket, query: EventQuery): void {
+    if (this.#subscribers.size >= this.#maxStreams) {
+      ws.close(1013, `At most ${this.#maxStreams} event streams may be open at once.`);
+      return;
+    }
+
+    const subscriber: Subscriber = {
+      send: async (event: LensEvent) => {
+        ws.send(JSON.stringify(event));
+      },
+      close: () => {
+        ws.close();
+      },
+      query,
+      lastId: '',
+      draining: false,
+    };
+    this.#subscribers.add(subscriber);
+    this.#start();
+    ws.on('close', () => {
+      this.#subscribers.delete(subscriber);
+      if (this.#subscribers.size === 0) this.#stop();
+    });
+
+    // WebSocket upgrade is synchronous; backfill from the present on the next tick.
+    void this.#store.getLatestEventId().then((latest) => {
+      if (latest !== null) void this.#drain(subscriber, latest);
+    });
+  }
+
+  /** End every open stream. Called on shutdown. */
   closeAll(): void {
-    for (const { res } of this.#subscribers) res.end();
+    for (const subscriber of this.#subscribers) subscriber.close();
     this.#subscribers.clear();
     this.#stop();
   }
@@ -120,7 +171,11 @@ export class EventStreamHub {
     if (this.#pollTimer) return;
     this.#pollTimer = setInterval(() => void this.#poll(), this.#pollIntervalMs);
     this.#heartbeatTimer = setInterval(() => {
-      for (const { res } of this.#subscribers) if (!res.writableNeedDrain) res.write(': keep-alive\n\n');
+      for (const subscriber of [...this.#subscribers]) {
+        // SSE heartbeat: only SSE subscribers have a `res`; WebSocket sends
+        // its own ping/pong.
+        if (subscriber.res && !subscriber.res.writableNeedDrain) subscriber.res.write(': keep-alive\n\n');
+      }
     }, this.#heartbeatMs);
     this.#pollTimer.unref();
     this.#heartbeatTimer.unref();
@@ -162,9 +217,6 @@ export class EventStreamHub {
     subscriber.draining = true;
     try {
       for (;;) {
-        const { res } = subscriber;
-        if (res.destroyed || res.writableEnded || res.writableNeedDrain) return;
-
         const page = await this.#store.queryEvents({
           ...subscriber.query,
           order: 'asc',
@@ -176,7 +228,7 @@ export class EventStreamHub {
 
         const annotated = await this.#annotate(page.events);
         for (const [i, event] of annotated.entries()) {
-          res.write(`id: ${event.id}\ndata: ${JSON.stringify(event)}\n\n`);
+          await subscriber.send(event);
           subscriber.lastId = page.events[i]?.id ?? event.id;
         }
 

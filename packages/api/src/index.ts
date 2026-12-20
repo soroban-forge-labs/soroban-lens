@@ -17,6 +17,9 @@ export {
   parseIds,
   parseFields,
   parseActivityQuery,
+  parseAggregateOp,
+  parseAggregateBucket,
+  parseAggregateField,
   assertContractId,
   MAX_BATCH_IDS,
 } from './params.js';

@@ -1,7 +1,6 @@
 import { MAX_QUERY_LIMIT, MAX_CONTRACT_IDS, parseMuxedAddress } from '@soroban-lens/store';
-import type { EventQuery, TimeBucket } from '@soroban-lens/store';
+import type { EventQuery, TimeBucket, AggregateOp } from '@soroban-lens/store';
 import { ApiError } from './errors.js';
-
 /** Contract ids are StrKey: 'C' followed by 55 base32 characters. */
 const CONTRACT_ID = /^C[A-Z2-7]{55}$/;
 /** Transaction hashes are 32 bytes, hex encoded. */
@@ -456,4 +455,40 @@ export function parseActivityQuery(params: URLSearchParams): ActivityQuery {
     ...(topics ? { topics } : {}),
     ...(successfulOnly !== undefined ? { successfulOnly } : {}),
   };
+}
+
+const AGGREGATE_OPS: readonly AggregateOp[] = ['sum', 'count', 'min', 'max', 'avg'];
+
+/** Parse `?op=sum` for the aggregate endpoint. */
+export function parseAggregateOp(params: URLSearchParams): AggregateOp {
+  const raw = params.get('op');
+  if (raw === null || raw === '') {
+    throw ApiError.badRequest('"op" must be one of sum, count, min, max, avg.', 'op');
+  }
+  if (!(AGGREGATE_OPS as readonly string[]).includes(raw)) {
+    throw ApiError.badRequest(`"op" must be one of ${AGGREGATE_OPS.join(', ')}, got "${raw}".`, 'op');
+  }
+  return raw as AggregateOp;
+}
+
+/** Parse `?bucket=hour` for the aggregate endpoint. Omitted means no bucketing. */
+export function parseAggregateBucket(params: URLSearchParams): TimeBucket | undefined {
+  const raw = params.get('bucket');
+  if (raw === null || raw === '') return undefined;
+  if (!(BUCKETS as readonly string[]).includes(raw)) {
+    throw ApiError.badRequest(
+      `"bucket" must be one of ${BUCKETS.join(', ')}, got "${raw}".`,
+      'bucket',
+    );
+  }
+  return raw as TimeBucket;
+}
+
+/** Parse `?typedField=` for the aggregate endpoint (required). */
+export function parseAggregateField(params: URLSearchParams): string {
+  const raw = params.get('typedField');
+  if (raw === null || raw === '') {
+    throw ApiError.badRequest('"typedField" is required for the aggregate endpoint.', 'typedField');
+  }
+  return raw;
 }

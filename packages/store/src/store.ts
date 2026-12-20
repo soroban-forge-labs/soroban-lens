@@ -13,6 +13,10 @@ import type {
   RawEventInput,
   StoreStats,
   StreamState,
+  AggregateOp,
+  AggregateBucket,
+  AggregateResult,
+  SavedQuery,
 } from './types.js';
 
 /**
@@ -137,6 +141,34 @@ export interface EventStore {
    * `limit`, `cursor` and `order` are ignored.
    */
   countByTimeBucket(query: EventQuery, bucket: TimeBucket): Promise<TimeBucketCount[]>;
+
+  /**
+   * Aggregate a numeric typed field over the events matching `query`.
+   *
+   * The values are read from the typed-event-fields side table, so events do
+   * not have to be decoded at read time. Exact i128 arithmetic is performed
+   * in JavaScript (BigInt), since a stored 64-bit `numeric_value` cannot hold
+   * an i128 outside its range — those rows carry only `text_value`.
+   *
+   * `bucket` groups results by ledger close time into fixed-width buckets.
+   */
+  aggregateTypedField(
+    query: EventQuery,
+    fieldName: string,
+    op: AggregateOp,
+    bucket?: TimeBucket,
+  ): Promise<AggregateResult>;
+
+  /**
+   * Persist an EventQuery filter and return a short, shareable id.
+   */
+  saveQuery(query: EventQuery): Promise<string>;
+
+  /** Fetch a saved query by its short id, or null when unknown. */
+  getQuery(id: string): Promise<SavedQuery | null>;
+
+  /** Every saved query, newest first. */
+  listQueries(): Promise<SavedQuery[]>;
 
   getStats(): Promise<StoreStats>;
 

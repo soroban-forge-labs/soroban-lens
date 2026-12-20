@@ -740,6 +740,7 @@
           "events"
         ],
         "summary": "Fetch one event by its RPC event id",
+        "description": "With `?include=siblings`, the response also carries a `siblings` array: the other events from the same transaction, in id (ledger) order.",
         "operationId": "getEvent",
         "parameters": [
           {
@@ -755,15 +756,280 @@
           },
           {
             "$ref": "#/components/parameters/Fields"
+          },
+          {
+            "name": "include",
+            "in": "query",
+            "description": "Set to `siblings` to also return the other events from the same transaction.",
+            "schema": {
+              "type": "string",
+              "enum": ["siblings"],
+              "example": "siblings"
+            }
           }
         ],
         "responses": {
           "200": {
-            "description": "The event",
+            "description": "The event, optionally with a `siblings` array when `?include=siblings`.",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Event"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/events/aggregate": {
+      "get": {
+        "tags": [
+          "events"
+        ],
+        "summary": "Aggregate a numeric typed field over a filter",
+        "description": "Sums, counts, takes the min or max, or averages a numeric typed event field over the same filters as `GET /events`, with optional time buckets (`minute`, `hour`, `day`). Values are exact: Soroban `i128`/`u128` amounts are returned as strings and aggregated with big-integer arithmetic, so nothing above `Number.MAX_SAFE_INTEGER` is lost. Reads the `typed_event_fields` rollup table where it can rather than decoding every event. `typedField` and `op` are required; without `bucket` a single value is returned, otherwise one entry per bucket, oldest first.",
+        "operationId": "aggregateTypedField",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ContractIdFilter"
+          },
+          {
+            "$ref": "#/components/parameters/ContractIds"
+          },
+          {
+            "$ref": "#/components/parameters/FromLedger"
+          },
+          {
+            "$ref": "#/components/parameters/ToLedger"
+          },
+          {
+            "$ref": "#/components/parameters/FromTime"
+          },
+          {
+            "$ref": "#/components/parameters/ToTime"
+          },
+          {
+            "$ref": "#/components/parameters/TxHash"
+          },
+          {
+            "$ref": "#/components/parameters/Address"
+          },
+          {
+            "$ref": "#/components/parameters/AddressPosition"
+          },
+          {
+            "$ref": "#/components/parameters/Topic"
+          },
+          {
+            "$ref": "#/components/parameters/TopicType"
+          },
+          {
+            "$ref": "#/components/parameters/EventType"
+          },
+          {
+            "$ref": "#/components/parameters/SuccessfulOnly"
+          },
+          {
+            "$ref": "#/components/parameters/Search"
+          },
+          {
+            "$ref": "#/components/parameters/TransactionIndex"
+          },
+          {
+            "$ref": "#/components/parameters/OperationIndex"
+          },
+          {
+            "name": "typedField",
+            "in": "query",
+            "required": true,
+            "description": "Name of the numeric typed contract event field to aggregate (for example `amount`).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "example": "amount"
+            }
+          },
+          {
+            "name": "op",
+            "in": "query",
+            "required": true,
+            "description": "Aggregate function: `sum`, `count`, `min`, `max` or `avg`.",
+            "schema": {
+              "type": "string",
+              "enum": ["sum", "count", "min", "max", "avg"],
+              "example": "sum"
+            }
+          },
+          {
+            "name": "bucket",
+            "in": "query",
+            "description": "Group results into time buckets of ledger close time. Omitted returns a single value.",
+            "schema": {
+              "type": "string",
+              "enum": ["minute", "hour", "day"],
+              "example": "hour"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The aggregated value, or one value per bucket.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AggregateResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/queries": {
+      "post": {
+        "tags": [
+          "queries"
+        ],
+        "summary": "Save an event filter as a short-id query",
+        "description": "Stores an `EventQuery` filter and returns a short, shareable `id`. Use `GET /queries/{id}/events` to list matching events.",
+        "operationId": "saveQuery",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                  "query": {
+                    "type": "object",
+                    "description": "An EventQuery filter (same fields as GET /events).",
+                    "example": { "contractId": "CA...", "topics": ["transfer"] }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The saved query.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["id"],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "description": "Short shareable id for the saved query.",
+                      "example": "a1b2c3"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/queries/{id}/events": {
+      "get": {
+        "tags": [
+          "queries"
+        ],
+        "summary": "List events matching a saved query",
+        "description": "Returns the events matching the saved query `id`, paginated like GET /events.",
+        "operationId": "getQueryEvents",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "example": "a1b2c3"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Order"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Events matching the saved query, plus the query itself.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["queryId", "query", "createdAt", "total", "limit", "events"],
+                  "properties": {
+                    "queryId": {
+                      "type": "string",
+                      "example": "a1b2c3"
+                    },
+                    "query": {
+                      "type": "object",
+                      "description": "The saved EventQuery filter."
+                    },
+                    "createdAt": {
+                      "type": "string",
+                      "format": "date-time",
+                      "example": "2026-12-20T17:00:00Z"
+                    },
+                    "total": {
+                      "type": "integer",
+                      "example": 42
+                    },
+                    "limit": {
+                      "type": "integer",
+                      "example": 50
+                    },
+                    "events": {
+                      "type": "array",
+                      "items": { "$ref": "#/components/schemas/Event" }
+                    }
+                  }
                 }
               }
             }
@@ -2796,6 +3062,52 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/ActivityBucket"
+            }
+          }
+        }
+      },
+      "AggregateResult": {
+        "type": "object",
+        "description": "An aggregate over a numeric typed field. Either `value` (no bucket) or `buckets` (bucketed), never both.",
+        "required": [
+          "op",
+          "typedField"
+        ],
+        "properties": {
+          "op": {
+            "type": "string",
+            "enum": ["sum", "count", "min", "max", "avg"],
+            "description": "The aggregate function that was applied."
+          },
+          "typedField": {
+            "type": "string",
+            "description": "The typed event field that was aggregated."
+          },
+          "bucket": {
+            "type": "string",
+            "enum": ["minute", "hour", "day"],
+            "description": "The bucket width, present only when `?bucket=` was given."
+          },
+          "value": {
+            "type": "string",
+            "description": "The single aggregated value, as a decimal string. Present only when not bucketed. Counts are reported as their decimal string too."
+          },
+          "buckets": {
+            "type": "array",
+            "description": "One entry per time bucket, oldest first. Present only when bucketed.",
+            "items": {
+              "type": "object",
+              "required": ["start", "value"],
+              "properties": {
+                "start": {
+                  "type": "string",
+                  "description": "Bucket start, RFC 3339 UTC, aligned to the bucket width."
+                },
+                "value": {
+                  "type": "string",
+                  "description": "The aggregated value for that bucket, as a decimal string."
+                }
+              }
             }
           }
         }

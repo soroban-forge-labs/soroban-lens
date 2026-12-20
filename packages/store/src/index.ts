@@ -22,6 +22,10 @@ export type {
   TypedEvent,
   TypedField,
   ListTopicsOptions,
+  AggregateOp,
+  AggregateBucket,
+  AggregateResult,
+  SavedQuery,
 } from './types.js';
 
 export type {

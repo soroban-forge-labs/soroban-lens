@@ -23,6 +23,9 @@ import type {
   TimeBucket,
   TimeBucketCount,
   TopicCount,
+  AggregateOp,
+  AggregateResult,
+  SavedQuery,
 } from './types.js';
 
 export interface PooledStoreOptions extends SqliteStoreOptions {
@@ -293,6 +296,15 @@ export class PooledSqliteEventStore implements EventStore {
     return this.#read('countByTimeBucket', [query, bucket]);
   }
 
+  async aggregateTypedField(
+    query: EventQuery,
+    fieldName: string,
+    op: AggregateOp,
+    bucket?: TimeBucket,
+  ): Promise<AggregateResult> {
+    return this.#read('aggregateTypedField', [query, fieldName, op, bucket]);
+  }
+
   async getStats(): Promise<StoreStats> {
     return this.#read('getStats', []);
   }
@@ -371,6 +383,18 @@ export class PooledSqliteEventStore implements EventStore {
 
   async saveContractSpec(record: ContractSpecRecord): Promise<void> {
     return this.#writer.saveContractSpec(record);
+  }
+
+  async saveQuery(query: EventQuery): Promise<string> {
+    return this.#writer.saveQuery(query);
+  }
+
+  async getQuery(id: string): Promise<SavedQuery | null> {
+    return this.#writer.getQuery(id);
+  }
+
+  async listQueries(): Promise<SavedQuery[]> {
+    return this.#writer.listQueries();
   }
 
   async saveStreamState(state: StreamState): Promise<void> {
