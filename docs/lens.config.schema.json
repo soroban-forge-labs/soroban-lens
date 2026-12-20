@@ -5,6 +5,16 @@
   "description": "Optional configuration file for soroban-lens. Keys mirror the LENS_* environment variables. Precedence: command-line flag > environment variable > config file > built-in default.",
   "type": "object",
   "additionalProperties": false,
+  "definitions": {
+    "retentionPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "olderThanDays": { "type": "number", "exclusiveMinimum": 0, "description": "Prune events whose ledger closed more than this many days ago." },
+        "beforeLedger": { "type": "number", "exclusiveMinimum": 0, "description": "Prune events below this ledger sequence." }
+      }
+    }
+  },
   "properties": {
     "rpcUrl": {
       "type": "string",
@@ -29,11 +39,26 @@
     },
     "contracts": {
       "type": "array",
-      "description": "List of contracts to index or inspect in a single deployment. Mirrors LENS_CONTRACTS (comma-separated).",
+      "description": "Contracts to index. Each entry may be a contract id string or an object with an optional per-contract retention override (overrides global retention).",
       "items": {
-        "type": "string"
+        "anyOf": [
+          { "type": "string" },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "id": { "type": "string" },
+              "retention": { "$ref": "#/definitions/retentionPolicy" }
+            },
+            "required": ["id"]
+          }
+        ]
       },
       "default": []
+    },
+    "retention": {
+      "$ref": "#/definitions/retentionPolicy",
+      "description": "Global data-retention policy for pruned indexed events. A per-contract retention in contracts[] overrides this for that contract."
     },
     "headers": {
       "type": "object",
