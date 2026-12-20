@@ -20,9 +20,44 @@ import type { DecodedValue, JsonValue, LensEvent, RawEventInput } from './types.
  *    `JSON.stringify` usefully (`BigInt` throws, `Uint8Array` becomes
  *    `{"0":46,"1":170,...}`), so both are normalised here.
  */
+/**
+ * Bounded memo of recent `decodeScVal` results, keyed by the raw base64
+ * input (#411).
+ *
+ * A batch of events routinely repeats the exact same ScVal many times over —
+ * the `transfer` topic symbol, a fixed decimals value, a recurring contract
+ * address — and re-walking the same XDR tree into the same JSON for each
+ * occurrence is wasted work. Capped rather than unbounded: an indexer runs
+ * for the life of the process, and an unbounded cache keyed by arbitrary
+ * incoming XDR is a slow memory leak waiting for a batch with no repeats.
+ * Simple insertion-order eviction (delete-then-reinsert on hit) keeps it an
+ * LRU without a second data structure.
+ */
+const DECODE_CACHE_LIMIT = 2000;
+const decodeCache = new Map<string, DecodedValue>();
+
+function cachedDecode(base64: string, decode: () => DecodedValue): DecodedValue {
+  const hit = decodeCache.get(base64);
+  if (hit !== undefined) {
+    // Refresh recency so a hot value survives eviction over a cold one.
+    decodeCache.delete(base64);
+    decodeCache.set(base64, hit);
+    return hit;
+  }
+  const value = decode();
+  decodeCache.set(base64, value);
+  if (decodeCache.size > DECODE_CACHE_LIMIT) {
+    const oldest = decodeCache.keys().next().value;
+    if (oldest !== undefined) decodeCache.delete(oldest);
+  }
+  return value;
+}
+
 export function decodeScVal(base64: string): DecodedValue {
-  const scv = xdr.ScVal.fromXDR(base64, 'base64');
-  return { type: scValTypeName(scv), value: scValToJson(scv) };
+  return cachedDecode(base64, () => {
+    const scv = xdr.ScVal.fromXDR(base64, 'base64');
+    return { type: scValTypeName(scv), value: scValToJson(scv) };
+  });
 }
 
 /**
