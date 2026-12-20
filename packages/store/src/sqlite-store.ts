@@ -809,8 +809,18 @@ export class SqliteEventStore implements EventStore {
     };
   }
 
+  /**
+   * In-memory cache of `getContractSpec` lookups (#195). Spec records are
+   * read far more often than they change — every typed-field decode call
+   * goes through `getContractSpec` — so caching them avoids a round trip to
+   * SQLite on the hot decode path. Invalidated eagerly by `saveContractSpec`,
+   * never left to go stale.
+   */
+  #specCache = new Map<string, ContractSpecRecord | null>();
+
   async saveContractSpec(record: ContractSpecRecord): Promise<void> {
     this.#ensureWritable('saveContractSpec');
+    this.#specCache.delete(record.contractId);
     this.#db.exec('BEGIN');
     try {
       this.#db
@@ -866,10 +876,15 @@ export class SqliteEventStore implements EventStore {
   }
 
   async getContractSpec(contractId: string): Promise<ContractSpecRecord | null> {
+    if (this.#specCache.has(contractId)) {
+      return this.#specCache.get(contractId) ?? null;
+    }
     const row = this.#db.prepare('SELECT * FROM contract_specs WHERE contract_id = ?').get(contractId) as
       | SpecRow
       | undefined;
-    return row ? { ...specSummary(row), entriesXdr: JSON.parse(row.entries_xdr) as string[] } : null;
+    const result = row ? { ...specSummary(row), entriesXdr: JSON.parse(row.entries_xdr) as string[] } : null;
+    this.#specCache.set(contractId, result);
+    return result;
   }
 
   async listContractSpecs(): Promise<Omit<ContractSpecRecord, 'entriesXdr'>[]> {
