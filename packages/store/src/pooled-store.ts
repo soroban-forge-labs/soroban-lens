@@ -20,6 +20,7 @@ import type {
   RawEventInput,
   StoreStats,
   StreamState,
+  IngestGapRecord,
   TimeBucket,
   TimeBucketCount,
   TopicCount,
@@ -317,6 +318,10 @@ export class PooledSqliteEventStore implements EventStore {
     return this.#read('listStreamStates', []);
   }
 
+  async listIngestGaps(): Promise<IngestGapRecord[]> {
+    return this.#read('listIngestGaps', []);
+  }
+
   async checkIntegrity(): Promise<{ kind: 'event' | 'contract_summary'; id: string; problems: string[] }[]> {
     return this.#read('checkIntegrity', []);
   }
@@ -375,6 +380,10 @@ export class PooledSqliteEventStore implements EventStore {
 
   async saveStreamState(state: StreamState): Promise<void> {
     return this.#writer.saveStreamState(state);
+  }
+
+  async recordIngestGap(gap: IngestGapRecord): Promise<void> {
+    return this.#writer.recordIngestGap(gap);
   }
 
   /** Writes on purpose, and takes the write lock. Never a read worker's job. */

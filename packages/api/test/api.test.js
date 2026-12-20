@@ -227,6 +227,25 @@ test('GET /status exposes indexer stream progress', async () => {
   });
 });
 
+test('GET /status shows a failed stream as failed with its last error, beside healthy ones (#352)', async () => {
+  await withServer(async ({ get, store }) => {
+    await store.saveStreamState({ key: 'testnet-ok', cursor: 'c1', ledger: 4695324, updatedAt: '2026-09-15T19:30:00Z' });
+    await store.saveStreamState({
+      key: 'testnet-broken', cursor: 'c7', ledger: 4695000, updatedAt: '2026-09-15T19:00:00Z',
+      failedAt: '2026-09-15T19:31:00Z', lastError: 'invalid filter: topic segment is not valid XDR',
+    });
+    const { res, body } = await get('/status');
+    assert.equal(res.status, 200);
+    const byKey = Object.fromEntries(body.streams.map((s) => [s.key, s]));
+    assert.equal(byKey['testnet-broken'].status, 'failed');
+    assert.equal(byKey['testnet-broken'].lastError, 'invalid filter: topic segment is not valid XDR');
+    assert.equal(byKey['testnet-broken'].failedAt, '2026-09-15T19:31:00Z');
+    assert.equal(byKey['testnet-broken'].ledger, 4695000, 'a failed stream keeps its position');
+    assert.equal(byKey['testnet-ok'].status, 'ok');
+    assert.equal(byKey['testnet-ok'].lastError, undefined);
+  });
+});
+
 test('an invalid contract id is rejected with a useful message', async () => {
   await withServer(async ({ get }) => {
     const { res, body } = await get('/contracts/not-a-contract/events');

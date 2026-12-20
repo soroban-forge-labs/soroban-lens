@@ -13,6 +13,7 @@ import type {
   RawEventInput,
   StoreStats,
   StreamState,
+  IngestGapRecord,
 } from './types.js';
 
 /**
@@ -155,6 +156,16 @@ export interface EventStore {
   saveStreamState(state: StreamState): Promise<void>;
   loadStreamState(key: string): Promise<StreamState | null>;
   listStreamStates(): Promise<StreamState[]>;
+
+  /**
+   * Record a retention gap (#345). Keyed by stream and first missing ledger,
+   * so reporting the same gap again — once backfilled, say — updates it
+   * rather than adding a row. The first `detectedAt` is kept.
+   */
+  recordIngestGap(gap: IngestGapRecord): Promise<void>;
+
+  /** Every recorded gap, ordered by stream key then first missing ledger. */
+  listIngestGaps(): Promise<IngestGapRecord[]>;
 
   /**
    * Read-only liveness: the store is readable and at the expected schema.

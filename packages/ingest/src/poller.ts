@@ -65,9 +65,77 @@ export interface PollerDeps {
    * stream yields nothing for minutes at a time.
    */
   onPoll?: (progress: PollerPollProgress) => void;
+  /**
+   * Source of random numbers in [0, 1) for poll jitter (#346). Defaults to
+   * `Math.random`; a test passes a seeded one to make the spread reproducible.
+   */
+  random?: () => number;
+  /**
+   * Where to backfill ledgers a stream lost to RPC retention (#345). When a
+   * saved cursor falls out of the node's window, the missing ledgers are read
+   * from here before the stream carries on from the node's oldest ledger.
+   * Without one the gap is only recorded.
+   */
+  archive?: ArchiveEventSource;
+  /**
+   * Called when a stream loses ledgers to RPC retention (#345), and again once
+   * an archive has backfilled them. Lets a caller persist the gap so
+   * `lens doctor` can report it after the log line has scrolled away.
+   */
+  onGap?: (gap: IngestGap) => void | Promise<void>;
+  /**
+   * Called when a stream reaches `maxConsecutiveFailures` and is stopped
+   * (#352), so a caller can surface it, for example on `/status`.
+   */
+  onStreamFailed?: (failure: StreamFailure) => void | Promise<void>;
+}
+
+/** The narrow archive surface the poller needs; `StellarArchiveSource` satisfies it. */
+export interface ArchiveEventSource {
+  getEvents(args: { startLedger: number; endLedger: number; filters: EventFilter[]; limit: number }): Promise<EventBatch>;
+}
+
+/** Ledgers a stream skipped because the RPC node no longer held them (#345). */
+export interface IngestGap {
+  /** The stream's saved-position key. */
+  cursorKey: string;
+  contractId: string;
+  /** First missing ledger: the one after the stream's last saved position. */
+  fromLedger: number;
+  /** Last missing ledger: the one before the node's oldest retained ledger. */
+  toLedger: number;
+  /** ISO time the gap was detected. */
+  detectedAt: string;
+  /** True once the gap's events were read from an archive. */
+  backfilled: boolean;
+}
+
+/** A stream stopped after too many consecutive failed polls (#352). */
+export interface StreamFailure {
+  cursorKey: string;
+  contractId: string;
+  consecutiveFailures: number;
+  /** Message of the last error. */
+  error: string;
+  /** ISO time the stream was stopped. */
+  failedAt: string;
 }
 
 export const APPROX_LEDGER_SECONDS = 5;
+/** Default spread of every idle wait, as a fraction of the interval (#346). */
+export const DEFAULT_POLL_JITTER = 0.1;
+/** Ledgers read from an archive per request while backfilling a gap (#345). */
+export const ARCHIVE_BACKFILL_WINDOW_LEDGERS = 4096;
+
+/**
+ * An idle interval with up to ±`ratio` of random spread (#346), so streams
+ * on the same interval stop landing on the RPC node at the same moment.
+ * `random` returns values in [0, 1), like `Math.random`.
+ */
+export function jitteredInterval(ms: number, ratio: number, random: () => number): number {
+  if (ratio <= 0 || ms <= 0) return ms;
+  return ms + (random() * 2 - 1) * ratio * ms;
+}
 export const DEFAULT_POLL_INTERVAL_MS = 2000;
 export const DEFAULT_MAX_POLL_INTERVAL_MS = 30_000;
 export const DEFAULT_STALLED_THRESHOLD_MS = 60_000;
@@ -165,6 +233,10 @@ export class EventPoller {
   readonly #reorgStore: ReorgStore | undefined;
   readonly #onPoll: ((progress: PollerPollProgress) => void) | undefined;
   readonly #explicitCursorKey: boolean;
+  readonly #random: () => number;
+  readonly #archive: ArchiveEventSource | undefined;
+  readonly #onGap: ((gap: IngestGap) => void | Promise<void>) | undefined;
+  readonly #onStreamFailed: ((failure: StreamFailure) => void | Promise<void>) | undefined;
 
   constructor(options: PollerOptions, deps: PollerDeps) {
     assertContractIds(options.contractIds);
@@ -183,6 +255,10 @@ export class EventPoller {
     this.#metrics = deps.metrics;
     this.#reorgStore = deps.reorgStore;
     this.#onPoll = deps.onPoll;
+    this.#random = deps.random ?? Math.random;
+    this.#archive = deps.archive;
+    this.#onGap = deps.onGap;
+    this.#onStreamFailed = deps.onStreamFailed;
   }
 
   get cursorKey(): string {
@@ -230,8 +306,21 @@ export class EventPoller {
     const baseIdleMs = this.#options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     const maxIdleMs = this.#options.maxPollIntervalMs ?? Math.max(baseIdleMs, DEFAULT_MAX_POLL_INTERVAL_MS);
     assertIdlePollingIntervals(baseIdleMs, maxIdleMs);
+    const overrides = this.#options.streamPollIntervalMs ?? {};
+    for (const [id, ms] of Object.entries(overrides)) {
+      if (!Number.isFinite(ms) || ms < 0) {
+        throw new RangeError(`pollIntervalMs for ${id} must be a finite, non-negative number`);
+      }
+    }
+    const jitter = this.#options.pollJitter ?? DEFAULT_POLL_JITTER;
+    if (!Number.isFinite(jitter) || jitter < 0 || jitter >= 1) {
+      throw new RangeError('pollJitter must be a fraction in [0, 1)');
+    }
+    const maxFailures = this.#options.maxConsecutiveFailures ?? 0;
+    if (!Number.isInteger(maxFailures) || maxFailures < 0) {
+      throw new RangeError('maxConsecutiveFailures must be a non-negative integer');
+    }
     await this.#verifyNetworkPassphraseIfConfigured();
-    let idleMs = baseIdleMs;
 
     const eventType = this.#options.eventType ?? 'contract';
     const contractIds = this.#options.contractIds;
@@ -244,8 +333,35 @@ export class EventPoller {
       startLedger: number | undefined;
       /** Bounded runs only: saw its short page, so it is never polled again. */
       done: boolean;
+      /** This stream's own idle interval (#347) and its backoff ceiling. */
+      baseIdleMs: number;
+      maxIdleMs: number;
+      /** Current idle wait: doubles on empty pages, resets on events. */
+      idleMs: number;
+      /** More history is pending (or nothing was read yet): poll without waiting. */
+      immediate: boolean;
+      /** Scheduler time at which an idle stream is next due. */
+      nextPollAt: number;
+      /** Last page was short. */
+      caughtUp: boolean;
+      consecutiveFailures: number;
+      /** Stopped after `maxConsecutiveFailures` (#352); never polled again. */
+      failed: boolean;
     }
 
+    const schedule = (id: string) => {
+      const base = overrides[id] ?? baseIdleMs;
+      return {
+        baseIdleMs: base,
+        maxIdleMs: Math.max(base, maxIdleMs),
+        idleMs: base,
+        immediate: true,
+        nextPollAt: 0,
+        caughtUp: false,
+        consecutiveFailures: 0,
+        failed: false,
+      };
+    };
     const filterOpts = { eventType, topics: this.#options.topics };
     const streams: PerContractStream[] = contractIds.length > 0
       ? contractIds.map((id) => ({
@@ -262,6 +378,7 @@ export class EventPoller {
           cursor: undefined as string | undefined,
           startLedger: undefined as number | undefined,
           done: false,
+          ...schedule(id),
         }))
       : [{
           contractId: '*',
@@ -270,6 +387,7 @@ export class EventPoller {
           cursor: undefined as string | undefined,
           startLedger: undefined as number | undefined,
           done: false,
+          ...schedule('*'),
         }];
 
     let anyNeedBackfill = false;
@@ -310,60 +428,107 @@ export class EventPoller {
     let stallReported = false;
     const endLedger = this.#options.endLedger;
 
+    // Scheduler time. Advanced to at least the wall clock each round, and to
+    // the end of every wait the poller asked for — so a stream falls due after
+    // its interval even when `sleep` is a test fake that returns at once.
+    let clock = this.#now();
+
     while (!this.#signal?.aborted) {
       // A bounded stream that already saw its short page is done: it is not
       // asked for another page, so a sibling's backfill does not make it
-      // re-read anything (#142).
-      const active = streams.filter((s) => !s.done);
-      if (active.length === 0) return;
+      // re-read anything (#142). A failed stream (#352) is never asked again.
+      const active = streams.filter((s) => !s.done && !s.failed);
+      if (active.length === 0) {
+        const failed = streams.filter((s) => s.failed);
+        if (failed.length === 0) return;
+        throw new Error(
+          `every stream has stopped after repeated failures: ${failed.map((s) => s.contractId).join(', ')}`,
+        );
+      }
+
+      // Each stream runs on its own schedule (#347): one with history pending
+      // polls again at once, an idle one waits out its own jittered interval.
+      // Only when nothing is pending does the poller wait, and then only until
+      // the next stream is due.
+      // `clock` is the time the schedule was set at (after the last round's
+      // requests), so a wait is exactly the interval asked for — not shortened
+      // by however long this bookkeeping took.
+      if (!active.some((s) => s.immediate)) {
+        const nextDue = Math.min(...active.map((s) => s.nextPollAt));
+        await this.#sleep(Math.max(0, nextDue - clock));
+        if (this.#signal?.aborted) return;
+        clock = Math.max(nextDue, this.#now());
+      }
+      const due = active.filter((s) => s.immediate || s.nextPollAt <= clock);
+
       // Fixed for this round of requests: `pager.size` may change once it is measured.
       const pageSize = pager.size;
-      let results: Array<{ stream: PerContractStream; batch: EventBatch }>;
       const requestedAt = this.#now();
-      try {
-        results = await Promise.all(active.map(async (s) => {
-          const args: GetEventsArgs & { fallbackLedger?: number } = {
-            filters: [s.filter],
-            limit: pageSize,
-            ...(endLedger !== undefined ? { endLedger } : {}),
-            ...(s.cursor
-              ? { cursor: s.cursor, ...(s.startLedger !== undefined ? { fallbackLedger: s.startLedger } : {}) }
-              : { startLedger: s.startLedger! }),
-          };
-          const batch = await this.#client.getEvents(args);
-          return { stream: s, batch };
-        }));
-        pager.recordPage(results.reduce((n, r) => n + r.batch.events.length, 0), this.#now() - requestedAt);
-        if (pager.size !== pageSize) this.#log(`page size ${pageSize} -> ${pager.size}`);
-      } catch (error) {
-        if (isCursorOutOfRange(error) && streams.some((s) => s.cursor)) {
-          const { oldestLedger } = await this.#client.retention();
-          this.#log(
-            `stored cursor is outside the retention window; restarting at ledger ${oldestLedger}. ` +
-              'Events between the old cursor and that ledger are unrecoverable from this node.',
-          );
-          for (const s of streams) {
-            if (s.cursor) {
-              await this.#cursors.clear(s.key);
-              this.#metrics?.cursorRestarted();
-              s.cursor = undefined;
-              s.startLedger = oldestLedger;
-            }
-          }
+      // Settled one by one, not with Promise.all: one stream's failure must
+      // not discard its siblings' pages, nor stop them (#352).
+      const outcomes = await Promise.all(due.map(async (s) => {
+        const args: GetEventsArgs & { fallbackLedger?: number } = {
+          filters: [s.filter],
+          limit: pageSize,
+          ...(endLedger !== undefined ? { endLedger } : {}),
+          ...(s.cursor
+            ? { cursor: s.cursor, ...(s.startLedger !== undefined ? { fallbackLedger: s.startLedger } : {}) }
+            : { startLedger: s.startLedger! }),
+        };
+        try {
+          return { stream: s, batch: await this.#client.getEvents(args) };
+        } catch (error) {
+          return { stream: s, error };
+        }
+      }));
+      clock = Math.max(clock, this.#now());
+      const idleUntil = (s: PerContractStream) => clock + jitteredInterval(s.idleMs, jitter, this.#random);
+
+      const results: Array<{ stream: PerContractStream; batch: EventBatch }> = [];
+      let exhausted = false;
+      for (const outcome of outcomes) {
+        const s = outcome.stream;
+        if (!('error' in outcome)) {
+          results.push(outcome);
+          continue;
+        }
+        const { error } = outcome;
+        if (isCursorOutOfRange(error) && s.cursor) {
+          // Not a failure of the stream: the node forgot its position (#345).
+          yield* this.#recoverPastRetention(s, pageSize, seen);
+          s.immediate = true;
           continue;
         }
         if (error instanceof RetryExhaustedError) {
-          // Retries exhausted is how a request too large for the node to answer
-          // in time surfaces, so the next one asks for less.
-          pager.recordFailure();
-          if (pager.size !== pageSize) this.#log(`page size ${pageSize} -> ${pager.size} after a failed request`);
-          this.#metrics?.rpcExhausted();
+          exhausted = true;
           this.#log(`RPC unavailable after ${error.attempts} attempts: ${error.message}`);
-          await this.#sleep(idleMs);
-          continue;
+        } else if (maxFailures === 0) {
+          // Without a failure limit, an unexpected error is fatal, as it has
+          // always been: retrying a request the node rejects outright would
+          // just repeat the rejection.
+          throw error;
+        } else {
+          this.#log(`poll failed [${s.contractId}]: ${errorMessage(error)}`);
         }
-        throw error;
+        s.consecutiveFailures++;
+        s.immediate = false;
+        s.nextPollAt = idleUntil(s);
+        if (maxFailures > 0 && s.consecutiveFailures >= maxFailures) {
+          await this.#failStream(s.key, s.contractId, s.consecutiveFailures, maxFailures, error);
+          s.failed = true;
+        }
       }
+      if (exhausted) {
+        // Retries exhausted is how a request too large for the node to answer
+        // in time surfaces, so the next one asks for less.
+        pager.recordFailure();
+        if (pager.size !== pageSize) this.#log(`page size ${pageSize} -> ${pager.size} after a failed request`);
+        this.#metrics?.rpcExhausted();
+      }
+      if (results.length === 0) continue;
+
+      pager.recordPage(results.reduce((n, r) => n + r.batch.events.length, 0), this.#now() - requestedAt);
+      if (pager.size !== pageSize) this.#log(`page size ${pageSize} -> ${pager.size}`);
 
       this.#metrics?.pageFetched();
 
@@ -401,9 +566,12 @@ export class EventPoller {
       // A short page marks a bounded stream finished; it drops out of the
       // next round entirely. Unbounded streams never mark themselves done.
       for (const r of results) {
-        if (endLedger !== undefined && r.batch.events.length < pageSize) r.stream.done = true;
+        r.stream.caughtUp = r.batch.events.length < pageSize;
+        if (endLedger !== undefined && r.stream.caughtUp) r.stream.done = true;
       }
-      const caughtUp = results.every((r) => r.batch.events.length < pageSize);
+      // Caught up means every live stream's latest page was short, not only
+      // the ones polled this round: an idle stream keeps its last answer.
+      const caughtUp = streams.every((s) => s.failed || s.caughtUp);
       const fresh = allEvents.filter((event) => seen.add(event.id));
       const lastLedger = allEvents.at(-1)?.ledger ?? 0;
 
@@ -417,7 +585,7 @@ export class EventPoller {
 
       // A bounded run finishes when every stream saw its short page — done
       // streams count because their last page was short by definition.
-      const reachedEndLedger = endLedger !== undefined && streams.every((s) => s.done);
+      const reachedEndLedger = endLedger !== undefined && streams.every((s) => s.done || s.failed);
 
       if (fresh.length > 0) {
         const firstCursor = results[0]?.batch.cursor ?? '';
@@ -446,6 +614,20 @@ export class EventPoller {
         });
         r.stream.cursor = r.batch.cursor;
         r.stream.startLedger = undefined;
+        r.stream.consecutiveFailures = 0;
+        // Idle backoff per stream: events reset it, a short page schedules the
+        // next poll after it, and an empty one doubles it up to the ceiling.
+        const eventCount = r.batch.events.length;
+        if (eventCount > 0) r.stream.idleMs = r.stream.baseIdleMs;
+        if (r.stream.caughtUp) {
+          r.stream.immediate = false;
+          r.stream.nextPollAt = idleUntil(r.stream);
+          if (eventCount === 0) {
+            r.stream.idleMs = Math.min(r.stream.maxIdleMs, Math.max(r.stream.baseIdleMs, r.stream.idleMs * 2));
+          }
+        } else {
+          r.stream.immediate = true;
+        }
       }
 
       if (this.#metrics) {
@@ -477,8 +659,15 @@ export class EventPoller {
         }
       }
 
-      if (allEvents.length > 0) idleMs = baseIdleMs;
-      if (reachedEndLedger) return;
+      if (reachedEndLedger) {
+        if (streams.some((s) => s.failed)) {
+          throw new Error(
+            `bounded run incomplete: stopped after repeated failures: ` +
+              streams.filter((s) => s.failed).map((s) => s.contractId).join(', '),
+          );
+        }
+        return;
+      }
 
       // At the tip, and the tip has moved since the last look: re-read the
       // newest ledgers and make the stored rows match (#3). Once per new tip,
@@ -492,18 +681,130 @@ export class EventPoller {
       ) {
         lastReorgCheckTip = latestLedger;
         await this.#checkReorg(
-          streams.map((s) => s.filter),
+          streams.filter((s) => !s.failed).map((s) => s.filter),
           latestLedger,
           oldestLedger,
           reorgDepth,
           pageSize,
         );
       }
+    }
+  }
 
-      if (caughtUp) {
-        await this.#sleep(idleMs);
-        if (allEvents.length === 0) idleMs = Math.min(maxIdleMs, Math.max(baseIdleMs, idleMs * 2));
+  /**
+   * A saved cursor fell out of the node's retention window (#345).
+   *
+   * Logs the ledgers that went missing, reports them as a gap, reads them from
+   * the archive when one is configured, and restarts the stream at the oldest
+   * ledger the node still has. The gap is reported before the backfill starts,
+   * so a crash mid-backfill still leaves it on record.
+   */
+  async *#recoverPastRetention(
+    s: { contractId: string; key: string; filter: EventFilter; cursor: string | undefined; startLedger: number | undefined },
+    pageSize: number,
+    seen: RecentIds,
+  ): AsyncGenerator<EventBatch & { progress: PollerProgress }> {
+    // Read before clearing: the saved ledger is where the gap starts.
+    const saved = await this.#cursors.load(s.key);
+    const { latestLedger, oldestLedger } = await this.#client.retention();
+    const fromLedger = saved && saved.ledger > 0 ? saved.ledger + 1 : undefined;
+    const toLedger = oldestLedger - 1;
+    const hasGap = fromLedger !== undefined && fromLedger <= toLedger;
+    this.#log(
+      `stored cursor is outside the retention window; restarting at ledger ${oldestLedger}. ` +
+        (hasGap
+          ? `Ledgers ${fromLedger}..${toLedger} are missing from this stream [${s.contractId}] and are recorded as a gap` +
+            (this.#archive ? '; backfilling them from the archive.' : '; configure an archive to backfill them.')
+          : 'Events between the old cursor and that ledger are unrecoverable from this node.'),
+    );
+    await this.#cursors.clear(s.key);
+    this.#metrics?.cursorRestarted();
+    s.cursor = undefined;
+    s.startLedger = oldestLedger;
+    if (!hasGap) return;
+
+    const gap: IngestGap = {
+      cursorKey: s.key,
+      contractId: s.contractId,
+      fromLedger,
+      toLedger,
+      detectedAt: new Date(this.#now()).toISOString(),
+      backfilled: false,
+    };
+    await this.#reportGap(gap);
+    if (!this.#archive) return;
+
+    try {
+      for (let start = fromLedger; start <= toLedger; start += ARCHIVE_BACKFILL_WINDOW_LEDGERS) {
+        const end = Math.min(toLedger, start + ARCHIVE_BACKFILL_WINDOW_LEDGERS - 1);
+        // No page limit inside a window: a limit would cut a busy window short
+        // with nothing to resume it from, and the gap would quietly stay open.
+        const batch = await this.#archive.getEvents({
+          startLedger: start,
+          endLedger: end,
+          filters: [s.filter],
+          limit: Number.MAX_SAFE_INTEGER,
+        });
+        const events = batch.events.filter((e) => e.ledger >= start && e.ledger <= end).sort(compareRawEvents);
+        const fresh = events.filter((e) => seen.add(e.id));
+        if (fresh.length === 0) continue;
+        const ledger = fresh.at(-1)!.ledger;
+        yield {
+          events: fresh,
+          cursor: '',
+          latestLedger,
+          oldestLedger,
+          progress: {
+            cursor: '',
+            ledger,
+            latestLedger,
+            caughtUp: false,
+            reachedEndLedger: false,
+            ...ingestionLag(ledger, latestLedger, fresh.at(-1)?.ledgerClosedAt, this.#now()),
+          },
+        };
       }
+    } catch (error) {
+      this.#log(
+        `archive backfill of ledgers ${fromLedger}..${toLedger} [${s.contractId}] failed: ${errorMessage(error)}; ` +
+          'the gap stays open.',
+      );
+      return;
+    }
+    this.#log(`archive backfill of ledgers ${fromLedger}..${toLedger} [${s.contractId}] complete`);
+    await this.#reportGap({ ...gap, backfilled: true });
+  }
+
+  async #reportGap(gap: IngestGap): Promise<void> {
+    try {
+      await this.#onGap?.(gap);
+    } catch (error) {
+      this.#log(`could not record the gap ${gap.fromLedger}..${gap.toLedger}: ${errorMessage(error)}`);
+    }
+  }
+
+  async #failStream(
+    key: string,
+    contractId: string,
+    consecutiveFailures: number,
+    maxFailures: number,
+    error: unknown,
+  ): Promise<void> {
+    const message = errorMessage(error);
+    this.#log(
+      `stream [${contractId}] stopped after ${consecutiveFailures} consecutive failed polls ` +
+        `(maxConsecutiveFailures ${maxFailures}); last error: ${message}. Other streams carry on.`,
+    );
+    try {
+      await this.#onStreamFailed?.({
+        cursorKey: key,
+        contractId,
+        consecutiveFailures,
+        error: message,
+        failedAt: new Date(this.#now()).toISOString(),
+      });
+    } catch (callbackError) {
+      this.#log(`onStreamFailed callback failed: ${errorMessage(callbackError)}`);
     }
   }
 
@@ -561,6 +862,10 @@ function assertIdlePollingIntervals(baseMs: number, maxMs: number): void {
   if (!Number.isFinite(maxMs) || maxMs < baseMs) {
     throw new RangeError('maxPollIntervalMs must be a finite number at least as large as pollIntervalMs');
   }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function safeHost(url: string): string {

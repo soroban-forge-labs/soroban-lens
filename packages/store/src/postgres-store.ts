@@ -35,6 +35,7 @@ import type {
   RawEventInput,
   StoreStats,
   StreamState,
+  IngestGapRecord,
   TopicCount,
   TimeBucket,
   TimeBucketCount,
@@ -772,13 +773,15 @@ export class PostgresEventStore implements EventStore {
 
   async saveStreamState(state: StreamState): Promise<void> {
     await this.#pool.query(
-      `INSERT INTO stream_state (key, cursor, ledger, updated_at, latest_ledger, latest_ledger_seen_at)
-       VALUES ($1, $2, $3, $4, $5, $6)
+      `INSERT INTO stream_state (key, cursor, ledger, updated_at, latest_ledger, latest_ledger_seen_at, failed_at, last_error)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
        ON CONFLICT (key) DO UPDATE SET cursor = EXCLUDED.cursor,
                                        ledger = EXCLUDED.ledger,
                                        updated_at = EXCLUDED.updated_at,
                                        latest_ledger = EXCLUDED.latest_ledger,
-                                       latest_ledger_seen_at = EXCLUDED.latest_ledger_seen_at`,
+                                       latest_ledger_seen_at = EXCLUDED.latest_ledger_seen_at,
+                                       failed_at = EXCLUDED.failed_at,
+                                       last_error = EXCLUDED.last_error`,
       [
         state.key,
         state.cursor,
@@ -786,8 +789,32 @@ export class PostgresEventStore implements EventStore {
         state.updatedAt,
         state.latestLedger ?? null,
         state.latestLedgerSeenAt ?? null,
+        state.failedAt ?? null,
+        state.failedAt !== undefined ? state.lastError ?? null : null,
       ],
     );
+  }
+
+  async recordIngestGap(gap: IngestGapRecord): Promise<void> {
+    await this.#pool.query(
+      `INSERT INTO ingest_gaps (stream_key, contract_id, from_ledger, to_ledger, detected_at, backfilled)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (stream_key, from_ledger) DO UPDATE SET to_ledger = EXCLUDED.to_ledger,
+                                                          backfilled = EXCLUDED.backfilled`,
+      [gap.streamKey, gap.contractId, gap.fromLedger, gap.toLedger, gap.detectedAt, gap.backfilled],
+    );
+  }
+
+  async listIngestGaps(): Promise<IngestGapRecord[]> {
+    const { rows } = await this.#pool.query('SELECT * FROM ingest_gaps ORDER BY stream_key COLLATE "C", from_ledger');
+    return rows.map((row: Record<string, unknown>) => ({
+      streamKey: String(row['stream_key']),
+      contractId: String(row['contract_id']),
+      fromLedger: Number(row['from_ledger']),
+      toLedger: Number(row['to_ledger']),
+      detectedAt: String(row['detected_at']),
+      backfilled: row['backfilled'] === true,
+    }));
   }
 
   async loadStreamState(key: string): Promise<StreamState | null> {
@@ -1359,6 +1386,12 @@ function streamState(row: Record<string, unknown>): StreamState {
     updatedAt: String(row['updated_at']),
     ...(row['latest_ledger'] != null ? { latestLedger: Number(row['latest_ledger']) } : {}),
     ...(row['latest_ledger_seen_at'] != null ? { latestLedgerSeenAt: String(row['latest_ledger_seen_at']) } : {}),
+    ...(row['failed_at'] != null
+      ? {
+          failedAt: String(row['failed_at']),
+          ...(row['last_error'] != null ? { lastError: String(row['last_error']) } : {}),
+        }
+      : {}),
   };
 }
 

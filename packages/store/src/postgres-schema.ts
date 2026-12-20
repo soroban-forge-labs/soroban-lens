@@ -274,4 +274,27 @@ export const POSTGRES_MIGRATIONS: PostgresMigration[] = [
       DROP TABLE IF EXISTS typed_event_fields;
     `,
   },
+  {
+    version: 13,
+    name: 'stream-failures-and-gaps',
+    up: `
+      ALTER TABLE stream_state ADD COLUMN failed_at TEXT;
+      ALTER TABLE stream_state ADD COLUMN last_error TEXT;
+
+      CREATE TABLE ingest_gaps (
+        stream_key  TEXT COLLATE "C" NOT NULL,
+        contract_id TEXT    NOT NULL,
+        from_ledger BIGINT  NOT NULL,
+        to_ledger   BIGINT  NOT NULL,
+        detected_at TEXT    NOT NULL,
+        backfilled  BOOLEAN NOT NULL DEFAULT FALSE,
+        PRIMARY KEY (stream_key, from_ledger)
+      );
+    `,
+    down: `
+      DROP TABLE IF EXISTS ingest_gaps;
+      ALTER TABLE stream_state DROP COLUMN last_error;
+      ALTER TABLE stream_state DROP COLUMN failed_at;
+    `,
+  },
 ];

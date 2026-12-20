@@ -42,6 +42,24 @@ export interface LensConfig {
   reorgDepth: number;
   pollIntervalMs: number;
   maxPollIntervalMs: number;
+  /**
+   * Idle-poll interval per contract (#347), from `pollIntervalMs` on a
+   * `contractIds` entry in `lens.config.json`. A contract not listed polls at
+   * `pollIntervalMs`. Only contracts that are actually indexed appear here.
+   */
+  streamPollIntervalMs: Record<string, number>;
+  /**
+   * Spread every idle wait by up to ±10% so streams do not hit the RPC node at
+   * the same instant (#346). `LENS_POLL_JITTER`, on by default; turn it off
+   * when a test needs exact waits.
+   */
+  pollJitter: boolean;
+  /**
+   * Stop a stream after this many consecutive failed polls, while the others
+   * carry on (#352). `LENS_MAX_CONSECUTIVE_FAILURES`; 0, the default, retries
+   * forever.
+   */
+  maxConsecutiveFailures: number;
   /** Extra headers for every RPC request. Values are secrets — never log them. */
   rpcHeaders: Record<string, string>;
   /** Retry tuning passed straight to the ingest client. */
@@ -121,7 +139,8 @@ export interface LensConfigFile {
   rpcUrl?: string;
   rpcUrls?: string[];
   archiveUrl?: string;
-  contractIds?: string[];
+  /** Contract ids, or entries that also set the contract's own poll interval (#347). */
+  contractIds?: Array<string | ContractConfigEntry>;
   dbPath?: string;
   dataDir?: string;
   apiPort?: number;
@@ -132,6 +151,8 @@ export interface LensConfigFile {
   reorgDepth?: number;
   pollIntervalMs?: number;
   pollMaxIntervalMs?: number;
+  pollJitter?: boolean;
+  maxConsecutiveFailures?: number;
   rpcHeaders?: string[];
   retryAttempts?: number;
   retryBaseDelayMs?: number;
@@ -140,6 +161,16 @@ export interface LensConfigFile {
   clockSkewThresholdSeconds?: number;
   maxDbSizeBytes?: number;
   pruneIntervalMs?: number;
+}
+
+/**
+ * One `contractIds` entry in `lens.config.json` that carries settings of its
+ * own (#347). A plain string is the same as `{ "id": "<string>" }`.
+ */
+export interface ContractConfigEntry {
+  id: string;
+  /** This contract's idle-poll interval. Falls back to the global `pollIntervalMs`. */
+  pollIntervalMs?: number;
 }
 
 /** Default config file name, looked up in the current working directory. */
@@ -206,12 +237,12 @@ export function loadConfigFile(
 }
 
 /** Keys accepted in `lens.config.json`, with their expected JSON type. */
-const CONFIG_FILE_KEYS: Record<keyof LensConfigFile, 'string' | 'number' | 'boolean' | 'string[]'> = {
+const CONFIG_FILE_KEYS: Record<keyof LensConfigFile, 'string' | 'number' | 'boolean' | 'string[]' | 'contracts'> = {
   network: 'string',
   rpcUrl: 'string',
   rpcUrls: 'string[]',
   archiveUrl: 'string',
-  contractIds: 'string[]',
+  contractIds: 'contracts',
   dbPath: 'string',
   dataDir: 'string',
   apiPort: 'number',
@@ -222,6 +253,8 @@ const CONFIG_FILE_KEYS: Record<keyof LensConfigFile, 'string' | 'number' | 'bool
   reorgDepth: 'number',
   pollIntervalMs: 'number',
   pollMaxIntervalMs: 'number',
+  pollJitter: 'boolean',
+  maxConsecutiveFailures: 'number',
   rpcHeaders: 'string[]',
   retryAttempts: 'number',
   retryBaseDelayMs: 'number',
@@ -246,7 +279,9 @@ export function validateConfigFile(value: Record<string, unknown>): string[] {
       continue;
     }
     if (raw === undefined) continue;
-    if (expected === 'string[]') {
+    if (expected === 'contracts') {
+      errors.push(...validateContractEntries(key, raw));
+    } else if (expected === 'string[]') {
       if (!Array.isArray(raw) || raw.some((v) => typeof v !== 'string')) {
         errors.push(`"${key}" must be an array of strings`);
       }
@@ -258,6 +293,30 @@ export function validateConfigFile(value: Record<string, unknown>): string[] {
       errors.push(`"${key}" must be a ${expected}`);
     }
   }
+  return errors;
+}
+
+/** `contractIds`: each entry a contract id, or `{ id, pollIntervalMs? }` (#347). */
+function validateContractEntries(key: string, raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [`"${key}" must be an array of contract ids or { "id", "pollIntervalMs" } entries`];
+  const errors: string[] = [];
+  raw.forEach((entry: unknown, i) => {
+    const at = `"${key}"[${i}]`;
+    if (typeof entry === 'string') return;
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      errors.push(`${at} must be a contract id or an object with an "id"`);
+      return;
+    }
+    const fields = entry as Record<string, unknown>;
+    if (typeof fields.id !== 'string') errors.push(`${at}.id must be a string`);
+    const interval = fields.pollIntervalMs;
+    if (interval !== undefined && (typeof interval !== 'number' || !Number.isFinite(interval) || interval < 0)) {
+      errors.push(`${at}.pollIntervalMs must be a non-negative number`);
+    }
+    for (const field of Object.keys(fields)) {
+      if (field !== 'id' && field !== 'pollIntervalMs') errors.push(`${at} has unknown key "${field}"`);
+    }
+  });
   return errors;
 }
 
@@ -325,13 +384,27 @@ export function resolveConfig(
 
   const contractIdsFlag = overrides.contracts && overrides.contracts.length > 0 ? overrides.contracts : undefined;
   const contractIdsEnv = splitList(env.LENS_CONTRACT_IDS);
+  const fileContracts = (file.contractIds ?? []).map((entry) =>
+    typeof entry === 'string' ? { id: entry } : entry,
+  );
   const contractIds = pick<string[]>(
     'contractIds',
     contractIdsFlag,
     contractIdsEnv.length > 0 ? contractIdsEnv : undefined,
-    file.contractIds,
+    file.contractIds !== undefined ? fileContracts.map((entry) => entry.id) : undefined,
     [],
   );
+  // A per-contract interval lives on the file's entry, so it applies whenever
+  // that contract is indexed — including when the list itself came from a
+  // flag or the environment — and is ignored for contracts not being indexed.
+  const indexed = new Set(contractIds);
+  const streamPollIntervalMs: Record<string, number> = {};
+  for (const entry of fileContracts) {
+    if (entry.pollIntervalMs !== undefined && indexed.has(entry.id)) {
+      streamPollIntervalMs[entry.id] = entry.pollIntervalMs;
+    }
+  }
+  if (Object.keys(streamPollIntervalMs).length > 0) sources.streamPollIntervalMs = 'file';
 
   const pollIntervalMs = pick(
     'pollIntervalMs',
@@ -425,6 +498,15 @@ export function resolveConfig(
     reorgDepth: pick('reorgDepth', overrides.reorgDepth, optionalNumber(env.LENS_REORG_DEPTH), file.reorgDepth, 3),
     pollIntervalMs,
     maxPollIntervalMs,
+    streamPollIntervalMs,
+    pollJitter: pick('pollJitter', undefined, optionalBoolean(env.LENS_POLL_JITTER), file.pollJitter, true),
+    maxConsecutiveFailures: pick(
+      'maxConsecutiveFailures',
+      undefined,
+      optionalNumber(env.LENS_MAX_CONSECUTIVE_FAILURES),
+      file.maxConsecutiveFailures,
+      0,
+    ),
     rpcHeaders,
     retry: {
       attempts: pick(
@@ -501,6 +583,11 @@ export function splitList(value: string | undefined): string[] {
 function numberOr(value: string | undefined, fallback: number): number {
   const n = Number(value);
   return value !== undefined && value !== '' && Number.isFinite(n) ? n : fallback;
+}
+
+function optionalBoolean(value: string | undefined): boolean | undefined {
+  if (value === undefined || value.trim() === '') return undefined;
+  return !/^(0|false|no|off)$/i.test(value.trim());
 }
 
 function optionalNumber(value: string | undefined): number | undefined {

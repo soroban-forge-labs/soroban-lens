@@ -57,6 +57,16 @@ The database check performs a real **write** probe, not a read: a read-only
 volume or a full disk only shows up on write, and that is exactly the failure
 worth catching before the indexer starts.
 
+`lens doctor` also lists **ingestion gaps**: ledgers a stream skipped because the
+RPC node had already dropped them by the time the indexer resumed (it keeps
+about 7 days). Each gap is shown with its ledger range; gaps an archive
+(`LENS_ARCHIVE_URL`) backfilled are listed as such and do not warn.
+
+```
+  !  Ingestion gaps   1 open: ledgers 4500001..4576357 (76357 ledgers) on CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC
+     ↳ The RPC node had dropped these ledgers before the indexer read them, so their events are missing. …
+```
+
 #### `lens doctor --fix`
 
 Applies the failures that have one obvious remedy, prints each action, then
@@ -118,6 +128,26 @@ checked-in `lens.config.json` can carry the deployment's contracts, headers and
 retry settings instead of a long env block.
 
 `lens.config.json` is optional and uses the same keys as the `LENS_*` variables.
+A `contractIds` entry can be an object instead of a string, to give that contract
+its own idle poll interval; contracts without one use `pollIntervalMs`:
+
+```json
+{
+  "contractIds": [
+    { "id": "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC", "pollIntervalMs": 1000 },
+    "CA6F5E42TCRGPMDXU33WGMXAADPNEKOIZETAWSKYKAWNHESQQ2MTLSCC"
+  ],
+  "pollIntervalMs": 60000,
+  "pollJitter": true,
+  "maxConsecutiveFailures": 10
+}
+```
+
+`pollJitter` (`LENS_POLL_JITTER`, on by default) spreads each wait by up to ±10%.
+`maxConsecutiveFailures` (`LENS_MAX_CONSECUTIVE_FAILURES`, 0 by default) stops a
+contract's stream after that many failed polls in a row, marks it `failed` on
+`/status` with its last error, and leaves the other streams running.
+
 It is resolved in [`src/config.ts`](./src/config.ts), so every command picks it
 up. The JSON Schema is published in [`docs/`](../../docs). Every variable is
 documented in [`.env.example`](../../.env.example).

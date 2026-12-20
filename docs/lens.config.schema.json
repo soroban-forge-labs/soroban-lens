@@ -35,6 +35,55 @@
       },
       "default": []
     },
+    "contractIds": {
+      "type": "array",
+      "description": "Contracts to index. Each entry is a contract id, or an object that also sets that contract's own idle poll interval. Mirrors LENS_CONTRACT_IDS (comma-separated ids).",
+      "items": {
+        "oneOf": [
+          { "type": "string" },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id"],
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "Contract id (C... StrKey)."
+              },
+              "pollIntervalMs": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Milliseconds this contract's stream waits after catching up. Falls back to the global pollIntervalMs."
+              }
+            }
+          }
+        ]
+      },
+      "default": []
+    },
+    "pollIntervalMs": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Milliseconds every stream waits after catching up to the tip, unless its contractIds entry sets its own. Mirrors LENS_POLL_INTERVAL_MS.",
+      "default": 2000
+    },
+    "pollMaxIntervalMs": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Ceiling of the idle wait after repeated empty polls. Mirrors LENS_POLL_MAX_INTERVAL_MS.",
+      "default": 30000
+    },
+    "pollJitter": {
+      "type": "boolean",
+      "description": "Spread every idle wait by up to ±10% so streams do not reach the RPC node at the same instant. Turn off for tests that need exact waits. Mirrors LENS_POLL_JITTER.",
+      "default": true
+    },
+    "maxConsecutiveFailures": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Stop a stream after this many consecutive failed polls, mark it failed on /status with its last error, and keep the other streams running. 0 retries forever. Mirrors LENS_MAX_CONSECUTIVE_FAILURES.",
+      "default": 0
+    },
     "headers": {
       "type": "object",
       "description": "Extra HTTP headers sent with every RPC request. Mirrors LENS_HEADERS (JSON object).",

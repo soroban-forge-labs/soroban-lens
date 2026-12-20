@@ -34,6 +34,7 @@ import type {
   RawEventInput,
   StoreStats,
   StreamState,
+  IngestGapRecord,
   TimeBucket,
   TimeBucketCount,
   TopicCount,
@@ -886,13 +887,15 @@ export class SqliteEventStore implements EventStore {
     this.#ensureWritable('saveStreamState');
     this.#db
       .prepare(
-        `INSERT INTO stream_state (key, cursor, ledger, updated_at, latest_ledger, latest_ledger_seen_at)
-         VALUES (?, ?, ?, ?, ?, ?)
+        `INSERT INTO stream_state (key, cursor, ledger, updated_at, latest_ledger, latest_ledger_seen_at, failed_at, last_error)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(key) DO UPDATE SET cursor = excluded.cursor,
                                         ledger = excluded.ledger,
                                         updated_at = excluded.updated_at,
                                         latest_ledger = excluded.latest_ledger,
-                                        latest_ledger_seen_at = excluded.latest_ledger_seen_at`,
+                                        latest_ledger_seen_at = excluded.latest_ledger_seen_at,
+                                        failed_at = excluded.failed_at,
+                                        last_error = excluded.last_error`,
       )
       .run(
         state.key,
@@ -901,7 +904,35 @@ export class SqliteEventStore implements EventStore {
         state.updatedAt,
         state.latestLedger ?? null,
         state.latestLedgerSeenAt ?? null,
+        state.failedAt ?? null,
+        state.failedAt !== undefined ? state.lastError ?? null : null,
       );
+  }
+
+  async recordIngestGap(gap: IngestGapRecord): Promise<void> {
+    this.#ensureWritable('recordIngestGap');
+    this.#db
+      .prepare(
+        `INSERT INTO ingest_gaps (stream_key, contract_id, from_ledger, to_ledger, detected_at, backfilled)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(stream_key, from_ledger) DO UPDATE SET to_ledger = excluded.to_ledger,
+                                                           backfilled = excluded.backfilled`,
+      )
+      .run(gap.streamKey, gap.contractId, gap.fromLedger, gap.toLedger, gap.detectedAt, gap.backfilled ? 1 : 0);
+  }
+
+  async listIngestGaps(): Promise<IngestGapRecord[]> {
+    const rows = this.#db
+      .prepare('SELECT * FROM ingest_gaps ORDER BY stream_key, from_ledger')
+      .all() as unknown as IngestGapRow[];
+    return rows.map((row) => ({
+      streamKey: row.stream_key,
+      contractId: row.contract_id,
+      fromLedger: row.from_ledger,
+      toLedger: row.to_ledger,
+      detectedAt: row.detected_at,
+      backfilled: row.backfilled === 1,
+    }));
   }
 
   async loadStreamState(key: string): Promise<StreamState | null> {
@@ -1942,6 +1973,17 @@ interface StreamStateRow {
   updated_at: string;
   latest_ledger: number | null;
   latest_ledger_seen_at: string | null;
+  failed_at: string | null;
+  last_error: string | null;
+}
+
+interface IngestGapRow {
+  stream_key: string;
+  contract_id: string;
+  from_ledger: number;
+  to_ledger: number;
+  detected_at: string;
+  backfilled: number;
 }
 
 function streamStateOf(row: StreamStateRow): StreamState {
@@ -1952,5 +1994,6 @@ function streamStateOf(row: StreamStateRow): StreamState {
     updatedAt: row.updated_at,
     ...(row.latest_ledger !== null ? { latestLedger: row.latest_ledger } : {}),
     ...(row.latest_ledger_seen_at !== null ? { latestLedgerSeenAt: row.latest_ledger_seen_at } : {}),
+    ...(row.failed_at != null ? { failedAt: row.failed_at, ...(row.last_error != null ? { lastError: row.last_error } : {}) } : {}),
   };
 }
