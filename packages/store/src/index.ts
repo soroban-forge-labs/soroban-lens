@@ -8,6 +8,7 @@ export type {
   JsonValue,
   RawEventInput,
   DecodedValue,
+  TypedScVal,
   LensEvent,
   EventQuery,
   EventPage,
@@ -56,6 +57,7 @@ export type { PostgresMigration } from './postgres-schema.js';
 export {
   decodeEvent,
   decodeScVal,
+  decodeScValTyped,
   toJsonSafe,
   scValTypeName,
   topicKey,

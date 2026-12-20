@@ -25,6 +25,8 @@ import {
   type StreamState,
 } from '@soroban-lens/store';
 import { ApiError } from './errors.js';
+import { createContractResolver, type ContractResolver } from './labels.js';
+import { parseEventShape, shapeEvents, type EventShape } from './shape.js';
 import { MIN_TOPIC_COLUMNS, eventCsvHeader, eventCsvRow, wantsCsv } from './csv.js';
 import { DEFAULT_NDJSON_MAX_ROWS, NDJSON_CONTENT_TYPE, trailerLine, wantsNdjson } from './ndjson.js';
 import { wantsProblemJson, PROBLEM_CONTENT_TYPE } from './errors.js';
@@ -37,7 +39,6 @@ import {
   parseLimit,
   parseFields,
   parseIds,
-  selectFields,
 } from './params.js';
 import { executeGraphQL, type GraphQLOptions } from './graphql.js';
 import { WebhookManager, type WebhookOptions } from './webhooks.js';
@@ -160,6 +161,8 @@ type HandlerResult =
 type Handler = (ctx: {
   params: string[];
   query: URLSearchParams;
+  /** Turns a contract id or a configured label into a contract id (#461). */
+  resolve: ContractResolver;
   /** The request's `Accept` header, for content negotiation. */
   accept: string | string[] | undefined;
   store: EventStore;
@@ -319,6 +322,7 @@ function ndjsonExport(
   fields: ReturnType<typeof parseFields>,
   query: EventQuery,
   cap: number,
+  shape: EventShape,
 ): StreamedCsv {
   return {
     contentType: `${NDJSON_CONTENT_TYPE}; charset=utf-8`,
@@ -328,7 +332,7 @@ function ndjsonExport(
         let rows = 0;
         let capped = false;
         outer: for await (const page of eachEventPage(store, { ...query, limit: wanted })) {
-          for (const event of selectFields(await specs.annotate(page), fields)) {
+          for (const event of await shapeEvents(page, specs, shape, fields)) {
             if (rows >= cap) {
               capped = true;
               break outer;
@@ -485,20 +489,21 @@ const routes: Route[] = [
     method: 'GET',
     pattern: /^\/contracts\/([^/]+)\/events$/,
     etag: true,
-    handler: async ({ params, query, accept, store, specs, options }) => {
-      const contractId = assertContractId(decodeURIComponent(params[0] as string));
+    handler: async ({ params, query, accept, store, specs, options, resolve }) => {
+      const contractId = assertContractId(resolve(decodeURIComponent(params[0] as string)));
       const fields = parseFields(query);
-      const eventQuery = { ...parseEventQuery(query), contractId };
+      const shape = parseEventShape(query);
+      const eventQuery = { ...parseEventQuery(query, resolve), contractId };
       if (negotiatesNdjson(query, accept)) {
         return {
-          stream: ndjsonExport(store, specs, fields, eventQuery, options.ndjsonMaxRows ?? DEFAULT_NDJSON_MAX_ROWS),
+          stream: ndjsonExport(store, specs, fields, eventQuery, options.ndjsonMaxRows ?? DEFAULT_NDJSON_MAX_ROWS, shape),
         };
       }
       if (wantsCsv(query, accept)) {
         return { stream: csvExport(store, eventQuery, `${contractId}-events.csv`) };
       }
       const page = await store.queryEvents(eventQuery);
-      const events = selectFields(await specs.annotate(page.events), fields);
+      const events = await shapeEvents(page.events, specs, shape, fields);
       if (page.events.length > 0) return { body: { ...page, events } };
 
       // An empty page is three different situations (#58). Telling them apart
@@ -520,8 +525,8 @@ const routes: Route[] = [
     // GROUP BY on closed_at_unix (#24) rather than paging every event.
     method: 'GET',
     pattern: /^\/contracts\/([^/]+)\/activity$/,
-    handler: async ({ params, query, store }) => {
-      const contractId = assertContractId(decodeURIComponent(params[0] as string));
+    handler: async ({ params, query, store, resolve }) => {
+      const contractId = assertContractId(resolve(decodeURIComponent(params[0] as string)));
       const { bucket, from, to, topics, successfulOnly } = parseActivityQuery(query);
       const counts = await store.countByTimeBucket(
         {
@@ -550,8 +555,8 @@ const routes: Route[] = [
   {
     method: 'GET',
     pattern: /^\/contracts\/([^/]+)\/stats$/,
-    handler: async ({ params, store, options }) => {
-      const contractId = assertContractId(decodeURIComponent(params[0] as string));
+    handler: async ({ params, store, options, resolve }) => {
+      const contractId = assertContractId(resolve(decodeURIComponent(params[0] as string)));
       // listContracts already computes exactly this summary per contract; the
       // route exists so a caller does not have to fetch them all and filter.
       const summary = (await store.listContracts(MAX_QUERY_LIMIT)).find(
@@ -573,8 +578,8 @@ const routes: Route[] = [
     // which is different from a lookup that found nothing (source "none").
     method: 'GET',
     pattern: /^\/contracts\/([^/]+)\/spec$/,
-    handler: async ({ params, store }) => {
-      const contractId = assertContractId(decodeURIComponent(params[0] as string));
+    handler: async ({ params, store, resolve }) => {
+      const contractId = assertContractId(resolve(decodeURIComponent(params[0] as string)));
       const record = await store.getContractSpec(contractId);
       if (!record) {
         throw ApiError.notFound(
@@ -595,8 +600,8 @@ const routes: Route[] = [
   {
     method: 'GET',
     pattern: /^\/contracts\/([^/]+)\/topics$/,
-    handler: async ({ params, query, store }) => {
-      const contractId = assertContractId(decodeURIComponent(params[0] as string));
+    handler: async ({ params, query, store, resolve }) => {
+      const contractId = assertContractId(resolve(decodeURIComponent(params[0] as string)));
       const limit = parseLimit(query);
       return { body: { contractId, topics: await store.listTopics(contractId, { limit }) } };
     },
@@ -605,7 +610,7 @@ const routes: Route[] = [
     method: 'GET',
     pattern: /^\/events$/,
     etag: true,
-    handler: async ({ query, accept, store, specs, options }) => {
+    handler: async ({ query, accept, store, specs, options, resolve }) => {
       const csv = wantsCsv(query, accept);
       const ndjson = !csv && negotiatesNdjson(query, accept);
       const ndjsonCap = options.ndjsonMaxRows ?? DEFAULT_NDJSON_MAX_ROWS;
@@ -614,12 +619,15 @@ const routes: Route[] = [
       // since mixing "these exact events" with "events matching X" has no
       // sensible meaning.
       const fields = parseFields(query);
+      const shape = parseEventShape(query);
       const ids = parseIds(query);
       if (ids) {
         const found = await Promise.all(ids.map((id) => store.getEvent(id)));
         if (ndjson) {
-          const events = selectFields(
-            await specs.annotate(found.filter((e): e is NonNullable<typeof e> => e !== null)),
+          const events = await shapeEvents(
+            found.filter((e): e is NonNullable<typeof e> => e !== null),
+            specs,
+            shape,
             fields,
           );
           return {
@@ -639,8 +647,10 @@ const routes: Route[] = [
         }
         return {
           body: {
-            events: selectFields(
-              await specs.annotate(found.filter((e): e is NonNullable<typeof e> => e !== null)),
+            events: await shapeEvents(
+              found.filter((e): e is NonNullable<typeof e> => e !== null),
+              specs,
+              shape,
               fields,
             ),
             // Reported rather than silently dropped, so a caller can tell
@@ -649,11 +659,11 @@ const routes: Route[] = [
           },
         };
       }
-      const eventQuery = parseEventQuery(query);
+      const eventQuery = parseEventQuery(query, resolve);
       if (csv) return { stream: csvExport(store, eventQuery, 'events.csv') };
-      if (ndjson) return { stream: ndjsonExport(store, specs, fields, eventQuery, ndjsonCap) };
+      if (ndjson) return { stream: ndjsonExport(store, specs, fields, eventQuery, ndjsonCap, shape) };
       const page = await store.queryEvents(eventQuery);
-      return { body: { ...page, events: selectFields(await specs.annotate(page.events), fields) } };
+      return { body: { ...page, events: await shapeEvents(page.events, specs, shape, fields) } };
     },
   },
   {
@@ -662,14 +672,14 @@ const routes: Route[] = [
     // which would otherwise read "stream" as an event id.
     method: 'GET',
     pattern: /^\/events\/stream$/,
-    handler: async ({ query, req, res, streams }) => {
-      const filter = parseEventQuery(query);
+    handler: async ({ query, req, res, streams, resolve }) => {
+      const filter = parseEventQuery(query, resolve);
       const contractId = query.get('contractId');
       const resumeFrom = lastEventId(req, query);
       await streams.subscribe(
         req,
         res,
-        { ...filter, ...(contractId ? { contractId: assertContractId(contractId) } : {}) },
+        { ...filter, ...(contractId ? { contractId: assertContractId(resolve(contractId)) } : {}) },
         resumeFrom,
       );
       return { body: null, handled: true };
@@ -681,10 +691,11 @@ const routes: Route[] = [
     handler: async ({ params, query, store, specs }) => {
       const id = decodeURIComponent(params[0] as string);
       const fields = parseFields(query);
+      const shape = parseEventShape(query);
       const event = await store.getEvent(id);
       if (!event) throw ApiError.notFound(`No indexed event with id "${id}".`);
-      const [annotated] = await specs.annotate([event]);
-      return { body: selectFields([annotated as object], fields)[0] };
+      const [shaped] = await shapeEvents([event], specs, shape, fields);
+      return { body: shaped };
     },
   },
   {
@@ -1000,6 +1011,7 @@ export function createApiServer(options: ApiServerOptions): Server {
   const limiter = options.rateLimit ? new TokenBucketLimiter(options.rateLimit) : undefined;
   const auth = new ApiKeyAuthenticator(options.apiKeys ?? []);
   const trustProxy = options.trustProxy ?? false;
+  const resolve = createContractResolver(options.contractLabels);
   // One per server: specs are per database, and the TTL is what lets a spec
   // the indexer fetches after startup show up without restarting the API.
   const specs = new SpecCache((contractId) => store.getContractSpec(contractId));
@@ -1179,6 +1191,7 @@ export function createApiServer(options: ApiServerOptions): Server {
       const match = route.pattern.exec(path);
       const result = await route.handler({
         params: match ? match.slice(1) : [],
+        resolve,
         query: url.searchParams,
         accept: req.headers.accept,
         store,

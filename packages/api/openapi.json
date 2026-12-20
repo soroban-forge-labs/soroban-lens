@@ -277,6 +277,12 @@
             "$ref": "#/components/parameters/Fields"
           },
           {
+            "$ref": "#/components/parameters/Decode"
+          },
+          {
+            "$ref": "#/components/parameters/Types"
+          },
+          {
             "$ref": "#/components/parameters/Format"
           },
           {
@@ -319,6 +325,9 @@
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           },
           "404": {
             "description": "No event has ever been indexed for this contract id: it may not exist, or this instance may not index it.",
@@ -390,6 +399,9 @@
           "400": {
             "$ref": "#/components/responses/BadRequest"
           },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
           "503": {
             "$ref": "#/components/responses/Unavailable"
           }
@@ -422,6 +434,9 @@
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           },
           "404": {
             "description": "No indexed events for this contract",
@@ -476,6 +491,9 @@
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           },
           "404": {
             "description": "No spec lookup has been made for this contract",
@@ -566,6 +584,9 @@
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -672,6 +693,12 @@
             "$ref": "#/components/parameters/Fields"
           },
           {
+            "$ref": "#/components/parameters/Decode"
+          },
+          {
+            "$ref": "#/components/parameters/Types"
+          },
+          {
             "$ref": "#/components/parameters/Format"
           },
           {
@@ -722,6 +749,9 @@
           "400": {
             "$ref": "#/components/responses/BadRequest"
           },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
@@ -755,6 +785,12 @@
           },
           {
             "$ref": "#/components/parameters/Fields"
+          },
+          {
+            "$ref": "#/components/parameters/Decode"
+          },
+          {
+            "$ref": "#/components/parameters/Types"
           }
         ],
         "responses": {
@@ -855,6 +891,9 @@
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -1424,7 +1463,7 @@
         "name": "contractId",
         "in": "path",
         "required": true,
-        "description": "Contract StrKey.",
+        "description": "Contract StrKey, or a label from `LENS_CONTRACT_LABELS`. A label shared by two contracts is rejected with 409.",
         "schema": {
           "$ref": "#/components/schemas/ContractIdString"
         }
@@ -1695,6 +1734,26 @@
         },
         "example": "id,ledger,topics,value"
       },
+      "Decode": {
+        "name": "decode",
+        "in": "query",
+        "required": false,
+        "description": "`false` leaves out everything decoded (`topics`, `value`, `typed` and `decodeError`) and returns only the raw XDR (`topicsXdr`, `valueXdr`) alongside the event's metadata. For clients that decode XDR themselves. The default is `true`. Cannot be combined with `types`.",
+        "schema": {
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "Types": {
+        "name": "types",
+        "in": "query",
+        "required": false,
+        "description": "`1` or `true` adds `topicsScVal` and `valueScVal`: every topic and the value as a tree in which each node carries its ScVal type, so a symbol is told from a string and a `u32` from an `i128` at any depth. Cannot be combined with `decode=false`.",
+        "schema": {
+          "type": "boolean",
+          "default": false
+        }
+      },
       "ActivityBucket": {
         "name": "bucket",
         "in": "query",
@@ -1792,7 +1851,7 @@
       "ContractIds": {
         "name": "contractIds",
         "in": "query",
-        "description": "Comma-separated contract ids to match, at most 100 (the store's `MAX_CONTRACT_IDS`). Mutually exclusive with `contractId`.",
+        "description": "Comma-separated contract ids or labels to match, at most 100 (the store's `MAX_CONTRACT_IDS`). A label shared by two contracts is rejected with 409. Mutually exclusive with `contractId`.",
         "schema": {
           "type": "string"
         },
@@ -1813,7 +1872,7 @@
       "ContractIdFilter": {
         "name": "contractId",
         "in": "query",
-        "description": "Only events from this contract. Mutually exclusive with `contractIds`.",
+        "description": "Only events from this contract, given as a contract id or a label from `LENS_CONTRACT_LABELS`. A label shared by two contracts is rejected with 409. Mutually exclusive with `contractIds`.",
         "schema": {
           "$ref": "#/components/schemas/ContractIdString"
         }
@@ -1822,6 +1881,21 @@
     "responses": {
       "BadRequest": {
         "description": "A query parameter was rejected",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          },
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        }
+      },
+      "Conflict": {
+        "description": "A contract label matches more than one contract (`ambiguous_label`). Repeat the request with a contract id.",
         "content": {
           "application/json": {
             "schema": {
@@ -1992,6 +2066,43 @@
           }
         ]
       },
+      "TypedScVal": {
+        "type": "object",
+        "description": "A decoded ScVal that keeps its type at every level. Scalars carry the same JSON-safe value as `DecodedValue`; a `vec` carries a list of nodes; a `map` carries a list of `{ key, value }` node pairs, so key types survive too. `undecodable` means the XDR could not be parsed and `value` is the raw base64.",
+        "required": [
+          "type",
+          "value"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "description": "ScVal arm, lower-cased: `symbol`, `string`, `u32`, `i128`, `address`, `vec`, `map`, ...",
+            "examples": [
+              "symbol",
+              "u32",
+              "vec"
+            ]
+          },
+          "value": {
+            "description": "A JSON-safe scalar, an array of `TypedScVal` (for `vec`), or an array of `{ key, value }` pairs of `TypedScVal` (for `map`)."
+          }
+        },
+        "examples": [
+          {
+            "type": "vec",
+            "value": [
+              {
+                "type": "symbol",
+                "value": "transfer"
+              },
+              {
+                "type": "u32",
+                "value": 5
+              }
+            ]
+          }
+        ]
+      },
       "Event": {
         "type": "object",
         "required": [
@@ -2078,6 +2189,16 @@
           },
           "typed": {
             "$ref": "#/components/schemas/TypedEvent"
+          },
+          "topicsScVal": {
+            "type": "array",
+            "description": "Only with `types=1`. Each topic as a tree that keeps the ScVal type of every nested value.",
+            "items": {
+              "$ref": "#/components/schemas/TypedScVal"
+            }
+          },
+          "valueScVal": {
+            "$ref": "#/components/schemas/TypedScVal"
           },
           "decodeError": {
             "type": "string",

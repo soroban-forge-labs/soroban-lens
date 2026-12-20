@@ -22,6 +22,18 @@ export interface RawEventInput {
   inSuccessfulContractCall: boolean;
 }
 
+/**
+ * A decoded `ScVal` that keeps its type at every level (#463). Scalars carry
+ * their JSON-safe value; a `vec` carries a list of nodes; a `map` carries a
+ * list of `{ key, value }` node pairs (never a plain object, so key types
+ * survive too).
+ */
+export interface TypedScVal {
+  /** ScVal arm, lower-cased: "symbol", "string", "u32", "i128", "vec", "map", ... */
+  type: string;
+  value: JsonValue | TypedScVal[] | { key: TypedScVal; value: TypedScVal }[];
+}
+
 /** One decoded XDR `ScVal`. */
 export interface DecodedValue {
   /** ScVal arm, lower-cased: "symbol", "i128", "address", "map", "vec", "bytes", ... */
