@@ -98,6 +98,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           }
         }
       }
@@ -129,6 +132,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           }
         }
       }
@@ -186,6 +192,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
@@ -343,6 +352,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           }
         },
         "description": "Three situations used to look identical here. They no longer do: a contract this instance has never indexed an event for is `404`; a contract that is indexed but has no events matching the filters returns `200` with an empty `events` array and `emptyReason: \"no_matching_events\"`."
@@ -392,6 +404,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           }
         }
       }
@@ -446,6 +461,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           }
         }
       }
@@ -500,6 +518,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           }
         }
       }
@@ -575,6 +596,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           }
         }
       }
@@ -730,6 +754,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           }
         }
       }
@@ -779,6 +806,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           }
         }
       }
@@ -864,6 +894,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           }
         }
       }
@@ -945,6 +978,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           }
         }
       },
@@ -1005,6 +1041,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           }
         }
       }
@@ -1314,6 +1353,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           }
         }
       }
@@ -1413,6 +1455,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           }
         }
       }
@@ -1837,6 +1882,21 @@
       },
       "NotFound": {
         "description": "No such resource",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          },
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        }
+      },
+      "GatewayTimeout": {
+        "description": "The query ran past its time limit and was cancelled. Narrow the filter (a contractId, a topic, a smaller ledger or time range) or lower the limit and try again.",
         "content": {
           "application/json": {
             "schema": {
@@ -2412,9 +2472,30 @@
           {
             "type": "object",
             "required": [
+              "store",
               "streams"
             ],
             "properties": {
+              "store": {
+                "type": "object",
+                "description": "Which storage engine and schema this deployment runs.",
+                "required": [
+                  "backend",
+                  "schemaVersion"
+                ],
+                "properties": {
+                  "backend": {
+                    "type": "string",
+                    "enum": [
+                      "sqlite",
+                      "postgres"
+                    ]
+                  },
+                  "schemaVersion": {
+                    "type": "integer"
+                  }
+                }
+              },
               "streams": {
                 "type": "array",
                 "items": {

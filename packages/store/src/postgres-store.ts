@@ -123,6 +123,7 @@ async function loadPg(): Promise<{ Pool: new (config: Record<string, unknown>) =
  * caller that already owns a pool and has migrated it.
  */
 export class PostgresEventStore implements EventStore {
+  readonly backend = 'postgres' as const;
   readonly #pool: PgPool;
   readonly #ownsPool: boolean;
   readonly #log: Logger;

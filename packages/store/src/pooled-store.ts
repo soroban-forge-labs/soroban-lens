@@ -69,6 +69,7 @@ interface Slot {
  * calling thread exactly as before.
  */
 export class PooledSqliteEventStore implements EventStore {
+  readonly backend = 'sqlite' as const;
   readonly #writer: SqliteEventStore;
   readonly #slots: Slot[] = [];
   /** Jobs waiting for a worker, oldest first. */

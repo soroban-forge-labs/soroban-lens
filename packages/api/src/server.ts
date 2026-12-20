@@ -24,7 +24,7 @@ import {
   type Logger,
   type StreamState,
 } from '@soroban-lens/store';
-import { ApiError } from './errors.js';
+import { ApiError, isQueryTimeout } from './errors.js';
 import { MIN_TOPIC_COLUMNS, eventCsvHeader, eventCsvRow, wantsCsv } from './csv.js';
 import { DEFAULT_NDJSON_MAX_ROWS, NDJSON_CONTENT_TYPE, trailerLine, wantsNdjson } from './ndjson.js';
 import { wantsProblemJson, PROBLEM_CONTENT_TYPE } from './errors.js';
@@ -106,6 +106,25 @@ export interface ApiServerOptions {
    * caller's job, on a port of its own: see `startApiMetricsServer`.
    */
   metrics?: ApiMetrics;
+  /**
+   * Log at `warn` any request that takes longer than this many milliseconds,
+   * with its route, query and request id (#457). Defaults to 1000; 0 turns it
+   * off. The live `/events/stream` is never reported, since it is meant to stay open.
+   */
+  slowRequestMs?: number;
+  /**
+   * Longest a route handler may spend before the request is answered with
+   * `504` and a problem+json body suggesting a narrower filter (#459). Off by
+   * default. A store that cancels its own long queries (Postgres
+   * `statement_timeout`) gets the same `504` whether or not this is set.
+   */
+  queryTimeoutMs?: number;
+  /**
+   * When the unversioned routes will go away (#460). Unversioned routes send
+   * `Deprecation: true` and a `Link` to their `/v1` equivalent regardless;
+   * with a date set they also send `Sunset`, in HTTP-date form.
+   */
+  sunsetDate?: Date | string;
 }
 
 /** Largest request body accepted by the POST routes. */
@@ -404,7 +423,14 @@ const routes: Route[] = [
     handler: async ({ store }) => {
       const [stats, streams] = await Promise.all([store.getStats(), store.listStreamStates()]);
       const now = Date.now();
-      return { body: { ...stats, streams: streams.map((s) => withLag(s, now)) } };
+      return {
+        body: {
+          ...stats,
+          // Which engine and schema this deployment runs, readable from outside (#458).
+          store: { backend: store.backend, schemaVersion: stats.schemaVersion },
+          streams: streams.map((s) => withLag(s, now)),
+        },
+      };
     },
   },
   {
@@ -1000,6 +1026,10 @@ export function createApiServer(options: ApiServerOptions): Server {
   const limiter = options.rateLimit ? new TokenBucketLimiter(options.rateLimit) : undefined;
   const auth = new ApiKeyAuthenticator(options.apiKeys ?? []);
   const trustProxy = options.trustProxy ?? false;
+  const slowRequestMs = options.slowRequestMs ?? DEFAULT_SLOW_REQUEST_MS;
+  const queryTimeoutMs = options.queryTimeoutMs;
+  const sunsetHeader = options.sunsetDate !== undefined ? new Date(options.sunsetDate).toUTCString() : undefined;
+  if (sunsetHeader === 'Invalid Date') throw new RangeError('sunsetDate must be a valid date.');
   // One per server: specs are per database, and the TTL is what lets a spec
   // the indexer fetches after startup show up without restarting the API.
   const specs = new SpecCache((contractId) => store.getContractSpec(contractId));
@@ -1062,6 +1092,28 @@ export function createApiServer(options: ApiServerOptions): Server {
     const requestId =
       (Array.isArray(inbound) ? inbound[0] : inbound)?.trim().slice(0, 200) || randomUUID();
     res.setHeader('X-Request-Id', requestId);
+    // One line per slow request (#457), written when the response is done so
+    // the duration and status are final. 'close' fires for aborted ones too.
+    if (slowRequestMs > 0 && !/^\/(?:v1\/)?events\/stream\/?$/.test(url.pathname)) {
+      res.once('close', () => {
+        const durationMs = Date.now() - started;
+        if (durationMs <= slowRequestMs) return;
+        log.warn(
+          'slow_request',
+          `${req.method} ${url.pathname}${url.search} took ${durationMs}ms (over ${slowRequestMs}ms)`,
+          {
+            method: req.method,
+            route: metricsRoute,
+            path: url.pathname,
+            query: url.search.replace(/^\?/, ''),
+            status: res.statusCode,
+            durationMs,
+            thresholdMs: slowRequestMs,
+            requestId,
+          },
+        );
+      });
+    }
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     if (url.pathname === '/docs') res.setHeader('Content-Security-Policy', DOCS_CSP);
@@ -1079,7 +1131,7 @@ export function createApiServer(options: ApiServerOptions): Server {
       'Content-Type, Authorization, X-API-Key, If-None-Match, Last-Event-ID',
     );
     // Without this a browser hides ETag and Retry-After from cross-origin scripts.
-    res.setHeader('Access-Control-Expose-Headers', 'ETag, Retry-After, X-Request-Id, Deprecation');
+    res.setHeader('Access-Control-Expose-Headers', 'ETag, Retry-After, X-Request-Id, Deprecation, Sunset, Link');
 
     if (req.method === 'OPTIONS') {
       res.writeHead(204).end();
@@ -1104,6 +1156,14 @@ export function createApiServer(options: ApiServerOptions): Server {
       // a 405 does too, since the path is known even when the method is not.
       const labelled = candidates.find((r) => r.method === method) ?? candidates[0];
       if (labelled) metricsRoute = routeLabel(labelled.pattern);
+
+      // The unversioned paths are on their way out (#460): say so on every
+      // response from one, errors included, and point at the /v1 equivalent.
+      if (!versioned && candidates.length > 0) {
+        res.setHeader('Deprecation', 'true');
+        if (sunsetHeader) res.setHeader('Sunset', sunsetHeader);
+        res.appendHeader('Link', `</v1${rawPath === '/' ? '' : rawPath}${url.search}>; rel="successor-version"`);
+      }
 
       // Before the 404 and the schema check, so a caller who is throttled or
       // unauthenticated learns nothing about which routes exist or what state the
@@ -1177,7 +1237,7 @@ export function createApiServer(options: ApiServerOptions): Server {
       }
 
       const match = route.pattern.exec(path);
-      const result = await route.handler({
+      const handled = route.handler({
         params: match ? match.slice(1) : [],
         query: url.searchParams,
         accept: req.headers.accept,
@@ -1191,6 +1251,7 @@ export function createApiServer(options: ApiServerOptions): Server {
         res,
         streams,
       });
+      const result = await (queryTimeoutMs ? withQueryTimeout(handled, queryTimeoutMs) : handled);
 
       if ('stream' in result) {
         await sendStream(res, result.stream, isHead, req.headers['accept-encoding']);
@@ -1249,7 +1310,9 @@ export function createApiServer(options: ApiServerOptions): Server {
       const apiError =
         error instanceof ApiError
           ? error
-          : new ApiError(500, 'internal_error', error instanceof Error ? error.message : String(error));
+          : isQueryTimeout(error)
+            ? ApiError.queryTimeout()
+            : new ApiError(500, 'internal_error', error instanceof Error ? error.message : String(error));
       if (apiError.allow) res.setHeader('Allow', apiError.allow);
       if (apiError.wwwAuthenticate) res.setHeader('WWW-Authenticate', apiError.wwwAuthenticate);
       if (apiError.retryAfterSeconds !== undefined) {
@@ -1272,6 +1335,28 @@ export function createApiServer(options: ApiServerOptions): Server {
         req.headers['accept-encoding'],
       );
     }
+  }
+}
+
+/** Default for `slowRequestMs`: a request over a second is worth a line in the log. */
+const DEFAULT_SLOW_REQUEST_MS = 1000;
+
+/**
+ * Reject with a 504 if `work` is still running after `ms` (#459). The store
+ * cannot always be told to stop — a `node:sqlite` read runs to completion —
+ * so this frees the client and the response, not the query itself.
+ */
+async function withQueryTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(ApiError.queryTimeout()), ms);
+  });
+  try {
+    return await Promise.race([work, expired]);
+  } finally {
+    clearTimeout(timer);
+    // The losing promise may reject later; that must not become unhandled.
+    work.catch(() => undefined);
   }
 }
 

@@ -127,6 +127,7 @@ const noopLogger: Logger = { debug() {}, info() {}, warn() {}, error() {} };
 const DELETE_CHUNK = 500;
 
 export class SqliteEventStore implements EventStore {
+  readonly backend = 'sqlite' as const;
   readonly #db: DatabaseSync;
   readonly #path: string;
   readonly #log: Logger;
