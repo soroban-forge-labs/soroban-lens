@@ -368,13 +368,27 @@ export class PostgresEventStore implements EventStore {
         string,
         { contractId: string; eventCount: number; firstLedger: number; lastLedger: number; lastSeenAt: string }
       >();
+
+      // #402: insert in one multi-row statement per chunk instead of one
+      // round trip per event — the bulk-insert path the issue asked for.
+      // `insertedIds` tells us which rows actually landed (vs. ON CONFLICT
+      // skips) so the per-event follow-up work below only runs for those.
+      const BULK_CHUNK = 500;
+      const insertedIds = new Set<string>();
+      for (let start = 0; start < events.length; start += BULK_CHUNK) {
+        const chunk = events.slice(start, start + BULK_CHUNK);
+        const sql = chunk.length === 1 ? INSERT_EVENT : buildBulkInsert(chunk.length);
+        const params = chunk.flatMap((e) => insertParams(e));
+        const result =
+          chunk.length === 1
+            ? await db.query(INSERT_EVENT + ' RETURNING id', params)
+            : await db.query(sql, params);
+        for (const row of result.rows) insertedIds.add(String(row['id']));
+      }
+      inserted = insertedIds.size;
+
       for (const e of events) {
-        // ON CONFLICT DO NOTHING gives idempotency on the event id, which is what
-        // makes Module 1's at-least-once delivery safe to replay.
-        const result = await db.query(INSERT_EVENT, insertParams(e));
-        const changed = result.rowCount ?? 0;
-        inserted += changed;
-        if (changed > 0) {
+        if (insertedIds.has(e.id)) {
           const delta = summaryDeltas.get(e.contractId);
           if (delta) {
             delta.eventCount++;
@@ -1312,6 +1326,49 @@ const INSERT_EVENT = `
   )
   ON CONFLICT (id) DO NOTHING
 `;
+
+const INSERT_EVENT_COLUMNS = `
+    id, contract_id, type, ledger, ledger_closed_at, closed_at_unix,
+    tx_hash, transaction_index, operation_index, in_successful_call,
+    topics_json, topics_xdr_json, topic_count, topic0, topic1, topic2, topic3,
+    topic0_type, topic1_type, topic2_type, topic3_type,
+    value_type, value_json, value_xdr, decode_error, indexed_at
+`;
+const PARAMS_PER_EVENT = 26;
+/** Params at these 1-based positions (within one event's 26) need a `::jsonb` cast — same two columns as `INSERT_EVENT`. */
+const JSONB_PARAM_OFFSETS = [11, 23];
+
+/**
+ * Build a single multi-row `INSERT ... VALUES (...), (...), ... ON CONFLICT
+ * DO NOTHING RETURNING id` statement for a whole batch (#402).
+ *
+ * Plain `COPY FROM STDIN` was considered first, but it can't express
+ * `ON CONFLICT DO NOTHING` — Module 1's at-least-once delivery relies on that
+ * for idempotent replay — and doing it safely needs either a throwaway TEMP
+ * staging table per batch or the `pg-copy-streams` package, neither of which
+ * this package currently depends on. A multi-row `VALUES` insert gets the
+ * same result COPY targets here — one round trip for the whole batch instead
+ * of one per row — without either, and keeps the conflict handling this
+ * store already relies on.
+ */
+function buildBulkInsert(count: number): string {
+  const rows: string[] = [];
+  for (let r = 0; r < count; r++) {
+    const base = r * PARAMS_PER_EVENT;
+    const placeholders: string[] = [];
+    for (let i = 1; i <= PARAMS_PER_EVENT; i++) {
+      const cast = JSONB_PARAM_OFFSETS.includes(i) ? '::jsonb' : '';
+      placeholders.push(`$${base + i}${cast}`);
+    }
+    rows.push(`(${placeholders.join(', ')})`);
+  }
+  return `
+    INSERT INTO events (${INSERT_EVENT_COLUMNS})
+    VALUES ${rows.join(',\n    ')}
+    ON CONFLICT (id) DO NOTHING
+    RETURNING id
+  `;
+}
 
 function insertParams(e: LensEvent): unknown[] {
   const closedAtUnix = Math.floor(new Date(e.ledgerClosedAt).getTime() / 1000);
