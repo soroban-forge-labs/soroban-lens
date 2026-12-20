@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 /** `soroban-lens-api` — serve the query API over an indexed database. */
 import { parseArgs } from 'node:util';
-import { PooledSqliteEventStore, SqliteEventStore, createLogger } from '@soroban-lens/store';
+import { PooledSqliteEventStore, SqliteApiKeyStore, SqliteEventStore, createLogger } from '@soroban-lens/store';
+import type { ApiKeyRecord } from '@soroban-lens/store';
+import { CidrList } from './net.js';
+import { startTracing } from './tracing.js';
 import type { EventStore } from '@soroban-lens/store';
 import { loadContractLabels } from './labels.js';
 import { createApiServer, shutdownApiServer } from './server.js';
@@ -44,7 +47,21 @@ Access control (all off unless set):
   LENS_RATE_LIMIT_BURST  Bucket size (default: LENS_RATE_LIMIT_RPS, rounded up).
   LENS_API_KEYS          Comma-separated API keys; when set, requests must send
                          X-API-Key or Authorization: Bearer <key>.
-  LENS_TRUST_PROXY       1 to read the client IP from X-Forwarded-For (behind a proxy).
+  LENS_TRUST_PROXY       1 to read the client IP from X-Forwarded-For from any peer.
+                         Prefer LENS_TRUSTED_PROXIES.
+  LENS_TRUSTED_PROXIES   Proxies allowed to set X-Forwarded-For: IPs, CIDRs or
+                         loopback/private/linklocal, comma-separated. The header
+                         is ignored from every other peer.
+  LENS_ADMIN_ALLOWLIST   Networks allowed to reach admin routes (/webhooks,
+                         /admin/*), as above. Everyone else gets 403.
+  Keys created with 'lens keys create' are stored hashed in the database and
+  picked up every 30s; LENS_API_KEYS still works alongside them.
+
+Tracing (off unless the standard OpenTelemetry variables are set):
+  OTEL_EXPORTER_OTLP_ENDPOINT    e.g. http://jaeger:4318. Turns tracing on.
+  OTEL_TRACES_EXPORTER=otlp      Also turns it on (endpoint defaults to localhost:4318).
+  OTEL_SERVICE_NAME              Default soroban-lens-api.
+  Needs: npm install @opentelemetry/api @opentelemetry/sdk-node
 
 Performance:
   LENS_READ_POOL_SIZE   Worker threads serving store reads (default 2, 0 to
@@ -107,6 +124,41 @@ const shutdownTimeoutMs = Number(
 );
 
 const rateLimit = parseRateLimit();
+
+/** A CIDR list setting, or exit naming the bad entry. */
+function envCidrs(name: string): CidrList | undefined {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === '') return undefined;
+  try {
+    return CidrList.parse(raw);
+  } catch (error) {
+    log.error('config', `${name}: ${error instanceof Error ? error.message : String(error)}`);
+    process.exit(1);
+  }
+}
+const trustedProxies = envCidrs('LENS_TRUSTED_PROXIES');
+const adminAllowlist = envCidrs('LENS_ADMIN_ALLOWLIST');
+
+/**
+ * Hashed keys from the database (#453). A database still below schema v14 has
+ * no table: that only means no stored keys yet, so it is not an error.
+ */
+let keyStore: SqliteApiKeyStore | undefined;
+try {
+  keyStore = new SqliteApiKeyStore(dbPath, { readOnly: true });
+} catch {
+  keyStore = undefined;
+}
+const loadStoredApiKeys = keyStore ? (): ApiKeyRecord[] => (keyStore as SqliteApiKeyStore).activeRecords() : undefined;
+
+let tracing: Awaited<ReturnType<typeof startTracing>>;
+try {
+  tracing = await startTracing(process.env);
+} catch (error) {
+  log.error('config', error instanceof Error ? error.message : String(error));
+  process.exit(1);
+}
+if (tracing) log.info('tracing', `OpenTelemetry tracing on (service ${process.env.OTEL_SERVICE_NAME})`);
 const apiKeys = (process.env.LENS_API_KEYS ?? '')
   .split(',')
   .map((key) => key.trim())
@@ -196,6 +248,10 @@ const server = createApiServer({
   ...(apiKeys.length > 0 ? { apiKeys } : {}),
   ...(envInt('LENS_NDJSON_MAX_ROWS') ? { ndjsonMaxRows: envInt('LENS_NDJSON_MAX_ROWS') as number } : {}),
   trustProxy: ['1', 'true'].includes((process.env.LENS_TRUST_PROXY ?? '').toLowerCase()),
+  ...(trustedProxies ? { trustedProxies } : {}),
+  ...(adminAllowlist ? { adminAllowlist } : {}),
+  ...(loadStoredApiKeys ? { loadStoredApiKeys } : {}),
+  ...(tracing ? { tracer: tracing.tracer } : {}),
   network: process.env.LENS_NETWORK ?? 'testnet',
   ...(values.cors ?? process.env.LENS_CORS_ORIGIN
     ? { corsOrigin: values.cors ?? (process.env.LENS_CORS_ORIGIN as string) }
@@ -246,9 +302,11 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     // Close the store only after the server has drained, so a request being
     // served never has the database closed out from under it.
     void shutdownApiServer(server, { timeoutMs: shutdownTimeoutMs })
-      .then(({ forced }) => {
+      .then(async ({ forced }) => {
         if (forced) log.warn('shutdown', 'timed out waiting for in-flight requests; dropped them');
         metricsServer?.close();
+        await keyStore?.close();
+        await tracing?.shutdown().catch(() => undefined);
         return store.close();
       })
       .finally(() => process.exit(0));

@@ -1,5 +1,6 @@
 import type { IncomingMessage } from 'node:http';
 import { createHash, timingSafeEqual } from 'node:crypto';
+import { apiKeyPrefix, verifyApiKeyHash, type ApiKeyRecord } from '@soroban-lens/store';
 
 const digest = (value: string): Buffer => createHash('sha256').update(value).digest();
 
@@ -42,14 +43,32 @@ const parseEntry = (raw: string): ApiKeyEntry | undefined => {
  */
 export class ApiKeyAuthenticator {
   readonly #entries: ApiKeyEntry[];
+  /** Hashed keys from the database (#453), grouped by prefix so a lookup hashes one or two candidates, not every key. */
+  #stored = new Map<string, ApiKeyRecord[]>();
 
-  constructor(keys: string[]) {
+  constructor(keys: string[], storedKeys: readonly ApiKeyRecord[] = []) {
     this.#entries = keys.map(parseEntry).filter((e): e is ApiKeyEntry => e !== undefined);
+    this.setStoredKeys(storedKeys);
+  }
+
+  /**
+   * Replace the hashed keys (from `api_keys`). Called again on a refresh, so a
+   * key created or revoked with `lens keys` takes effect without a restart.
+   */
+  setStoredKeys(records: readonly ApiKeyRecord[]): void {
+    const byPrefix = new Map<string, ApiKeyRecord[]>();
+    for (const record of records) {
+      if (record.revokedAt) continue;
+      const bucket = byPrefix.get(record.prefix);
+      if (bucket) bucket.push(record);
+      else byPrefix.set(record.prefix, [record]);
+    }
+    this.#stored = byPrefix;
   }
 
   /** Whether any key is configured. When false every request is allowed, as before auth existed. */
   get enabled(): boolean {
-    return this.#entries.length > 0;
+    return this.#entries.length > 0 || this.#stored.size > 0;
   }
 
   /** `X-API-Key: <key>` or `Authorization: Bearer <key>`. */
@@ -71,6 +90,14 @@ export class ApiKeyAuthenticator {
     let match: ApiKeyEntry | undefined;
     for (const entry of this.#entries) {
       if (timingSafeEqual(entry.digest, candidate)) match = entry;
+    }
+    if (match) return match;
+    // Stored keys: the prefix narrows to (almost always) one record, then the
+    // salted hash is compared in constant time.
+    for (const record of this.#stored.get(apiKeyPrefix(presented)) ?? []) {
+      if (verifyApiKeyHash(presented, record.salt, record.hash)) {
+        match = { name: record.name, digest: candidate, scope: record.scope };
+      }
     }
     return match;
   }

@@ -288,6 +288,101 @@ instance behaves exactly as before. `/health`, `/openapi.json` and `/docs` are
 never gated, so probes and the spec keep working. Set `LENS_CORS_ORIGIN` to
 tighten CORS. See the table below.
 
+## API keys stored hashed
+
+Keys can live in the database instead of the environment (#453). The table
+keeps a random per-key salt, the SHA-256 of salt and key, and the key's first
+12 characters (its prefix) for telling keys apart. Someone who reads the
+database learns names, scopes and prefixes, nothing that authenticates.
+
+```bash
+lens keys create dashboard --scope read   # prints lens_9fK2…, once; store it now
+lens keys list                            # name, prefix, scope, created/revoked; never the key
+lens keys revoke dashboard                # by name or prefix
+```
+
+The API reads the table read-only at startup and every 30 s, so a key created
+or revoked with `lens keys` takes effect without a restart. A lookup reads one
+prefix bucket (in memory, and `idx_api_keys_prefix` in the table), so it
+hashes one candidate rather than every key, however many keys there are.
+Generated keys carry 192 random bits, which is why a fast salted hash is
+enough and no slow password hash is needed on each request.
+
+**Migrating plain-text keys.** Schema v14 adds the table (the indexer, or
+`lens doctor --fix`, applies it). Then, with the current `LENS_API_KEYS` in the
+environment:
+
+```bash
+lens keys import      # stores every LENS_API_KEYS entry hashed; safe to re-run
+```
+
+and remove `LENS_API_KEYS` from the API's environment. Clients keep their keys.
+`LENS_API_KEYS` keeps working alongside stored keys for as long as you need it.
+
+## Admin routes: scope and allowlist
+
+Webhook management (`/webhooks…`) and anything under `/admin/` are admin
+routes. When keys are configured they need an `admin`-scoped key; a `read` key
+gets `403` (legacy bare keys are `admin`, so they keep working).
+
+`LENS_ADMIN_ALLOWLIST` (#454) also limits them by network: a comma-separated
+list of addresses, CIDRs, or the aliases `loopback`, `private` (RFC 1918 and
+`fc00::/7`) and `linklocal`.
+
+```bash
+LENS_ADMIN_ALLOWLIST=loopback,10.20.0.0/16
+```
+
+A client outside it gets `403 forbidden` before its key is looked at, and the
+refusal is logged with the address. Data routes are unaffected. Behind a
+reverse proxy the check uses the client address resolved through
+`LENS_TRUSTED_PROXIES`, so set that too, or every request appears to come from
+the proxy.
+
+## Client address behind a proxy
+
+`LENS_TRUSTED_PROXIES` (#455) lists the proxies allowed to report the client's
+address, in the same format. `X-Forwarded-For` is read only when the direct peer
+is one of them. The chain is then read right to left, past every trusted hop,
+and the first address that is not a trusted proxy is the client. A client that
+sends its own `X-Forwarded-For` only adds entries to the left, which are never
+reached. That address keys the rate limiter and the admin allowlist.
+
+`LENS_TRUST_PROXY=1` (trust the header from anyone, take its leftmost entry) still
+works for compatibility, but it lets any direct client choose its address.
+`LENS_TRUSTED_PROXIES` takes precedence when both are set. Deployment examples
+are in [deploy/README.md](../../deploy/README.md#behind-a-reverse-proxy).
+
+## Tracing (OpenTelemetry)
+
+Optional, and off by default (#456). It turns on with the standard variables:
+`OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`), or
+`OTEL_TRACES_EXPORTER=otlp`; `OTEL_SDK_DISABLED=true` keeps it off. Every other
+`OTEL_*` variable (service name, sampler, headers, protocol) works as the
+OpenTelemetry docs describe. Metrics and logs exporters default to `none`,
+because the API already serves Prometheus metrics.
+
+The packages are optional peer dependencies, installed only where you trace:
+
+```bash
+npm install @opentelemetry/api @opentelemetry/sdk-node
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 soroban-lens-api
+```
+
+Each request is a `SERVER` span named by route (`GET /contracts/{id}/events`)
+that continues an incoming `traceparent`. Each store call inside it is a
+child span `store.<method>`, which shows whether a slow request is the query or
+the handler. When tracing is off, none of this code is loaded and the store
+isn't wrapped, so it costs nothing. If tracing is configured but the packages
+are missing, the API refuses to start and says what to install.
+
+`docker-compose.tracing.yml` runs the stack with Jaeger:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.tracing.yml up --build
+# UI: http://localhost:16686, service soroban-lens-api
+```
+
 ## Why plain `node:http`
 
 Read-only GET routes and a regex table. A dependency-light stack is a stated
@@ -306,7 +401,10 @@ goal, and the key check, token bucket and event stream are each small enough
 | | `LENS_RATE_LIMIT_BURST` | `ceil(LENS_RATE_LIMIT_RPS)`. Bucket size: requests allowed back to back. |
 | | `LENS_API_KEYS` | off. Comma-separated keys; when set, data routes require one. |
 | | `LENS_NDJSON_MAX_ROWS` | `1000000`. Most events one `application/x-ndjson` response carries. |
-| | `LENS_TRUST_PROXY` | off. `1` to key the limiter on `X-Forwarded-For`; only behind a proxy that sets it. |
+| | `LENS_TRUST_PROXY` | off. `1` trusts `X-Forwarded-For` from any peer; prefer `LENS_TRUSTED_PROXIES`. |
+| | `LENS_TRUSTED_PROXIES` | off. Proxies (IPs, CIDRs, `loopback`/`private`/`linklocal`) whose `X-Forwarded-For` is read. |
+| | `LENS_ADMIN_ALLOWLIST` | off. Networks allowed to reach `/webhooks` and `/admin/*`; others get `403`. |
+| | `OTEL_EXPORTER_OTLP_ENDPOINT` | off. Turns on OpenTelemetry tracing; see above. |
 | `--shutdown-timeout` | `LENS_SHUTDOWN_TIMEOUT_MS` | `10000` |
 | | `LENS_HEADERS_TIMEOUT_MS` | `15000`. Time a client has to send the request headers. |
 | | `LENS_REQUEST_TIMEOUT_MS` | `60000`. Time a client has to send the whole request. Must be at least the headers timeout. |

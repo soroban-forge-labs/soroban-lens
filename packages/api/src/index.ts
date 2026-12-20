@@ -25,3 +25,7 @@ export type { GraphQLOptions, GraphQLRequest, GraphQLResponse, GraphQLResult, Gr
 export { WebhookManager, verifyWebhookSignature, isPrivateAddress, parseWebhookUrl } from './webhooks.js';
 export type { WebhookOptions, WebhookFilter, WebhookSubscription, RegisteredWebhook, DeadLetter } from './webhooks.js';
 console.log('test change');
+export { CidrList, normaliseIp, resolveClientIp } from './net.js';
+export type { ProxyTrust } from './net.js';
+export { otelTracer, startTracing, traceStore, tracingRequested } from './tracing.js';
+export type { LensSpan, LensTracer, SpanAttributes, Tracing } from './tracing.js';

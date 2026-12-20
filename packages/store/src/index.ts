@@ -75,6 +75,15 @@ export { runEventStoreSuite } from './testing.js';
 export type { EventStoreSuiteOptions } from './testing.js';
 
 export { MIGRATIONS, LATEST_SCHEMA_VERSION } from './schema.js';
+export {
+  SqliteApiKeyStore,
+  apiKeyPrefix,
+  generateApiKey,
+  hashApiKey,
+  verifyApiKeyHash,
+  API_KEY_PREFIX_LENGTH,
+} from './api-keys.js';
+export type { ApiKeyRecord, StoredApiKey, CreatedApiKey, ImportedApiKey, ApiKeyStoreScope } from './api-keys.js';
 export { createLogger, formatRecord, resolveLogFormat } from './logger.js';
 export type { Logger, LogLevel, LogRecord, LogFields, LogFormat, LoggerOptions } from './logger.js';
 export type { Migration } from './schema.js';
