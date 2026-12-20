@@ -112,6 +112,12 @@ export interface SqliteStoreOptions {
    * adds per-event decoding and side-table writes.
    */
   typedFieldIndex?: boolean;
+  /**
+   * `PRAGMA busy_timeout` in milliseconds — how long a connection waits for
+   * a write lock held by another connection (e.g. the indexer and the API
+   * sharing one file) before giving up with `SQLITE_BUSY`. Defaults to 5000.
+   */
+  busyTimeoutMs?: number;
 }
 
 const noopLogger: Logger = { debug() {}, info() {}, warn() {}, error() {} };
@@ -148,6 +154,7 @@ export class SqliteEventStore implements EventStore {
     this.#now = options.now ?? Date.now;
     this.#sizeTargetBytes = options.sizeTargetBytes;
     this.#typedFieldIndex = options.typedFieldIndex ?? false;
+    const busyTimeoutMs = options.busyTimeoutMs ?? 5000;
     const readOnly = options.readOnly === true && options.path !== ':memory:';
     this.#readOnly = readOnly;
     if (options.path !== ':memory:' && !readOnly) mkdirSync(dirname(options.path), { recursive: true });
@@ -161,7 +168,7 @@ export class SqliteEventStore implements EventStore {
       if (!readOnly) this.#db.exec('PRAGMA synchronous = NORMAL');
       this.#db.exec('PRAGMA foreign_keys = ON');
       // Wait rather than fail when the indexer holds the write lock.
-      this.#db.exec('PRAGMA busy_timeout = 5000');
+      this.#db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
 
       // WAL lets the API read while the indexer writes, which is the whole point
       // of running both against one file. NORMAL trades an fsync per commit for
@@ -174,7 +181,7 @@ export class SqliteEventStore implements EventStore {
       // releases file locks less eagerly than POSIX, so a reader closing a
       // statement can still briefly block a writer; a generous timeout plus the
       // retry helper below is what keeps that from surfacing as a test failure.
-      this.#db.exec('PRAGMA busy_timeout = 5000');
+      this.#db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
 
       this.#searchAvailable = options.forceDisableFts5 ? false : this.#hasFts5();
       if (options.migrateOnOpen !== false && !readOnly) this.#migrateSync();
