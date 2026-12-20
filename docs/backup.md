@@ -19,6 +19,13 @@ from the RPC, as long as they are still inside its retention window.
 it holds events only, with no cursor and no specs. Use `backup` for disaster
 recovery and `export` for moving to Postgres or another tool.
 
+`lens store export --ndjson` writes the same NDJSON format. It accepts
+`-c/--contract` and `--from-ledger/--to-ledger` filters and can write to stdout
+(`-` or no path) for piping. `lens store import <path>` (or `lens import`)
+loads an NDJSON export back into the store; each line is validated, duplicates
+are skipped (imports are idempotent), and malformed lines report the file and
+line number.
+
 ## Locally
 
 ```bash
