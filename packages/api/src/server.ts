@@ -410,7 +410,7 @@ const routes: Route[] = [
   },
   {
     method: 'GET',
-    pattern: /^\/ledgers\/(\d+)$/,
+    pattern: /^\/ledgers\/([^/]+)$/,
     handler: async ({ params, query, accept, store, specs, options }) => {
       const sequence = assertLedgerSequence(decodeURIComponent(params[0] as string));
       const summary = await store.getLedgerSummary(sequence);
