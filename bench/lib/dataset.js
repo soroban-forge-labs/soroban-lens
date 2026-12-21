@@ -86,6 +86,49 @@ function hex64(rng) {
 }
 
 /**
+ * ScVal::Bytes (discriminant 9): length-prefixed, padded to 4 bytes.
+ * Used to build large synthetic events for the `maxBatchBytes` tests.
+ */
+export function bytesXdr(length, fill = 0xab) {
+  const bytes = Buffer.alloc(length, fill);
+  const padding = (4 - (length % 4)) % 4;
+  return Buffer.concat([u32(9), u32(length), bytes, Buffer.alloc(padding)]).toString('base64');
+}
+
+/**
+ * Builds `count` synthetic events whose `value` is a large ScVal::Bytes blob,
+ * so a batch of them blows past a byte budget long before the count limit.
+ *
+ * @param {{ count: number, valueBytes: number, seed?: number, ledger?: number }} options
+ */
+export function createLargeEvents({ count, valueBytes, seed = 1, ledger = BASE_LEDGER }) {
+  const rng = mulberry32(seed);
+  const contractId = StrKey.encodeContract(randomBytes32(rng));
+  const topic = [symbolXdr('transfer'), addressXdr(0, randomBytes32(rng)), addressXdr(0, randomBytes32(rng))];
+  const value = bytesXdr(valueBytes);
+  const closedAt = new Date(BASE_TIME * 1000).toISOString().replace('.000Z', 'Z');
+
+  const events = [];
+  for (let i = 0; i < count; i++) {
+    const toid = BigInt(ledger) * 4294967296n + BigInt(i) * 4096n;
+    events.push({
+      id: `${toid.toString().padStart(19, '0')}-0000000000`,
+      type: 'contract',
+      ledger,
+      ledgerClosedAt: closedAt,
+      contractId,
+      topic,
+      value,
+      txHash: hex64(rng),
+      transactionIndex: i,
+      operationIndex: 0,
+      inSuccessfulContractCall: true,
+    });
+  }
+  return events;
+}
+
+/**
  * @param {{ events: number, seed: number }} options
  * `info` is filled in as batches are generated; it is complete once the
  * `batches()` generator has been fully consumed.
