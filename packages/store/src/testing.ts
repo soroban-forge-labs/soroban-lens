@@ -22,6 +22,7 @@ import type { EventStore } from './store.js';
 import type { ContractSpecRecord, RawEventInput } from './types.js';
 import { decodeEvent, topicKey } from './decode.js';
 import { decodeTypedFields, decoderFromRecord } from './typed-fields.js';
+import { nativeToScVal } from '@stellar/stellar-sdk';
 
 export interface EventStoreSuiteOptions {
   /** Human-readable name, used as the test suite's label. */
@@ -933,6 +934,46 @@ export function runEventStoreSuite(options: EventStoreSuiteOptions): void {
         limit: 10_000,
       });
       assert.ok(all.values.length <= 100, 'limit is capped');
+      await store.close();
+    });
+
+    test(`[${name}] i128 amounts round-trip exactly and range filters hold at the boundaries (#396, #397)`, async () => {
+      const TRANSFER = 'AAAADwAAAAh0cmFuc2Zlcg==';
+      const template = fixtureEvents.find(
+        (e) => e.contractId === typed.contractId && e.topic[0] === TRANSFER && e.value.startsWith('AAAACg'),
+      );
+      assert.ok(template, 'fixture needs an i128 SAC transfer');
+      const MAX = (1n << 127n) - 1n;
+      const MIN = -(1n << 127n);
+      const amounts = [MIN, MIN + 1n, -1n, 0n, 1n, 1n << 63n, MAX - 1n, MAX];
+      const events = amounts.map((amount, i) => ({
+        ...template,
+        id: `0099000000000000000-${String(i).padStart(10, '0')}`,
+        value: nativeToScVal(amount, { type: 'i128' }).toXDR('base64'),
+      }));
+      const store = await typed.createStore();
+      for (const spec of typed.specs) await store.saveContractSpec(spec);
+      await store.insertEvents(events);
+
+      const idsOf = async (bounds: Record<string, string>): Promise<bigint[]> => {
+        const page = await store.queryEvents({ contractId: typed.contractId, typedField: 'amount', ...bounds, limit: 100, order: 'asc' });
+        return page.events.map((e) => amounts[Number(e.id.slice(-10))]!);
+      };
+      // Round trip: the stored exact value finds exactly its event.
+      for (const amount of [MIN, MAX, 1n << 63n]) {
+        assert.deepEqual(await idsOf({ typedValue: amount.toString() }), [amount]);
+        assert.deepEqual(await idsOf({ typedGte: amount.toString(), typedLte: amount.toString() }), [amount]);
+      }
+      assert.deepEqual(await idsOf({ typedGt: (MAX - 1n).toString() }), [MAX]);
+      assert.deepEqual(await idsOf({ typedGte: (MAX - 1n).toString() }), [MAX - 1n, MAX]);
+      assert.deepEqual(await idsOf({ typedLt: (MIN + 1n).toString() }), [MIN]);
+      assert.deepEqual(await idsOf({ typedLte: (MIN + 1n).toString() }), [MIN, MIN + 1n]);
+      assert.deepEqual(await idsOf({ typedGt: '-1', typedLt: '1' }), [0n]);
+      assert.deepEqual(await idsOf({ typedGte: (1n << 63n).toString() }), [1n << 63n, MAX - 1n, MAX], 'past 64 bits');
+      assert.deepEqual(await idsOf({ typedLt: '0' }), [MIN, MIN + 1n, -1n]);
+      assert.deepEqual(await idsOf({ typedLte: ((1n << 128n) - 1n).toString() }), amounts, 'u128 max is a valid bound');
+      await assert.rejects(() => idsOf({ typedGt: (1n << 128n).toString() }), /128-bit/);
+      await assert.rejects(() => idsOf({ typedLt: (MIN - 1n).toString() }), /128-bit/);
       await store.close();
     });
 

@@ -85,6 +85,14 @@ export type {
   TypedFieldValuesQuery,
 } from './analytics.js';
 export { runEventStoreSuite } from './testing.js';
+export { copyStore, digestStore, DEFAULT_COPY_BATCH_SIZE, COPY_CHECKPOINT_PREFIX } from './copy.js';
+export type { CopyStoreOptions, CopyStoreResult, StoreDigest } from './copy.js';
+export {
+  encodeSortableDecimal,
+  decodeSortableDecimal,
+  MIN_TYPED_RANGE_INTEGER,
+  MAX_TYPED_RANGE_INTEGER,
+} from './typed-fields.js';
 export type { EventStoreSuiteOptions } from './testing.js';
 
 export { MIGRATIONS, LATEST_SCHEMA_VERSION } from './schema.js';

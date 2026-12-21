@@ -10,7 +10,8 @@
  */
 import { parseArgs } from 'node:util';
 import { access, readFile } from 'node:fs/promises';
-import { SqliteEventStore } from '@soroban-lens/store';
+import { SqliteEventStore, PostgresEventStore, copyStore } from '@soroban-lens/store';
+import type { EventStore } from '@soroban-lens/store';
 import type { ContractSpecRecord, EventQuery, RawEventInput } from '@soroban-lens/store';
 import { resolveConfig, describeConfig } from './config.js';
 import { formatReport, runDoctor } from './doctor.js';
@@ -41,6 +42,8 @@ Usage:
   lens redecode [--all]              Re-run the decoder over previously-failed rows.
   lens verify [--repair]             Check event rows, contract summaries and batch checksums.
   lens rollup rebuild                Recompute the daily (contract, topic, day) rollup table.
+  lens store copy --from sqlite:<path> --to postgres:<url> [--batch-size <n>] [--skip-verify]
+                                     Copy events, specs and cursors between stores, resumably.
   lens migrate --down --to <n>       Roll back migrations above version <n>.
   lens export <path> [filters]       Write events as NDJSON, backend-portable. Filters:
                                     -c <id>, --from-ledger/--to-ledger <n>,
@@ -164,6 +167,9 @@ async function main(argv: string[]): Promise<number> {
       force: { type: 'boolean' },
       down: { type: 'boolean' },
       to: { type: 'string' },
+      from: { type: 'string' },
+      'batch-size': { type: 'string' },
+      'skip-verify': { type: 'boolean' },
       'max-events': { type: 'string' },
       fixture: { type: 'string' },
       'before-ledger': { type: 'string' },
@@ -563,6 +569,52 @@ async function main(argv: string[]): Promise<number> {
       }
     }
 
+    case 'store': {
+      if (positionals[0] !== 'copy' || !values.from || !values.to) {
+        process.stderr.write('[lens] usage: lens store copy --from sqlite:<path> --to postgres:<url>\n');
+        return 2;
+      }
+      const batchSize = values['batch-size'] !== undefined ? Number(values['batch-size']) : undefined;
+      if (batchSize !== undefined && (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > 1000)) {
+        process.stderr.write('[lens] --batch-size must be an integer from 1 to 1000\n');
+        return 2;
+      }
+      let source: EventStore | undefined;
+      let target: EventStore | undefined;
+      try {
+        source = await openStoreUri(values.from, config.typedFieldIndex);
+        target = await openStoreUri(values.to, config.typedFieldIndex);
+        const result = await copyStore(source, target, {
+          ...(batchSize !== undefined ? { batchSize } : {}),
+          checkpointName: values.from,
+          verify: !values['skip-verify'],
+          onBatch: ({ copied, lastId }) => process.stderr.write(`[lens] copied ${copied} event(s), up to ${lastId}\n`),
+        });
+        process.stderr.write(
+          `[lens] store copy: ${result.events} event(s) read, ${result.inserted} new, ` +
+            `${result.specs} spec(s), ${result.streams} cursor(s)` +
+            (result.resumedAfter ? `, resumed after ${result.resumedAfter}` : '') +
+            '\n',
+        );
+        if (result.verification) {
+          const { source: s, target: t, matches } = result.verification;
+          process.stderr.write(
+            `[lens] verify: source ${s.count} row(s) ${s.checksum.slice(0, 12)}, ` +
+              `target ${t.count} row(s) ${t.checksum.slice(0, 12)} — ${matches ? 'match' : 'MISMATCH'}\n`,
+          );
+          if (!matches) return 1;
+        }
+        return 0;
+      } catch (error) {
+        process.stderr.write(`[lens] store copy failed: ${error instanceof Error ? error.message : String(error)}\n`);
+        process.stderr.write('[lens] it is safe to re-run the same command; it resumes from the last batch\n');
+        return 1;
+      } finally {
+        await source?.close();
+        await target?.close();
+      }
+    }
+
     case 'migrate': {
       if (!values.down) {
         process.stderr.write('error: lens migrate currently only supports --down (forward migration runs automatically on open)\n');
@@ -834,7 +886,7 @@ function generateCompletion(shell: string): string {
   local cur prev commands options
   cur="\${COMP_WORDS[COMP_CWORD]}"
   prev="\${COMP_WORDS[COMP_CWORD-1]}"
-  commands="doctor index seed stats tail prune redecode verify rollup migrate export import backup restore spec completion config"
+  commands="doctor index seed stats tail prune redecode verify rollup store migrate export import backup restore spec completion config"
   options="-c --contract -n --network -r --rpc-url -d --db --data-dir --start-ledger --page-size --page-size-min --page-size-max --reorg-depth --poll-interval --once --max-events --fixture --before-ledger --force --fix --topic --address --tx-hash --search --successful-only --from-ledger --to-ledger --from-time --to-time --json --only-missing --concurrency --end-ledger --type -h --help"
   commands="doctor index seed stats tail prune redecode verify migrate export import backup restore spec completion config"
   options="-c --contract -n --network -r --rpc-url -d --db --data-dir --start-ledger --page-size --page-size-min --page-size-max --reorg-depth --poll-interval --once --max-events --shard --fixture --before-ledger --force --fix --topic --address --tx-hash --search --successful-only --from-ledger --to-ledger --from-time --to-time --json --only-missing --concurrency --end-ledger --type -h --help"
@@ -922,3 +974,19 @@ main(process.argv.slice(2))
     process.stderr.write(`[lens] fatal: ${error instanceof Error ? error.stack : String(error)}\n`);
     process.exit(1);
   });
+
+/**
+ * `sqlite:<path>` or `postgres:<url>` (#394). A bare `postgres://` or
+ * `postgresql://` URL is accepted too, so `postgres:postgres://...` and
+ * `postgres://...` mean the same thing.
+ */
+async function openStoreUri(uri: string, typedFieldIndex: boolean | undefined): Promise<EventStore> {
+  if (uri.startsWith('sqlite:')) {
+    return new SqliteEventStore({ path: uri.slice('sqlite:'.length), typedFieldIndex: typedFieldIndex ?? false });
+  }
+  if (/^postgres(?:ql)?:\/\//.test(uri) || uri.startsWith('postgres:')) {
+    const connectionString = /^postgres(?:ql)?:\/\//.test(uri) ? uri : uri.slice('postgres:'.length);
+    return PostgresEventStore.connect({ connectionString, typedFieldIndex: typedFieldIndex ?? false });
+  }
+  throw new Error(`"${uri}" is not a store: use sqlite:<path> or postgres:<url>`);
+}

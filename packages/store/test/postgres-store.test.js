@@ -86,7 +86,7 @@ test('queryEvents filters typed values with parameterized text and numeric predi
 
   const select = pool.calls.find((call) => call.text.includes('SELECT * FROM events'));
   assert.ok(select);
-  assert.match(select.text, /id IN \(SELECT event_id FROM typed_event_fields WHERE field_name = \$1 AND text_value = \$2 AND numeric_value >= \$3::BIGINT AND numeric_value < \$4::BIGINT\)/);
+  assert.match(select.text, /id IN \(SELECT event_id FROM typed_event_fields WHERE field_name = \$1 AND text_value = \$2 AND decimal_value >= \$3::NUMERIC AND decimal_value < \$4::NUMERIC\)/);
   assert.deepEqual(select.values, ['amount', '1000', '1000', '9000', 51]);
 });
 

@@ -51,9 +51,24 @@ After an upgrade you know about, `lens spec fetch -c <id>` refreshes it now.
 ## Filtering typed fields
 
 The store indexes named typed fields by event and field name. Equality compares
-the exact rendered value; integer bounds use an integer column, never text
-ordering. Integer values outside signed 64-bit range remain available for exact
-equality but are not range-indexed.
+the exact rendered value. Integer bounds (`typedGt`, `typedGte`, `typedLt`,
+`typedLte`) compare exact decimals across the whole i128/u128 range (#396, #397),
+never floats or text order:
+
+- Postgres stores them as `NUMERIC(39, 0)`.
+- SQLite stores them as 40-character zero-padded sortable text: `1` + 39 digits
+  for v >= 0, and `0` + the nine's complement of |v| for v < 0. String order is
+  numeric order there.
+
+Both backends index `(field_name, decimal_value, event_id)`. Bounds outside
+[-2^127, 2^128 - 1] are rejected with a 400. Wider integers (i256/u256) whose
+values do not fit in 39 digits stay available for exact equality only.
+
+"Transfers over 1,000 USDC" (7 decimals) is:
+
+```text
+/events?contractId=<USDC>&typedField=amount&typedGt=10000000000
+```
 
 ```text
 /events?typedField=amount&typedGte=1000000&typedLt=5000000
