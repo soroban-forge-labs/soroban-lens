@@ -273,6 +273,248 @@ function typedIntegerParam(params: URLSearchParams, name: string): string | unde
   return value.toString();
 }
 
+/**
+ * Translate a JSON object filter into an `EventQuery`, the object form of
+ * `parseEventQuery`. Used by `POST /batch`.
+ *
+ * Values arrive already decoded from JSON, so types are checked strictly
+ * rather than parsed from strings. The same constraints apply: `typedField`
+ * requires a typed value or bound, `contractId` and `contractIds` are
+ * mutually exclusive, and `addressPosition` needs `address`.
+ */
+export function parseEventQueryObject(input: unknown): EventQuery {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+    throw ApiError.badRequest('Each batch query must be a JSON object.');
+  }
+  const obj = input as Record<string, unknown>;
+
+  const limit = obj['limit'];
+  if (limit !== undefined) {
+    if (!Number.isInteger(limit) || limit < 1 || limit > MAX_QUERY_LIMIT) {
+      throw ApiError.badRequest(`"limit" must be an integer between 1 and ${MAX_QUERY_LIMIT}.`, 'limit');
+    }
+  }
+
+  const indexedAfterRaw = obj['indexedAfter'];
+  let indexedAfter: string | undefined;
+  if (indexedAfterRaw !== undefined && indexedAfterRaw !== '') {
+    if (typeof indexedAfterRaw !== 'string') {
+      throw ApiError.badRequest(`"indexedAfter" must be an ISO-8601 timestamp.`, 'indexedAfter');
+    }
+    const t = Date.parse(indexedAfterRaw);
+    if (Number.isNaN(t)) {
+      throw ApiError.badRequest(`"indexedAfter" must be an ISO-8601 timestamp, got "${indexedAfterRaw}".`, 'indexedAfter');
+    }
+    indexedAfter = new Date(t).toISOString();
+  }
+
+  const order = obj['order'];
+  if (order !== undefined && order !== 'asc' && order !== 'desc') {
+    throw ApiError.badRequest(`"order" must be "asc" or "desc".`, 'order');
+  }
+
+  const direction = obj['direction'];
+  if (direction !== undefined && direction !== 'forward' && direction !== 'backward') {
+    throw ApiError.badRequest(`"direction" must be "forward" or "backward".`, 'direction');
+  }
+
+  const fromLedger = obj['fromLedger'];
+  const toLedger = obj['toLedger'];
+  for (const [name, value] of [['fromLedger', fromLedger], ['toLedger', toLedger]] as const) {
+    if (value !== undefined && (!Number.isInteger(value) || value < 0)) {
+      throw ApiError.badRequest(`"${name}" must be a non-negative integer.`, name);
+    }
+  }
+  if (fromLedger !== undefined && toLedger !== undefined && fromLedger > toLedger) {
+    throw ApiError.badRequest(`"fromLedger" (${fromLedger}) must not be greater than "toLedger" (${toLedger}).`, 'fromLedger');
+  }
+
+  const fromTime = obj['fromTime'];
+  const toTime = obj['toTime'];
+  for (const [name, value] of [['fromTime', fromTime], ['toTime', toTime]] as const) {
+    if (value !== undefined && (!Number.isInteger(value) || value < 0)) {
+      throw ApiError.badRequest(`"${name}" must be a non-negative integer of epoch seconds.`, name);
+    }
+  }
+  if (fromTime !== undefined && toTime !== undefined && fromTime > toTime) {
+    throw ApiError.badRequest('"fromTime" must not be after "toTime".', 'fromTime');
+  }
+
+  const txHash = obj['txHash'];
+  if (txHash !== undefined && (typeof txHash !== 'string' || !TX_HASH.test(txHash))) {
+    throw ApiError.badRequest('"txHash" must be a 64-character hex string.', 'txHash');
+  }
+
+  const address = obj['address'];
+  if (address !== undefined && typeof address !== 'string') {
+    throw ApiError.badRequest('"address" must be a string.', 'address');
+  }
+  if (address !== undefined) assertAddress(address);
+
+  const addressPosition = obj['addressPosition'];
+  if (addressPosition !== undefined && typeof addressPosition !== 'string') {
+    throw ApiError.badRequest('"addressPosition" must be a string.', 'addressPosition');
+  }
+  if (addressPosition !== undefined && !ADDRESS_POSITION.test(addressPosition)) {
+    throw ApiError.badRequest(
+      `"addressPosition" must be "topic0".."topicN" or "value", got "${addressPosition}".`,
+      'addressPosition',
+    );
+  }
+  if (addressPosition !== undefined && address === undefined) {
+    throw ApiError.badRequest('"addressPosition" needs "address".', 'addressPosition');
+  }
+
+  const search = obj['search'];
+  if (search !== undefined && typeof search !== 'string') {
+    throw ApiError.badRequest('"search" must be a string.', 'search');
+  }
+
+  const transactionIndex = obj['transactionIndex'];
+  const operationIndex = obj['operationIndex'];
+  for (const [name, value] of [['transactionIndex', transactionIndex], ['operationIndex', operationIndex]] as const) {
+    if (value !== undefined && (!Number.isInteger(value) || value < 0)) {
+      throw ApiError.badRequest(`"${name}" must not be negative, got ${value}.`, name);
+    }
+  }
+
+  const typedField = obj['typedField'];
+  const typedValue = obj['typedValue'];
+  const typedGt = obj['typedGt'];
+  const typedGte = obj['typedGte'];
+  const typedLt = obj['typedLt'];
+  const typedLte = obj['typedLte'];
+  const hasTypedConstraint = [typedValue, typedGt, typedGte, typedLt, typedLte].some(
+    (value) => value !== undefined,
+  );
+  if ((typedField === undefined) !== !hasTypedConstraint || typedField === '') {
+    throw ApiError.badRequest(
+      '"typedField" is required with at least one of "typedValue", "typedGt", "typedGte", "typedLt" or "typedLte".',
+      'typedField',
+    );
+  }
+  if (typedField !== undefined && typeof typedField !== 'string') {
+    throw ApiError.badRequest('"typedField" must be a string.', 'typedField');
+  }
+  for (const [name, value] of [['typedValue', typedValue], ['typedGt', typedGt], ['typedGte', typedGte], ['typedLt', typedLt], ['typedLte', typedLte]] as const) {
+    if (value !== undefined && typeof value !== 'string') {
+      throw ApiError.badRequest(`"${name}" must be a string.`, name);
+    }
+    if (name !== 'typedValue' && !TYPED_INTEGER.test(value as string)) {
+      throw ApiError.badRequest(`"${name}" must be an integer, got "${value}".`, name);
+    }
+    if (name !== 'typedValue') {
+      const big = BigInt(value as string);
+      if (big < MIN_TYPED_INTEGER || big > MAX_TYPED_INTEGER) {
+        throw ApiError.badRequest(`"${name}" must fit a signed 64-bit integer.`, name);
+      }
+    }
+  }
+
+  const contractIdRaw = obj['contractId'];
+  const contractIdsRaw = obj['contractIds'];
+  if (contractIdRaw !== undefined && contractIdsRaw !== undefined) {
+    throw ApiError.badRequest('Use either "contractId" or "contractIds", not both.', 'contractIds');
+  }
+  let contractId: string | undefined;
+  if (contractIdRaw !== undefined) {
+    if (typeof contractIdRaw !== 'string') throw ApiError.badRequest('"contractId" must be a string.', 'contractId');
+    contractId = assertContractId(contractIdRaw);
+  }
+  let contractIds: string[] | undefined;
+  if (contractIdsRaw !== undefined) {
+    if (!Array.isArray(contractIdsRaw) || contractIdsRaw.some((id) => typeof id !== 'string')) {
+      throw ApiError.badRequest('"contractIds" must be an array of contract id strings.', 'contractIds');
+    }
+    const ids = [...new Set(contractIdsRaw.map((id) => id.trim()).filter((id) => id !== ''))];
+    if (ids.length === 0) {
+      throw ApiError.badRequest('"contractIds" was empty.', 'contractIds');
+    }
+    if (ids.length > MAX_CONTRACT_IDS) {
+      throw ApiError.badRequest(
+        `At most ${MAX_CONTRACT_IDS} "contractIds" per request, got ${ids.length}.`,
+        'contractIds',
+      );
+    }
+    for (const id of ids) {
+      if (!CONTRACT_ID.test(id)) {
+        throw ApiError.badRequest(
+          `"${id}" is not a contract id. Expected a StrKey starting with C, 56 characters long.`,
+          'contractIds',
+        );
+      }
+    }
+    contractIds = ids;
+  }
+
+  const type = obj['type'];
+  if (type !== undefined && type !== 'contract' && type !== 'system') {
+    throw ApiError.badRequest(`"type" must be "contract" or "system".`, 'type');
+  }
+
+  const successfulOnly = obj['successfulOnly'];
+  if (successfulOnly !== undefined && typeof successfulOnly !== 'boolean') {
+    throw ApiError.badRequest('"successfulOnly" must be true or false.', 'successfulOnly');
+  }
+
+  const topics = obj['topics'];
+  if (topics !== undefined) {
+    if (!Array.isArray(topics) || topics.some((t) => t !== null && typeof t !== 'string')) {
+      throw ApiError.badRequest('"topics" must be an array of strings (null for a wildcard).', 'topics');
+    }
+  }
+
+  const topicTypes = obj['topicTypes'];
+  if (topicTypes !== undefined) {
+    if (!Array.isArray(topicTypes) || topicTypes.some((t) => t !== null && typeof t !== 'string')) {
+      throw ApiError.badRequest('"topicTypes" must be an array of strings (null for untyped).', 'topicTypes');
+    }
+    for (const t of topicTypes as (string | null)[]) {
+      if (t !== null && t !== '' && !SCVAL_TYPE.test(t)) {
+        throw ApiError.badRequest(
+          `"topicType" must be a ScVal type such as symbol, string, address, u32 or i128, got "${t}".`,
+          'topicTypes',
+        );
+      }
+    }
+  }
+
+  const cursor = obj['cursor'];
+  if (cursor !== undefined && typeof cursor !== 'string') {
+    throw ApiError.badRequest('"cursor" must be a string.', 'cursor');
+  }
+
+  const result: EventQuery = {};
+  if (limit !== undefined) result.limit = limit;
+  if (order !== undefined) result.order = order;
+  if (direction !== undefined) result.direction = direction;
+  if (fromLedger !== undefined) result.fromLedger = fromLedger;
+  if (toLedger !== undefined) result.toLedger = toLedger;
+  if (fromTime !== undefined) result.fromTime = fromTime;
+  if (toTime !== undefined) result.toTime = toTime;
+  if (txHash !== undefined) result.txHash = txHash;
+  if (contractId !== undefined) result.contractId = contractId;
+  if (contractIds !== undefined) result.contractIds = contractIds;
+  if (type !== undefined) result.type = type;
+  if (address !== undefined) result.address = address;
+  if (addressPosition !== undefined) result.addressPosition = addressPosition;
+  if (search !== undefined && search !== '') result.search = search;
+  if (transactionIndex !== undefined) result.transactionIndex = transactionIndex;
+  if (operationIndex !== undefined) result.operationIndex = operationIndex;
+  if (typedField !== undefined) result.typedField = typedField;
+  if (typedValue !== undefined) result.typedValue = typedValue;
+  if (typedGt !== undefined) result.typedGt = typedGt;
+  if (typedGte !== undefined) result.typedGte = typedGte;
+  if (typedLt !== undefined) result.typedLt = typedLt;
+  if (typedLte !== undefined) result.typedLte = typedLte;
+  if (cursor !== undefined) result.cursor = cursor;
+  if (successfulOnly !== undefined) result.successfulOnly = successfulOnly;
+  if (topics !== undefined) result.topics = topics;
+  if (topicTypes !== undefined) result.topicTypes = topicTypes;
+  if (indexedAfter !== undefined) result.indexedAfter = indexedAfter;
+  return result;
+}
+
 /** A comma-separated `contractIds` list: validated, de-duplicated and capped at MAX_CONTRACT_IDS. */
 function parseContractIds(raw: string | null): string[] | undefined {
   if (raw === null || raw === '') return undefined;
@@ -297,6 +539,9 @@ function parseContractIds(raw: string | null): string[] | undefined {
 
 /** Ceiling on a batch lookup, so one request cannot ask for unbounded work. */
 export const MAX_BATCH_IDS = 100;
+
+/** Most filter objects one `POST /batch` request may carry. */
+export const MAX_BATCH_QUERIES = 10;
 
 /**
  * Parse `?ids=a,b,c` into the list to resolve, preserving the caller's order.
