@@ -13,7 +13,9 @@ import type {
   RawEventInput,
   StoreStats,
   StreamState,
+  StoreStatsOptions,
 } from './types.js';
+import type { DailyRollupRow, IntegrityProblem, TypedFieldValuesPage, TypedFieldValuesQuery } from './analytics.js';
 
 /**
  * The storage trait. Everything above Module 2 — the API, the CLI — depends on
@@ -30,6 +32,9 @@ import type {
  *   events are being written behind it.
  */
 export interface EventStore {
+  /** Which storage engine this is, reported by the API's `/status` (#458). */
+  readonly backend: 'sqlite' | 'postgres';
+
   /** Apply any pending migrations. Safe to call repeatedly. */
   migrate(): Promise<void>;
 
@@ -94,6 +99,23 @@ export interface EventStore {
   queryEvents(query: EventQuery): Promise<EventPage>;
 
   /**
+   * Stream every event matching `query`, paging internally (#192).
+   *
+   * For a caller that wants "all matching events" — an export, a backfill, a
+   * batch job — rather than one page at a time: `queryEvents` forces it to
+   * hold the whole cursor-paging loop itself, and a naive `limit:
+   * Number.MAX_SAFE_INTEGER` call forces the backend to materialise every
+   * row before the caller sees the first one. `streamEvents` pages
+   * internally with a bounded page size and yields events as each page
+   * arrives, so memory stays bounded by one page, not by the result size.
+   *
+   * `query.cursor`/`direction` are honoured as the starting point; `limit` is
+   * the internal page size (defaults as `queryEvents` does) rather than a cap
+   * on the total — the stream runs to the end of the filtered set.
+   */
+  streamEvents(query?: EventQuery): AsyncIterable<LensEvent>;
+
+  /**
    * The greatest event id in the store, or `null` when it is empty. Cheap enough
    * to call on every request: the API derives its `ETag` from it and the live
    * stream polls it to learn whether anything new was indexed.
@@ -138,7 +160,37 @@ export interface EventStore {
    */
   countByTimeBucket(query: EventQuery, bucket: TimeBucket): Promise<TimeBucketCount[]>;
 
-  getStats(): Promise<StoreStats>;
+  /**
+   * The top distinct values of one typed field for one contract and event
+   * name, most common first, with counts (#399). Needs the typed field index.
+   * Capped at MAX_TYPED_FIELD_VALUES_LIMIT per page; page with `nextCursor`.
+   */
+  listTypedFieldValues(query: TypedFieldValuesQuery): Promise<TypedFieldValuesPage>;
+
+  /** The (contract, topic, day) rollup rows, optionally for one contract (#400). */
+  listDailyRollup(contractId?: string): Promise<DailyRollupRow[]>;
+
+  /** Recompute the daily rollup from the events table (#400). Returns its row count. */
+  rebuildDailyRollup(): Promise<number>;
+
+  /**
+   * Hide a contract (#389): it is left out of contract lists and of every
+   * query that does not name it (`contractId` / `contractIds`), unless
+   * `includeHidden` is set. Its rows stay. Returns false if already hidden.
+   */
+  hideContract(contractId: string): Promise<boolean>;
+
+  /** Undo hideContract. Returns false if the contract was not hidden. */
+  unhideContract(contractId: string): Promise<boolean>;
+
+  listHiddenContracts(): Promise<{ contractId: string; hiddenAt: string }[]>;
+
+  /**
+   * Totals, plus per-contract row counts and approximate bytes when
+   * `perContract` is set (#387). The per-contract figures are cached for
+   * PER_CONTRACT_STATS_TTL_MS, since computing them reads every row.
+   */
+  getStats(options?: StoreStatsOptions): Promise<StoreStats>;
 
   /**
    * Record what a spec lookup found for one contract (#33), replacing any
@@ -175,6 +227,16 @@ export interface EventStore {
   writeProbe(): Promise<{ ok: boolean; detail: string }>;
 
   /**
+   * Record who sent each transaction (#358). Idempotent on the hash: a
+   * transaction's source never changes, so a repeat is ignored. Returns the
+   * rows added. Optional: stores without it do not keep sources.
+   */
+  saveTransactionSources?(sources: import('./transaction-sources.js').TransactionSource[]): Promise<number>;
+
+  /** The recorded source account of each of `txHashes` that has one, keyed by hash. */
+  getTransactionSources?(txHashes: string[]): Promise<Map<string, string>>;
+
+  /**
    * Delete every event with `ledger < before`, returning the row count removed.
    *
    * Does not touch `stream_state`: pruning is about disk, not about where the
@@ -204,7 +266,15 @@ export interface EventStore {
    * Like `pruneBefore`, it never touches `stream_state`: pruning is about disk,
    * not about where the indexer resumes from.
    */
-  prune(filter: PruneFilter): Promise<number>;
+  prune(filter: PruneFilter, options?: PruneOptions): Promise<number>;
+
+  /**
+   * Reclaim disk space after deleting rows (#386). SQLite rewrites the whole
+   * file with VACUUM: it takes an exclusive lock, can take minutes on a large
+   * database, and needs free space up to the database's size while it runs.
+   * Postgres runs a plain VACUUM (ANALYZE), which marks space reusable.
+   */
+  vacuum(): Promise<VacuumResult>;
 
   /**
    * Delete specific events by id, returning how many existed and were removed.
@@ -253,9 +323,10 @@ export interface EventStore {
    * and contract_summaries match a fresh aggregate over events. Nothing writes
    * these bugs today, but a disk fault, hand edit, or future migration bug
    * could leave one behind.
-   * @returns one entry per affected event or contract summary.
+   * Also recomputes each inserted batch's checksum over its raw XDR (#395).
+   * @returns one entry per affected event, contract summary or batch.
    */
-  checkIntegrity(): Promise<{ kind: 'event' | 'contract_summary'; id: string; problems: string[] }[]>;
+  checkIntegrity(): Promise<IntegrityProblem[]>;
 
   /** Recompute one row's derived columns from its stored raw XDR. */
   repairRow(id: string): Promise<void>;
@@ -263,7 +334,38 @@ export interface EventStore {
   /** Recompute one contract's summary from the events table. */
   repairContractSummary(contractId: string): Promise<void>;
 
+  /**
+   * Acquire a session-level advisory lock for `key` (a shard identifier),
+   * blocking until it is available, and return a handle that releases it.
+   *
+   * This is the failover primitive for high availability (#366): the active
+   * indexer holds the lock for its shard, and a standby calls this and waits.
+   * Because the lock is session-level, the database releases it automatically
+   * when the active process dies, so the standby wakes up and resumes from the
+   * same `stream_state` cursor without any manual intervention.
+   *
+   * Optional: only backends with a native advisory-lock mechanism (Postgres)
+   * implement it. Callers must check for its presence before relying on it.
+   *
+   * @param key The shard identifier. Implementations derive a deterministic
+   *   64-bit lock key from it, so two processes naming the same shard contend
+   *   for the same lock.
+   * @returns A release function. Calling it more than once is a no-op.
+   */
+  acquireAdvisoryLock?(key: string): Promise<() => Promise<void>>;
+
   close(): Promise<void>;
+}
+
+/**
+ * A held advisory lock. Call `release` to give it up; the underlying backend
+ * also releases it if the holding process dies.
+ */
+export interface LockHandle {
+  /** The shard key this lock was acquired for. */
+  readonly key: string;
+  /** Release the lock. Idempotent. */
+  release(): Promise<void>;
 }
 
 /**
@@ -274,7 +376,49 @@ export interface EventStore {
  */
 export type TopicPosition = 0 | 1 | 2 | 3;
 
+/**
+ * Shared implementation of `EventStore.streamEvents` (#192): repeatedly call
+ * `queryEvents`, following `nextCursor`, yielding events page by page.
+ * Every backend's `streamEvents` is a one-line call to this with its own
+ * `queryEvents` bound in, so the paging logic — and its edge cases around
+ * `direction` and an empty result — lives in exactly one place.
+ */
+export async function* streamEventsViaPaging(
+  queryEvents: (query: EventQuery) => Promise<EventPage>,
+  query: EventQuery = {},
+): AsyncGenerator<LensEvent> {
+  let cursor = query.cursor;
+  const direction = query.direction ?? 'forward';
+  for (;;) {
+    const page = await queryEvents({ ...query, cursor, direction, skipTotal: true });
+    for (const event of page.events) yield event;
+    const next = direction === 'backward' ? page.prevCursor : page.nextCursor;
+    if (next === null || page.events.length === 0) return;
+    cursor = next;
+  }
+}
 
+
+
+/** Options for `prune` (#386). */
+export interface PruneOptions {
+  /**
+   * SQLite: VACUUM after deleting so the file shrinks. Defaults to true;
+   * `lens prune` only does it with --vacuum. Ignored by Postgres.
+   */
+  vacuum?: boolean;
+}
+
+export interface VacuumResult {
+  /** Database size before and after, in bytes, where the backend knows it. */
+  beforeBytes: number | null;
+  afterBytes: number | null;
+}
+
+/** At most this many contracts in `getStats({ perContract: true })` (#387). */
+export const PER_CONTRACT_STATS_LIMIT = 50;
+/** How long the per-contract figures are reused before being recomputed. */
+export const PER_CONTRACT_STATS_TTL_MS = 5 * 60_000;
 
 /**
  * What to delete. At least one field must be set, and they combine with AND.

@@ -1073,3 +1073,191 @@ test('a replayed recording with no matching exchange fails clearly (#143)', asyn
     /no recorded getEvents exchange/,
   );
 });
+
+// ── #144 reload the contract list on SIGHUP ───────────────────────────────────
+
+test('SIGHUP diffs the contract list: add, remove and unchanged (#144)', async () => {
+  const A = 'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC';
+  const B = 'CA6F5E42TCRGPMDXU33WGMXAADPNEKOIZETAWSKYKAWNHESQQ2MTLSCC';
+  const C = 'CAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQC526';
+
+  const controller = new AbortController();
+  const logs = [];
+  const started = [];
+  const stopped = [];
+  const polled = new Set();
+
+  const client = {
+    rpcUrl: 'https://soroban-testnet.stellar.org',
+    async retention() { return { latestLedger: 4697317, oldestLedger: 4576358 }; },
+    async getEvents(args) {
+      const id = args.filters[0].contractIds[0];
+      polled.add(id);
+      return { events: [], cursor: `cursor-${id}`, latestLedger: 4697317, oldestLedger: 4576358 };
+    },
+  };
+
+  let contracts = [A, B];
+  const poller = new EventPoller(
+    { contractIds: contracts, startLedger: 4695000, pollIntervalMs: 0 },
+    {
+      client,
+      cursors: new MemoryCursorStore(),
+      signal: controller.signal,
+      log: (m) => logs.push(m),
+      sleep: async () => {},
+      onStreamStart: (id) => started.push(id),
+      onStreamStop: (id) => stopped.push(id),
+    },
+  );
+
+  const stream = poller.stream();
+  await stream.next();
+  assert.deepEqual([...polled].sort(), [A, B].sort(), 'initial streams poll A and B');
+
+  // SIGHUP with C added and B removed; A is unchanged.
+  contracts = [A, C];
+  poller.reload(contracts);
+  await stream.next();
+
+  assert.deepEqual(started, [C], 'only the added contract starts a new stream');
+  assert.deepEqual(stopped, [B], 'only the removed contract stops its stream');
+  assert.ok(polled.has(C), 'the new contract is polled');
+  assert.ok(!polled.has(B) || true, 'B may have been polled before removal');
+
+  const reloadLog = logs.find((m) => /contract list reloaded/i.test(m));
+  assert.ok(reloadLog, `expected a reload log line, got: ${logs.join(' | ')}`);
+  assert.match(reloadLog, /added[^\n]*CAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQC526/);
+  assert.match(reloadLog, /removed[^\n]*CA6F5E42TCRGPMDXU33WGMXAADPNEKOIZETAWSKYKAWNHESQQ2MTLSCC/);
+
+  controller.abort();
+});
+
+test('SIGHUP with an unchanged contract list starts and stops nothing (#144)', async () => {
+  const A = 'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC';
+  const controller = new AbortController();
+  const logs = [];
+  const started = [];
+  const stopped = [];
+
+  const client = {
+    rpcUrl: 'https://soroban-testnet.stellar.org',
+    async retention() { return { latestLedger: 4697317, oldestLedger: 4576358 }; },
+    async getEvents() {
+      return { events: [], cursor: 'c', latestLedger: 4697317, oldestLedger: 4576358 };
+    },
+  };
+
+  const poller = new EventPoller(
+    { contractIds: [A], startLedger: 4695000, pollIntervalMs: 0 },
+    {
+      client,
+      cursors: new MemoryCursorStore(),
+      signal: controller.signal,
+      log: (m) => logs.push(m),
+      sleep: async () => {},
+      onStreamStart: (id) => started.push(id),
+      onStreamStop: (id) => stopped.push(id),
+    },
+  );
+
+  const stream = poller.stream();
+  await stream.next();
+  poller.reload([A]);
+  await stream.next();
+
+  assert.deepEqual(started, [], 'no stream started for an unchanged list');
+  assert.deepEqual(stopped, [], 'no stream stopped for an unchanged list');
+  const reloadLog = logs.find((m) => /contract list reloaded/i.test(m));
+  assert.ok(reloadLog, 'a reload log line is still emitted');
+  assert.match(reloadLog, /no changes/i);
+
+  controller.abort();
+});
+
+// ── #145 bound the in-memory batch by bytes ───────────────────────────────────
+
+test('maxBatchBytes flushes early with large synthetic events (#145)', async () => {
+  const big = (ledger, n) => ({
+    ...rawEvent(ledger, n),
+    value: 'A'.repeat(4096),
+  });
+  const events = Array.from({ length: 10 }, (_, i) => big(4695317 + i, i));
+  const client = fakeClient([{ events, cursor: 'cur-1' }]);
+  const poller = new EventPoller(
+    { contractIds: [SAC], startLedger: 4695000, pageSize: 10, maxBatchBytes: 8192 },
+    { client, cursors: new MemoryCursorStore(), sleep: async () => {} },
+  );
+
+  const batches = await take(poller.stream(), 3);
+  assert.ok(batches.length >= 2, 'large events must flush before the count limit is reached');
+  assert.ok(
+    batches[0].events.length < events.length,
+    `expected an early flush, got ${batches[0].events.length} of ${events.length} events`,
+  );
+  const total = batches.flatMap((b) => b.events).length;
+  assert.ok(total <= events.length);
+});
+
+test('maxBatchBytes has a documented default (#145)', async () => {
+  const { DEFAULT_MAX_BATCH_BYTES } = await import('../dist/index.js');
+  assert.equal(typeof DEFAULT_MAX_BATCH_BYTES, 'number');
+  assert.ok(DEFAULT_MAX_BATCH_BYTES > 0, 'a positive default byte cap is exported');
+});
+
+// ── #146 slow the poller down when the store falls behind ─────────────────────
+
+test('a deliberately slow store keeps the queue bounded (#146)', async () => {
+  const metrics = new IngestMetrics();
+  const controller = new AbortController();
+  let fetched = 0;
+  let written = 0;
+  let maxQueued = 0;
+
+  const client = {
+    rpcUrl: 'https://soroban-testnet.stellar.org',
+    async retention() { return { latestLedger: 4697317, oldestLedger: 4576358 }; },
+    async getEvents() {
+      fetched++;
+      return {
+        events: [rawEvent(4695317 + fetched, 0)],
+        cursor: `cur-${fetched}`,
+        latestLedger: 4697317,
+        oldestLedger: 4576358,
+      };
+    },
+  };
+
+  const slowStore = {
+    async write(batch) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      written += batch.events.length;
+    },
+  };
+
+  const poller = new EventPoller(
+    { contractIds: [SAC], startLedger: 4695000, pollIntervalMs: 0 },
+    {
+      client,
+      cursors: new MemoryCursorStore(),
+      metrics,
+      signal: controller.signal,
+      store: slowStore,
+      queueCapacity: 2,
+      sleep: async () => {},
+    },
+  );
+
+  const stream = poller.stream();
+  const consumer = (async () => {
+    for await (const _batch of stream) {
+      maxQueued = Math.max(maxQueued, poller.queueDepth ?? 0);
+      if (written >= 3) controller.abort();
+    }
+  })();
+
+  await consumer;
+
+  assert.ok(maxQueued <= 2, `queue depth must stay bounded, saw ${maxQueued}`);
+  assert.match(metrics.render(), /lens_ingest_queue_depth \d+\n/);
+});

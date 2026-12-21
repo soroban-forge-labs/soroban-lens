@@ -3,13 +3,13 @@ import {
   startMetricsServer, closeMetricsServer, parseMetricsPort,
 } from '@soroban-lens/ingest';
 import { createHash } from 'node:crypto';
-import { existsSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { CursorStore, CursorState, ReorgDiff, ReorgStore, StoredEventRef } from '@soroban-lens/ingest';
 import { SqliteEventStore, MAX_QUERY_LIMIT } from '@soroban-lens/store';
 import type { EventStore } from '@soroban-lens/store';
-import type { LensConfig } from './config.js';
+import type { LensConfig, RetentionPolicy } from './config.js';
 import { SpecFetcher, rpcSpecSource } from './specs.js';
 import { parseLogLevel, parseMaxRequestsPerSecond } from '@soroban-lens/ingest';
 
@@ -106,12 +106,184 @@ export interface IndexerOptions {
   maxEvents?: number;
   /** Stop as soon as the stream reaches the network tip. */
   stopWhenCaughtUp?: boolean;
+  /**
+   * Re-reads RPC URLs and headers from config/environment. Called on SIGHUP so
+   * rotated provider keys take effect without a restart (#368).
+   */
+  reloadRpc?: () => { rpcUrls: string[]; rpcHeaders: Record<string, string> };
+}
+
+/**
+ * Stable hash of a contract id, used to assign streams to shards (#365).
+ * FNV-1a 32-bit: deterministic across processes and platforms, unlike
+ * `String.prototype.hashCode` or object iteration order.
+ */
+export function stableHash(value: string): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < value.length; i++) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash >>> 0;
+}
+
+/** True when `contractId` belongs to shard `index` of `total` (#365). */
+export function isInShard(contractId: string, index: number, total: number): boolean {
+  return stableHash(contractId) % total === index;
+}
+
+/**
+ * Filters a contract list down to one shard. Every contract lands in exactly
+ * one shard, so running M processes covers the full set with no overlap.
+ */
+export function shardContracts(contractIds: string[], index: number, total: number): string[] {
+  return contractIds.filter((id) => isInShard(id, index, total));
+}
+
+/**
+ * Path of the exclusive lock file guarding a SQLite database (#367).
+ */
+export function sqliteLockPath(dbPath: string): string {
+  return `${dbPath}.lock`;
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM means the process exists but belongs to another user.
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/**
+ * Takes an exclusive lock file next to the SQLite database (#367). Throws with
+ * a clear message when another live indexer holds it; a lock left behind by a
+ * dead process is cleaned up and taken over.
+ */
+export function acquireSqliteLock(dbPath: string): () => void {
+  const lockPath = sqliteLockPath(dbPath);
+  const payload = JSON.stringify({ pid: process.pid, at: new Date().toISOString() });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      writeFileSync(lockPath, payload, { flag: 'wx' });
+      return () => {
+        try {
+          unlinkSync(lockPath);
+        } catch {
+          // Already gone; nothing to clean up.
+        }
+      };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      let holderPid = NaN;
+      try {
+        holderPid = Number(JSON.parse(readFileSync(lockPath, 'utf8')).pid);
+      } catch {
+        // Unreadable or half-written lock: treat as stale.
+      }
+      if (isProcessAlive(holderPid)) {
+        throw new Error(
+          `another indexer (pid ${holderPid}) is already using ${dbPath} ` +
+            `(lock file ${lockPath}). Stop it first, or use a different --db path.`,
+        );
+      }
+      // Stale lock from a dead process: remove it and retry once.
+      try {
+        unlinkSync(lockPath);
+      } catch {
+        // Someone else cleaned it up first; the retry will tell us.
+      }
+    }
+  }
+  throw new Error(`could not acquire lock file ${lockPath} for ${dbPath}`);
+}
+
+/**
+ * Advisory lock key for a shard on Postgres (#366). Derived from the shard
+ * index so every process agrees on the key without coordination.
+ */
+export function advisoryLockKey(shardIndex: number | undefined): number {
+  const seed = shardIndex === undefined ? 'lens-indexer' : `lens-indexer-shard-${shardIndex}`;
+  // Postgres advisory locks take a signed 32-bit int; keep the hash in range.
+  return stableHash(seed) & 0x7fffffff;
 }
 
 export interface IndexerResult {
   inserted: number;
   seen: number;
   lastLedger: number;
+}
+
+export interface AppliedRetentionPolicy {
+  contractId: string | undefined;
+  policy: RetentionPolicy;
+  removed: number;
+}
+
+/**
+ * Apply retention policies. Per-contract policies override the global policy for
+ * that contract; the global policy (when present) is applied to the rest of the
+ * store. Returns the per-policy removal counts.
+ */
+export async function applyRetentionPolicies(
+  store: EventStore,
+  policies: Array<{ id?: string; contractId?: string; retention?: RetentionPolicy }>,
+  global?: RetentionPolicy,
+): Promise<AppliedRetentionPolicy[]> {
+  const results: AppliedRetentionPolicy[] = [];
+  const seen = new Set<string>();
+  const idOf = (e: { id?: string; contractId?: string }) => e.contractId ?? e.id ?? '';
+
+  for (const entry of policies) {
+    const contractId = idOf(entry);
+    if (!contractId || !entry.retention) continue;
+    const policy = entry.retention;
+    if (policy.olderThanDays === undefined && policy.beforeLedger === undefined) continue;
+    seen.add(contractId);
+    const removed = await store.prune({
+      contractId,
+      ...(policy.beforeLedger !== undefined ? { beforeLedger: policy.beforeLedger } : {}),
+      ...(policy.olderThanDays !== undefined ? { olderThanDays: policy.olderThanDays } : {}),
+    });
+    results.push({ contractId, policy, removed });
+  }
+
+  if (global && (global.olderThanDays !== undefined || global.beforeLedger !== undefined)) {
+    if (seen.size === 0 && policies.length === 0) {
+      // No configured contracts / no overrides: apply globally.
+      const removed = await store.prune({
+        ...(global.beforeLedger !== undefined ? { beforeLedger: global.beforeLedger } : {}),
+        ...(global.olderThanDays !== undefined ? { olderThanDays: global.olderThanDays } : {}),
+      });
+      results.push({ contractId: undefined, policy: global, removed });
+    } else {
+      // Apply global policy to configured contracts that don't have an override.
+      for (const entry of policies) {
+        const contractId = idOf(entry);
+        if (!contractId || seen.has(contractId)) continue;
+        const removed = await store.prune({
+          contractId,
+          ...(global.beforeLedger !== undefined ? { beforeLedger: global.beforeLedger } : {}),
+          ...(global.olderThanDays !== undefined ? { olderThanDays: global.olderThanDays } : {}),
+        });
+        results.push({ contractId, policy: global, removed });
+      }
+      // If there are no configured contract entries at all but overrides existed
+      // (unlikely), fall back to global prune for the rest.
+      if (policies.length === 0) {
+        const removed = await store.prune({
+          ...(global.beforeLedger !== undefined ? { beforeLedger: global.beforeLedger } : {}),
+          ...(global.olderThanDays !== undefined ? { olderThanDays: global.olderThanDays } : {}),
+        });
+        results.push({ contractId: undefined, policy: global, removed });
+      }
+    }
+  }
+
+  return results;
 }
 
 /**
@@ -152,6 +324,8 @@ export function writeHeartbeat(streamKey: string, ledger: number, latestLedger: 
     // A heartbeat that cannot be written must never stop indexing.
   }
 }
+
+import { pageRetryFromEnv, pageStoreFromEnv } from './page-store.js';
 
 /**
  * Prunes oldest ledgers in chunks until the database (+ WAL) fits under
@@ -201,17 +375,41 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
   const debug = parseLogLevel(process.env.LENS_LOG_LEVEL) === 'debug' ? (m: string) => log(`debug ${m}`) : undefined;
 
   const store = new SqliteEventStore({ path: config.dbPath, typedFieldIndex: config.typedFieldIndex });
-  const client = new FailoverRpcClient({
-    metrics,
-    rpcUrls: config.rpcUrls,
-    ...(maxRequestsPerSecond !== undefined ? { maxRequestsPerSecond } : {}),
-    ...(Object.keys(config.rpcHeaders).length > 0 ? { headers: config.rpcHeaders } : {}),
-    retry: {
-      ...config.retry,
-      onRetry: (attempt, delay, error) =>
-        log(`rpc retry ${attempt} in ${delay}ms: ${error instanceof Error ? error.message : String(error)}`),
-    },
-  });
+
+  // Single-instance guard for SQLite (#367): two indexers on one file would
+  // interleave cursors and hit busy errors. Postgres uses advisory locks (#366).
+  const isPostgres = config.dbPath.startsWith('postgres://') || config.dbPath.startsWith('postgresql://');
+  let releaseSqliteLock: (() => void) | undefined;
+  let releaseAdvisoryLock: (() => Promise<void>) | undefined;
+  if (!isPostgres) {
+    releaseSqliteLock = acquireSqliteLock(config.dbPath);
+  }
+
+  const buildClient = (rpcUrls: string[], rpcHeaders: Record<string, string>): FailoverRpcClient =>
+    new FailoverRpcClient({
+      metrics,
+      rpcUrls,
+      ...(maxRequestsPerSecond !== undefined ? { maxRequestsPerSecond } : {}),
+      ...(Object.keys(rpcHeaders).length > 0 ? { headers: rpcHeaders } : {}),
+      ...(config.rpc.caFile ? { caFile: config.rpc.caFile } : {}),
+      ...(config.rpc.requestTimeoutMs !== undefined ? { requestTimeoutMs: config.rpc.requestTimeoutMs } : {}),
+      retry: {
+        ...config.retry,
+        onRetry: (attempt, delay, error) =>
+          log(`rpc retry ${attempt} in ${delay}ms: ${error instanceof Error ? error.message : String(error)}`),
+      },
+    });
+
+  let client = buildClient(config.rpcUrls, config.rpcHeaders);
+
+  // Sharding (#365): each process takes the contracts whose stable hash mod M
+  // equals N, so M processes cover every stream exactly once.
+  let contractIds = config.contractIds;
+  if (config.shard) {
+    const { index, count: total } = config.shard;
+    contractIds = shardContracts(config.contractIds, index, total);
+    log(`shard ${index}/${total}: ${contractIds.length} of ${config.contractIds.length} contract(s) assigned`);
+  }
 
   // No cursorKey override: the poller keys each contract's saved position to
   // that contract plus the shared filters, so adding a contract does not
@@ -219,7 +417,7 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
   // the key earlier versions produced (#127).
   const poller = new EventPoller(
     {
-      contractIds: config.contractIds,
+      contractIds,
       pageSize: config.pageSize,
       pollIntervalMs: config.pollIntervalMs,
       maxPollIntervalMs: config.maxPollIntervalMs,
@@ -232,15 +430,26 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
       ...(config.endLedger !== undefined ? { endLedger: config.endLedger } : {}),
       ...(config.topics && config.topics.length > 0 ? { topics: config.topics } : {}),
       ...(config.eventType !== undefined ? { eventType: config.eventType } : {}),
+      ...(config.summaryIntervalMs !== undefined ? { summaryIntervalMs: config.summaryIntervalMs } : {}),
     },
     {
-      client,
+      // Each page is stored here, before its cursor moves; a failed write is
+      // retried from the same cursor rather than ending the run (#364).
+      processPage: (batch) => pages.handle(batch),
+      pageRetry: pageRetryFromEnv(),
+      // A getter so a SIGHUP credential reload (#368) swaps the client between
+      // pages without interrupting a request already in flight.
+      get client() {
+        return client;
+      },
       metrics,
       cursors: new StoreBackedCursors(store),
-      reorgStore: new StoreBackedReorgs(store, config.contractIds),
+      reorgStore: new StoreBackedReorgs(store, contractIds),
       ...(debug ? { debug } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
       log,
+      // Periodic per-stream summary lines at info level (#380).
+      info: log,
       // Written on every completed poll, even when the page yielded no events,
       // so a quiet contract at the tip does not look unhealthy (#207).
       onPoll: (progress) => writeHeartbeat(progress.cursorKey, progress.ledger, progress.latestLedger),
@@ -250,7 +459,30 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
   const specs = config.fetchSpecs
     ? new SpecFetcher(store, rpcSpecSource(config.network.rpcUrl, config.rpcHeaders), { log })
     : undefined;
-  specs?.enqueue(config.contractIds);
+  const pages = pageStoreFromEnv({
+    store,
+    rpcUrl: config.rpcUrls[0] ?? config.network.rpcUrl,
+    headers: config.rpcHeaders,
+    retry: config.retry,
+    metrics,
+    log,
+  });
+  specs?.enqueue(contractIds);
+
+  // SIGHUP reloads RPC credentials (#368): re-read URLs and headers, build a
+  // fresh client, and swap it in. The poller picks it up on its next page.
+  const onSighup = (): void => {
+    try {
+      const reloaded = options.reloadRpc
+        ? options.reloadRpc()
+        : { rpcUrls: config.rpcUrls, rpcHeaders: config.rpcHeaders };
+      client = buildClient(reloaded.rpcUrls, reloaded.rpcHeaders);
+      log(`SIGHUP: reloaded RPC credentials (${reloaded.rpcUrls.length} url(s))`);
+    } catch (error) {
+      log(`SIGHUP: reload failed, keeping previous credentials: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+  process.on('SIGHUP', onSighup);
 
   let inserted = 0;
   let seen = 0;
@@ -260,6 +492,23 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
   let sizePruning = false;
 
   try {
+    // Postgres failover (#366): hold a session-level advisory lock for this
+    // shard. A standby blocks here until the active process dies, then takes
+    // over from the cursor persisted in the database.
+    if (isPostgres) {
+      const key = advisoryLockKey(config.shard?.index);
+      const lockStore = store as unknown as {
+        acquireAdvisoryLock?: (key: number) => Promise<() => Promise<void>>;
+      };
+      if (typeof lockStore.acquireAdvisoryLock === 'function') {
+        log(`waiting for advisory lock ${key}${config.shard ? ` (shard ${config.shard.index}/${config.shard.count})` : ''}`);
+        releaseAdvisoryLock = await lockStore.acquireAdvisoryLock(key);
+        log(`acquired advisory lock ${key}`);
+      } else {
+        log('WARNING: store does not support advisory locks; failover is disabled');
+      }
+    }
+
     if (metricsPort !== undefined) {
       metricsServer = await startMetricsServer(
         metrics,
@@ -271,7 +520,8 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
     }
     log(
       `indexing ${config.network.name} (${config.network.rpcUrl}) tinto ${config.dbPath}; ` +
-        `${config.contractIds.length || 'all'} contract(s), stream "${poller.cursorKey}"`,
+        `${contractIds.length || 'all'} contract(s), stream "${poller.cursorKey}"` +
+        (config.shard ? `, shard ${config.shard.index}/${config.shard.count}` : ''),
     );
 
     if (config.archiveUrl && config.startLedger !== undefined) {
@@ -280,7 +530,7 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
       const archiveEnd = Math.min(config.startLedger < retention.oldestLedger ? retention.oldestLedger - 1 : 0, retention.latestLedger);
       if (archiveEnd >= config.startLedger) {
         log(`backfilling ledgers ${config.startLedger}..${archiveEnd} from archive ${config.archiveUrl}`);
-        const archived = await archive.getEvents({ startLedger: config.startLedger, endLedger: archiveEnd, filters: buildFilters(config.contractIds), limit: 10000 });
+        const archived = await archive.getEvents({ startLedger: config.startLedger, endLedger: archiveEnd, filters: buildFilters(contractIds), limit: 10000 });
         const added = await store.insertEvents(archived.events);
         log(`archive backfill: +${added} new of ${archived.events.length} events through ledger ${archiveEnd}`);
       }
@@ -311,6 +561,15 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
         sizePruning = true;
         try {
           await pruneToSize(store, config.dbPath, target, { log });
+          // After size pruning, apply time/ledger retention policies (per-contract overrides global).
+          if (config.retention || config.contracts.some((c) => c.retention)) {
+            const results = await applyRetentionPolicies(store, config.contracts, config.retention);
+            for (const r of results) {
+              if (r.removed > 0) {
+                log(`retention: pruned ${r.removed} event(s) for ${r.contractId ?? 'all contracts'}`);
+              }
+            }
+          }
         } catch (error) {
           log(`size prune failed: ${error instanceof Error ? error.message : String(error)}`);
         } finally {
@@ -322,6 +581,29 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
       // Do not hold the process open just for the timer.
       sizeTimer.unref?.();
       void runSizePrune();
+    } else if (config.retention || config.contracts.some((c) => c.retention)) {
+      // No size target, but retention policies are configured: run them on the same interval.
+      const intervalMs = config.pruneIntervalMs;
+      const runRetention = async (): Promise<void> => {
+        if (sizePruning) return;
+        sizePruning = true;
+        try {
+          const results = await applyRetentionPolicies(store, config.contracts, config.retention);
+          for (const r of results) {
+            if (r.removed > 0) {
+              log(`retention: pruned ${r.removed} event(s) for ${r.contractId ?? 'all contracts'}`);
+            }
+          }
+        } catch (error) {
+          log(`retention prune failed: ${error instanceof Error ? error.message : String(error)}`);
+        } finally {
+          sizePruning = false;
+        }
+      };
+      log(`retention policies enabled; checking every ${intervalMs}ms`);
+      sizeTimer = setInterval(() => void runRetention(), intervalMs);
+      sizeTimer.unref?.();
+      void runRetention();
     }
 
     // Write an initial heartbeat so the healthcheck passes before the first
@@ -329,7 +611,8 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
     writeHeartbeat(poller.cursorKey, config.startLedger ?? 0, 0);
 
     for await (const batch of poller.stream()) {
-      const added = await store.insertEvents(batch.events);
+      // Stored by the poller's processPage before the batch was yielded.
+      const added = pages.lastAdded;
       // Watching every contract, the configured list is empty, so specs are
       // looked up as contracts first appear. Already-seen ids are a Set hit.
       specs?.enqueue(batch.events.map((e) => e.contractId));
@@ -363,6 +646,7 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
       }
     }
   } finally {
+    process.off('SIGHUP', onSighup);
     if (sizeTimer) clearInterval(sizeTimer);
     // A lookup still queued is cheap to redo next run; one in flight is
     // allowed to finish so it never writes to a closed store.
@@ -371,7 +655,15 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
     try {
       if (metricsServer) await closeMetricsServer(metricsServer);
     } finally {
-      await store.close();
+      try {
+        if (releaseAdvisoryLock) await releaseAdvisoryLock();
+      } finally {
+        try {
+          await store.close();
+        } finally {
+          releaseSqliteLock?.();
+        }
+      }
     }
   }
 
