@@ -12,6 +12,7 @@ export type { EventStreamOptions } from './stream.js';
 export type { ApiErrorBody, ProblemDetails } from './errors.js';
 export {
   parseEventQuery,
+  parseEventQueryObject,
   parseTopics,
   parseTopicTypes,
   parseIds,
@@ -19,6 +20,7 @@ export {
   parseActivityQuery,
   assertContractId,
   MAX_BATCH_IDS,
+  MAX_BATCH_QUERIES,
 } from './params.js';
 export { executeGraphQL, parseDocument, GraphQLRequestError } from './graphql.js';
 export type { GraphQLOptions, GraphQLRequest, GraphQLResponse, GraphQLResult, GraphQLErrorCode } from './graphql.js';

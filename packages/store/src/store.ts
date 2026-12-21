@@ -31,6 +31,9 @@ import type { DailyRollupRow, IntegrityProblem, TypedFieldValuesPage, TypedField
  *   events are being written behind it.
  */
 export interface EventStore {
+  /** Which storage engine this is, reported by the API's `/status` (#458). */
+  readonly backend: 'sqlite' | 'postgres';
+
   /** Apply any pending migrations. Safe to call repeatedly. */
   migrate(): Promise<void>;
 
@@ -278,7 +281,38 @@ export interface EventStore {
   /** Recompute one contract's summary from the events table. */
   repairContractSummary(contractId: string): Promise<void>;
 
+  /**
+   * Acquire a session-level advisory lock for `key` (a shard identifier),
+   * blocking until it is available, and return a handle that releases it.
+   *
+   * This is the failover primitive for high availability (#366): the active
+   * indexer holds the lock for its shard, and a standby calls this and waits.
+   * Because the lock is session-level, the database releases it automatically
+   * when the active process dies, so the standby wakes up and resumes from the
+   * same `stream_state` cursor without any manual intervention.
+   *
+   * Optional: only backends with a native advisory-lock mechanism (Postgres)
+   * implement it. Callers must check for its presence before relying on it.
+   *
+   * @param key The shard identifier. Implementations derive a deterministic
+   *   64-bit lock key from it, so two processes naming the same shard contend
+   *   for the same lock.
+   * @returns A release function. Calling it more than once is a no-op.
+   */
+  acquireAdvisoryLock?(key: string): Promise<() => Promise<void>>;
+
   close(): Promise<void>;
+}
+
+/**
+ * A held advisory lock. Call `release` to give it up; the underlying backend
+ * also releases it if the holding process dies.
+ */
+export interface LockHandle {
+  /** The shard key this lock was acquired for. */
+  readonly key: string;
+  /** Release the lock. Idempotent. */
+  release(): Promise<void>;
 }
 
 /**

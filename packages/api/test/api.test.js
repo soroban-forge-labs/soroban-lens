@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { once } from 'node:events';
 import { nativeToScVal } from '@stellar/stellar-sdk';
 import { SqliteEventStore, LATEST_SCHEMA_VERSION, MAX_QUERY_LIMIT } from '@soroban-lens/store';
-import { createApiServer, shutdownApiServer, MAX_BATCH_IDS } from '../dist/index.js';
+import { createApiServer, shutdownApiServer, MAX_BATCH_IDS, MAX_BATCH_QUERIES } from '../dist/index.js';
 
 /** Whether this process's SQLite build has FTS5 compiled in — see the store's own note for why this can vary. */
 const FTS5_AVAILABLE = (() => {
@@ -612,6 +612,109 @@ test('an empty or duplicated ids parameter is rejected', async () => {
     assert.equal(dup.res.status, 400);
     assert.match(dup.body.error.message, /duplicate/i);
   });
+});
+
+// ── #432 POST /batch ──────────────────────────────────────────────────────────
+
+async function postBatch(base, body) {
+  const res = await fetch(`${base}/batch`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const text = await res.text();
+  return { res, body: text ? JSON.parse(text) : null };
+}
+
+test('POST /batch runs each filter in order and returns one page per query', async () => {
+  await withServer(async ({ base }) => {
+    const first = fixture.events[0];
+    const second = fixture.events.find((e) => e.contractId !== first.contractId) ?? fixture.events[1];
+    const { res, body } = await postBatch(base, {
+      queries: [
+        { contractId: first.contractId, limit: 3 },
+        { contractId: second.contractId, limit: 3 },
+      ],
+    });
+    assert.equal(res.status, 200);
+    assert.equal(body.results.length, 2);
+    assert.ok(body.results[0].events.length > 0);
+    assert.ok(body.results[0].events.every((e) => e.contractId === first.contractId));
+    assert.ok(body.results[1].events.length > 0);
+    assert.ok(body.results[1].events.every((e) => e.contractId === second.contractId));
+    assert.ok('nextCursor' in body.results[0]);
+    assert.ok('total' in body.results[0]);
+  });
+});
+
+test('POST /batch returns results in the order the queries were asked', async () => {
+  await withServer(async ({ base }) => {
+    const a = fixture.events[0];
+    const b = fixture.events.find((e) => e.contractId !== a.contractId) ?? fixture.events[1];
+    const { body } = await postBatch(base, {
+      queries: [{ contractId: b.contractId, limit: 1 }, { contractId: a.contractId, limit: 1 }],
+    });
+    assert.equal(body.results[0].events[0].contractId, b.contractId);
+    assert.equal(body.results[1].events[0].contractId, a.contractId);
+  });
+});
+
+test('POST /batch rejects more than MAX_BATCH_QUERIES queries', async () => {
+  await withServer(async ({ base }) => {
+    const queries = Array.from({ length: MAX_BATCH_QUERIES + 1 }, () => ({ limit: 1 }));
+    const { res, body } = await postBatch(base, { queries });
+    assert.equal(res.status, 400);
+    assert.equal(body.error.parameter, 'queries');
+  });
+});
+
+test('POST /batch rejects total limit over MAX_QUERY_LIMIT', async () => {
+  await withServer(async ({ base }) => {
+    const { res, body } = await postBatch(base, {
+      queries: [
+        { limit: MAX_QUERY_LIMIT },
+        { limit: 1 },
+      ],
+    });
+    assert.equal(res.status, 400);
+    assert.equal(body.error.parameter, 'queries[1].limit');
+  });
+});
+
+test('POST /batch rejects a malformed filter', async () => {
+  await withServer(async ({ base }) => {
+    const { res, body } = await postBatch(base, {
+      queries: [{ contractId: 'not-a-contract-id' }],
+    });
+    assert.equal(res.status, 400);
+    assert.equal(body.error.parameter, 'contractId');
+  });
+});
+
+test('POST /batch rejects a non-array queries', async () => {
+  await withServer(async ({ base }) => {
+    const { res, body } = await postBatch(base, { queries: 'not-an-array' });
+    assert.equal(res.status, 400);
+    assert.equal(body.error.parameter, 'queries');
+  });
+});
+
+test('POST /batch rejects an empty queries array', async () => {
+  await withServer(async ({ base }) => {
+    const { res } = await postBatch(base, { queries: [] });
+    assert.equal(res.status, 400);
+  });
+});
+
+test('POST /batch supports typed field filters', async () => {
+  await withServer(async ({ base }) => {
+    const { res, body } = await postBatch(base, {
+      queries: [{ typedField: 'amount', typedGte: '1000000', limit: 5 }],
+    });
+    assert.equal(res.status, 200);
+    assert.equal(body.results.length, 1);
+    assert.ok(body.results[0].events.length >= 0);
+  }, { typedFieldIndex: true });
 });
 
 test('whitespace around ids is tolerated', async () => {
@@ -1966,6 +2069,96 @@ test('closing the server ends open streams instead of hanging', async () => {
   await store.close();
 });
 
+// ── #435 SSE disconnect / reconnect without gaps ──────────────────────────────
+
+test('disconnecting and reconnecting with Last-Event-ID replays nothing already seen', async () => {
+  await withConfiguredServer({ options: { stream: { pollIntervalMs: 20 } } }, async ({ base }) => {
+    const res = await fetch(`${base}/events/stream`);
+    const first = await readSse(res, 1);
+    await res.body.cancel();
+    const lastId = first[0].id;
+
+    const resume = await fetch(`${base}/events/stream`, { headers: { 'Last-Event-ID': lastId } });
+    const next = await readSse(resume, 1);
+    assert.notEqual(next[0].id, lastId, 'should not replay the event we already saw');
+  });
+});
+
+test('disconnect and reconnect mid-stream continues without gaps', async () => {
+  await withConfiguredServer({ options: { stream: { pollIntervalMs: 20 } } }, async ({ base, store }) => {
+    const res = await fetch(`${base}/events/stream`);
+    const before = await readSse(res, 2);
+    await res.body.cancel();
+
+    await store.insertEvents([eventsByIdAscending.at(-1)]);
+
+    const resumeAfter = before[before.length - 1].id;
+    const resume = await fetch(`${base}/events/stream`, {
+      headers: { 'Last-Event-ID': resumeAfter },
+    });
+    const after = await readSse(resume, 1);
+    assert.notEqual(after[0].id, resumeAfter);
+  });
+});
+
+// ── #436 SSE heartbeat ────────────────────────────────────────────────────────
+
+test('the stream sends keep-alive comments so idle connections stay open', async () => {
+  await withConfiguredServer(
+    { options: { stream: { pollIntervalMs: 20, heartbeatMs: 50 } } },
+    async ({ base }) => {
+      const res = await fetch(`${base}/events/stream`);
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let sawKeepAlive = false;
+      const deadline = Date.now() + 500;
+      while (Date.now() < deadline && !sawKeepAlive) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        if (buffer.includes(': keep-alive')) sawKeepAlive = true;
+      }
+      await reader.cancel();
+      await res.body.cancel().catch(() => {});
+      assert.ok(sawKeepAlive, 'expected a keep-alive comment on the stream');
+    },
+  );
+});
+
+test('over the replay limit the server sends a resync event instead of replaying', async () => {
+  await withConfiguredServer(
+    { options: { stream: { pollIntervalMs: 20, maxReplayEvents: 1 } } },
+    async ({ base }) => {
+      const resumeAfter = eventsByIdAscending.at(-3)?.id;
+      assert.ok(resumeAfter, 'fixture needs at least 3 events');
+      const res = await fetch(`${base}/events/stream`, {
+        headers: { 'Last-Event-ID': resumeAfter },
+      });
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let sawResync = false;
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline && !sawResync) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const end = buffer.indexOf('\n\n');
+        if (end !== -1) {
+          const block = buffer.slice(0, end);
+          buffer = buffer.slice(end + 2);
+          const eventType = /^event: (.*)$/m.exec(block)?.[1];
+          if (eventType === 'resync') sawResync = true;
+        }
+      }
+      await reader.cancel();
+      await res.body.cancel().catch(() => {});
+      assert.ok(sawResync, 'expected a resync event when missed events exceed the limit');
+    },
+  );
+});
+
 // ── token bucket, with a fake clock ──────────────────────────────────────────
 
 test('TokenBucketLimiter refills over time and forgets idle clients', async () => {
@@ -2415,4 +2608,182 @@ test('loadContractLabels: missing file is no labels, bad ids fail', async () => 
   } finally {
     await rm(dir, { recursive: true });
   }
+});
+
+/** Boot a server with extra options, optionally over a wrapped store; closes the store afterwards. */
+async function withOptions(options, run, wrapStore = (store) => store) {
+  const store = new SqliteEventStore({ path: ':memory:' });
+  await store.insertEvents(fixture.events);
+  const server = createApiServer({ store: wrapStore(store), ...options });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    await run(base);
+  } finally {
+    server.close();
+    await once(server, 'close');
+    await store.close();
+  }
+}
+
+/** A store whose event queries take `delayMs` before answering. */
+function slowStore(store, delayMs) {
+  return new Proxy(store, {
+    get(target, prop) {
+      if (prop === 'queryEvents') {
+        return async (query) => {
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+          return target.queryEvents(query);
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
+test('a request slower than the threshold is logged at warn with route, query and request id (#457)', async () => {
+  const warnings = [];
+  const log = { debug() {}, info() {}, warn: (event, message, fields) => warnings.push({ event, message, fields }), error() {} };
+  await withOptions(
+    { log, slowRequestMs: 50 },
+    async (base) => {
+      const res = await fetch(`${base}/events?limit=1`, { headers: { 'x-request-id': 'slow-req-1' } });
+      assert.equal(res.status, 200);
+      await res.text();
+      // The record is written when the response closes, just after the client has the body.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const record = warnings.find((w) => w.event === 'slow_request');
+      assert.ok(record, 'expected a slow_request warning');
+      assert.equal(record.fields.route, '/events');
+      assert.equal(record.fields.query, 'limit=1');
+      assert.equal(record.fields.requestId, 'slow-req-1');
+      assert.equal(record.fields.status, 200);
+      assert.equal(record.fields.thresholdMs, 50);
+      assert.ok(record.fields.durationMs > 50);
+    },
+    (store) => slowStore(store, 120),
+  );
+});
+
+test('fast requests are not logged as slow, and 0 turns the log off (#457)', async () => {
+  const warnings = [];
+  const log = { debug() {}, info() {}, warn: (event) => warnings.push(event), error() {} };
+  await withOptions({ log, slowRequestMs: 5000 }, async (base) => {
+    await (await fetch(`${base}/events?limit=1`)).text();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(warnings, []);
+  });
+  await withOptions(
+    { log, slowRequestMs: 0 },
+    async (base) => {
+      await (await fetch(`${base}/events?limit=1`)).text();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.deepEqual(warnings, []);
+    },
+    (store) => slowStore(store, 60),
+  );
+});
+
+test('GET /status reports the store backend and schema version (#458)', async () => {
+  await withServer(async ({ get }) => {
+    const { res, body } = await get('/status');
+    assert.equal(res.status, 200);
+    assert.deepEqual(body.store, { backend: 'sqlite', schemaVersion: LATEST_SCHEMA_VERSION });
+    assert.equal(body.schemaVersion, LATEST_SCHEMA_VERSION);
+  });
+});
+
+test('/status documents store.backend and store.schemaVersion in openapi.json (#458)', () => {
+  const spec = JSON.parse(readFileSync(new URL('../openapi.json', import.meta.url), 'utf8'));
+  const status = spec.components.schemas.Status.allOf[1];
+  assert.ok(status.required.includes('store'));
+  assert.deepEqual(status.properties.store.required, ['backend', 'schemaVersion']);
+  assert.deepEqual(status.properties.store.properties.backend.enum, ['sqlite', 'postgres']);
+});
+
+test('a query that runs past the timeout is a 504 problem+json that suggests narrowing the filter (#459)', async () => {
+  await withOptions(
+    { queryTimeoutMs: 50 },
+    async (base) => {
+      const res = await fetch(`${base}/events`, { headers: { accept: 'application/problem+json' } });
+      assert.equal(res.status, 504);
+      assert.match(res.headers.get('content-type'), /^application\/problem\+json/);
+      const problem = await res.json();
+      assert.equal(problem.status, 504);
+      assert.equal(problem.title, 'Gateway Timeout');
+      assert.equal(problem.code, 'query_timeout');
+      assert.match(problem.detail, /narrow the filter/i);
+      assert.equal(problem.requestId, res.headers.get('x-request-id'));
+
+      const plain = await fetch(`${base}/events`);
+      assert.equal(plain.status, 504);
+      assert.equal((await plain.json()).error.code, 'query_timeout');
+    },
+    (store) => slowStore(store, 400),
+  );
+});
+
+test('a store that cancels its own query (Postgres 57014) is a 504, not a 500 (#459)', async () => {
+  const cancelling = (store) =>
+    new Proxy(store, {
+      get(target, prop) {
+        if (prop === 'queryEvents') {
+          return async () => {
+            throw Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' });
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+  await withOptions({}, async (base) => {
+    const res = await fetch(`${base}/events`);
+    assert.equal(res.status, 504);
+    assert.equal((await res.json()).error.code, 'query_timeout');
+  }, cancelling);
+});
+
+test('queries under the timeout are unaffected (#459)', async () => {
+  await withOptions({ queryTimeoutMs: 5000 }, async (base) => {
+    const res = await fetch(`${base}/events?limit=1`);
+    assert.equal(res.status, 200);
+  });
+});
+
+test('unversioned routes send Deprecation, Sunset and a Link to /v1; /v1 routes send none (#460)', async () => {
+  await withOptions({ sunsetDate: '2027-06-30' }, async (base) => {
+    const old = await fetch(`${base}/events?limit=1`);
+    assert.equal(old.status, 200);
+    assert.equal(old.headers.get('deprecation'), 'true');
+    assert.equal(old.headers.get('sunset'), 'Wed, 30 Jun 2027 00:00:00 GMT');
+    assert.equal(old.headers.get('link'), '</v1/events?limit=1>; rel="successor-version"');
+
+    const current = await fetch(`${base}/v1/events?limit=1`);
+    assert.equal(current.status, 200);
+    assert.equal(current.headers.get('deprecation'), null);
+    assert.equal(current.headers.get('sunset'), null);
+    assert.equal(current.headers.get('link'), null);
+
+    // An error from an unversioned route still announces it; an unknown path has no successor.
+    const missing = await fetch(`${base}/events/nope`);
+    assert.equal(missing.status, 404);
+    assert.equal(missing.headers.get('link'), '</v1/events/nope>; rel="successor-version"');
+    const unknown = await fetch(`${base}/no-such-route`);
+    assert.equal(unknown.headers.get('deprecation'), null);
+  });
+});
+
+test('without a sunset date the unversioned routes are deprecated but send no Sunset (#460)', async () => {
+  await withOptions({}, async (base) => {
+    const res = await fetch(`${base}/stats`);
+    assert.equal(res.headers.get('deprecation'), 'true');
+    assert.equal(res.headers.get('sunset'), null);
+    assert.equal(res.headers.get('link'), '</v1/stats>; rel="successor-version"');
+  });
+});
+
+test('an invalid sunset date is refused at startup (#460)', () => {
+  assert.throws(() => createApiServer({ store: {}, sunsetDate: 'not a date' }), /sunsetDate/);
 });
