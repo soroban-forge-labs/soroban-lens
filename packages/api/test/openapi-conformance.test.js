@@ -39,6 +39,9 @@ const CASES = [
   ['/transactions/{txHash}', '/transactions/nope', 400],
   ['/addresses/{address}', `/addresses/G${'A'.repeat(55)}`, 200],
   ['/addresses/{address}', '/addresses/bogus', 400],
+  // Without LENS_API_KEYS the admin routes do not exist; their 200s are validated in admin.test.js.
+  ['/admin/keys', '/admin/keys', 404],
+  ['/admin/audit-log', '/admin/audit-log', 404],
 ];
 
 async function withServer(run) {

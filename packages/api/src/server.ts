@@ -24,6 +24,9 @@ import {
   type LensEvent,
   type Logger,
   type StreamState,
+  MemoryAdminAuditLog,
+  MAX_AUDIT_PAGE,
+  type AdminAuditLog,
 } from '@soroban-lens/store';
 import { ApiError, isQueryTimeout } from './errors.js';
 import { MIN_TOPIC_COLUMNS, eventCsvHeader, eventCsvRow, wantsCsv } from './csv.js';
@@ -44,7 +47,7 @@ import {
 } from './params.js';
 import { executeGraphQL, type GraphQLOptions } from './graphql.js';
 import { WebhookManager, type WebhookOptions } from './webhooks.js';
-import { ApiKeyAuthenticator } from './auth.js';
+import { ApiKeyAuthenticator, type ApiKeyAuthenticatorOptions } from './auth.js';
 import { TokenBucketLimiter, clientKey, type RateLimitOptions } from './rate-limit.js';
 import { EventStreamHub, type EventStreamOptions } from './stream.js';
 import { routeLabel, UNMATCHED_ROUTE, type ApiMetrics } from './metrics.js';
@@ -110,6 +113,19 @@ export interface ApiServerOptions {
    */
   metrics?: ApiMetrics;
   /**
+   * Largest request body the POST routes (webhooks, GraphQL) accept, in bytes
+   * (#450). Larger bodies get `413`. Defaults to `DEFAULT_MAX_BODY_BYTES` (100 KiB).
+   */
+  maxBodyBytes?: number;
+  /**
+   * Where admin actions are recorded (#451). The binary passes a
+   * `SqliteAdminAuditLog` over the database; without one an in-memory log is
+   * used, which `GET /admin/audit-log` still serves.
+   */
+  auditLog?: AdminAuditLog;
+  /** API-key options: the clock (for tests) and the "expiring soon" window (#452). */
+  apiKeyOptions?: ApiKeyAuthenticatorOptions;
+  /**
    * Log at `warn` any request that takes longer than this many milliseconds,
    * with its route, query and request id (#457). Defaults to 1000; 0 turns it
    * off. The live `/events/stream` is never reported, since it is meant to stay open.
@@ -130,19 +146,33 @@ export interface ApiServerOptions {
   sunsetDate?: Date | string;
 }
 
-/** Largest request body accepted by the POST routes. */
-const MAX_BODY_BYTES = 100 * 1024;
+/** Default for `maxBodyBytes`: the largest request body the POST routes accept (#450). */
+export const DEFAULT_MAX_BODY_BYTES = 100 * 1024;
 
-/** Read and parse a JSON request body, refusing anything over `MAX_BODY_BYTES`. */
-async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+function payloadTooLarge(maxBytes: number): ApiError {
+  return new ApiError(
+    413,
+    'payload_too_large',
+    `The request body must be at most ${maxBytes} bytes (LENS_MAX_BODY_BYTES).`,
+  );
+}
+
+/**
+ * Read and parse a JSON request body, refusing anything over `maxBytes`.
+ *
+ * A `Content-Length` over the limit is refused before a byte is read; a body
+ * without one (chunked) is counted as it arrives and refused the moment it
+ * passes the limit, so an oversized upload is never buffered whole.
+ */
+async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unknown> {
+  const declared = Number(req.headers['content-length']);
+  if (Number.isFinite(declared) && declared > maxBytes) throw payloadTooLarge(maxBytes);
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
     const buffer = chunk as Buffer;
     size += buffer.length;
-    if (size > MAX_BODY_BYTES) {
-      throw new ApiError(413, 'payload_too_large', `The request body must be at most ${MAX_BODY_BYTES} bytes.`);
-    }
+    if (size > maxBytes) throw payloadTooLarge(maxBytes);
     chunks.push(buffer);
   }
   const text = Buffer.concat(chunks).toString('utf8');
@@ -191,8 +221,12 @@ type Handler = (ctx: {
   /** Present only when webhooks are enabled. */
   webhooks: WebhookManager | undefined;
   headers: IncomingMessage['headers'];
-  /** Parse the request body as JSON, bounded to `MAX_BODY_BYTES`. */
+  /** Parse the request body as JSON, bounded to `maxBodyBytes`. */
   readJson: () => Promise<unknown>;
+  /** The API keys, for the admin routes' scope check and the audit log's key name. */
+  auth: ApiKeyAuthenticator;
+  audit: AdminAuditLog;
+  requestId: string;
   /** The raw exchange, for the one route that streams instead of returning a body. */
   req: IncomingMessage;
   res: ServerResponse;
@@ -823,9 +857,11 @@ const routes: Route[] = [
   {
     method: 'POST',
     pattern: /^\/webhooks$/,
-    handler: async ({ webhooks, headers, readJson }) => {
-      const manager = requireWebhooks(webhooks, headers);
-      return { status: 201, body: await manager.register(await readJson()) };
+    handler: async (ctx) => {
+      const manager = requireWebhooks(ctx.webhooks, ctx.headers);
+      const created = await manager.register(await ctx.readJson());
+      await recordAdminAction(ctx, 'webhook.create', created.id);
+      return { status: 201, body: created };
     },
   },
   {
@@ -845,10 +881,56 @@ const routes: Route[] = [
   {
     method: 'DELETE',
     pattern: /^\/webhooks\/([^/]+)$/,
-    handler: async ({ params, webhooks, headers }) => {
-      const id = decodeURIComponent(params[0] as string);
-      requireWebhooks(webhooks, headers).remove(id);
+    handler: async (ctx) => {
+      const id = decodeURIComponent(ctx.params[0] as string);
+      requireWebhooks(ctx.webhooks, ctx.headers).remove(id);
+      await recordAdminAction(ctx, 'webhook.delete', id);
       return { body: { deleted: true, id } };
+    },
+  },
+  {
+    // #452: every configured key's name, scope and expiry, soonest expiry
+    // first. `?expiringWithinDays=N` keeps only keys that expire within N days
+    // and have not yet.
+    method: 'GET',
+    pattern: /^\/admin\/keys$/,
+    handler: async ({ req, auth, query }) => {
+      requireAdmin(auth, req);
+      const raw = query.get('expiringWithinDays');
+      if (raw !== null) {
+        const days = Number(raw);
+        if (raw.trim() === '' || !Number.isFinite(days) || days < 0 || days > 3650) {
+          throw ApiError.badRequest('"expiringWithinDays" must be a number of days between 0 and 3650.', 'expiringWithinDays');
+        }
+        return { body: { keys: auth.expiringSoon(days * 24 * 60 * 60 * 1000) } };
+      }
+      return { body: { keys: auth.list() } };
+    },
+  },
+  {
+    // #451: admin actions, newest first, paged with `before`.
+    method: 'GET',
+    pattern: /^\/admin\/audit-log$/,
+    handler: async ({ req, auth, audit, query }) => {
+      requireAdmin(auth, req);
+      const limit = query.get('limit');
+      const before = query.get('before');
+      const action = query.get('action');
+      const parsedLimit = limit === null ? undefined : Number(limit);
+      if (parsedLimit !== undefined && (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > MAX_AUDIT_PAGE)) {
+        throw ApiError.badRequest(`"limit" must be an integer between 1 and ${MAX_AUDIT_PAGE}.`, 'limit');
+      }
+      const parsedBefore = before === null ? undefined : Number(before);
+      if (parsedBefore !== undefined && (!Number.isInteger(parsedBefore) || parsedBefore < 1)) {
+        throw ApiError.badRequest('"before" must be a positive integer (a previous page\'s nextCursor).', 'before');
+      }
+      return {
+        body: await audit.list({
+          ...(parsedLimit !== undefined ? { limit: parsedLimit } : {}),
+          ...(parsedBefore !== undefined ? { before: parsedBefore } : {}),
+          ...(action ? { action } : {}),
+        }),
+      };
     },
   },
   {
@@ -891,6 +973,35 @@ const routes: Route[] = [
 function withLabel<T extends { contractId: string }>(summary: T, labels: Record<string, string> | undefined): T & { label?: string } {
   const label = labels && Object.hasOwn(labels, summary.contractId) ? labels[summary.contractId] : undefined;
   return label !== undefined ? { ...summary, label } : summary;
+}
+
+/**
+ * Admin routes need an `admin`-scoped key. With no keys configured there is no
+ * way to tell an admin from anyone else, so the routes do not exist (404).
+ */
+function requireAdmin(auth: ApiKeyAuthenticator, req: IncomingMessage): void {
+  if (!auth.enabled) {
+    throw ApiError.notFound('Admin routes need LENS_API_KEYS with at least one admin-scoped key.');
+  }
+  if (!auth.hasScope(req, 'admin')) throw ApiError.forbidden('This route needs an API key with the "admin" scope.');
+}
+
+/**
+ * Record an admin action (#451). The actor is the API key's name, never the
+ * key; webhook routes authorised by `LENS_WEBHOOKS_TOKEN` alone are recorded as
+ * `webhooks-token`. A failure to record is logged and does not undo the action,
+ * which has already happened.
+ */
+async function recordAdminAction(ctx: Parameters<Handler>[0], action: string, target: string): Promise<void> {
+  const keyName = ctx.auth.keyName(ctx.req) ?? (ctx.options.webhooks?.authToken ? 'webhooks-token' : 'anonymous');
+  try {
+    await ctx.audit.record({ keyName, action, target, requestId: ctx.requestId });
+  } catch (error) {
+    ctx.options.log?.warn(
+      'audit_record_failed',
+      `could not record ${action} on ${target}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
 }
 
 /** 404 rather than 403 while disabled: the endpoint simply does not exist. */
@@ -1085,7 +1196,9 @@ export function createApiServer(options: ApiServerOptions): Server {
   const corsAllowed = corsOrigin.split(',').map((o) => o.trim()).filter(Boolean);
   const corsAny = corsAllowed.includes('*');
   const limiter = options.rateLimit ? new TokenBucketLimiter(options.rateLimit) : undefined;
-  const auth = new ApiKeyAuthenticator(options.apiKeys ?? []);
+  const auth = new ApiKeyAuthenticator(options.apiKeys ?? [], options.apiKeyOptions);
+  const audit = options.auditLog ?? new MemoryAdminAuditLog();
+  const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
   const trustProxy = options.trustProxy ?? false;
   const slowRequestMs = options.slowRequestMs ?? DEFAULT_SLOW_REQUEST_MS;
   const queryTimeoutMs = options.queryTimeoutMs;
@@ -1243,11 +1356,14 @@ export function createApiServer(options: ApiServerOptions): Server {
             );
           }
         }
-        if (!auth.isAuthorized(req)) {
+        const check = auth.check(req);
+        if (!check.ok) {
           throw ApiError.unauthorized(
-            auth.presentedKey(req)
-              ? 'The API key is not valid.'
-              : 'This instance requires an API key: send X-API-Key or Authorization: Bearer <key>.',
+            check.reason === 'expired'
+              ? `The API key "${check.entry.name}" expired at ${new Date(check.entry.expiresAt as number).toISOString()}. Ask an administrator for a new key.`
+              : check.reason === 'invalid'
+                ? 'The API key is not valid.'
+                : 'This instance requires an API key: send X-API-Key or Authorization: Bearer <key>.',
           );
         }
       }
@@ -1311,7 +1427,10 @@ export function createApiServer(options: ApiServerOptions): Server {
         specs,
         webhooks,
         headers: req.headers,
-        readJson: () => readJsonBody(req),
+        readJson: () => readJsonBody(req, maxBodyBytes),
+        auth,
+        audit,
+        requestId,
         req,
         res,
         streams,

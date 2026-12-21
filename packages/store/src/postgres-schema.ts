@@ -275,6 +275,25 @@ export const POSTGRES_MIGRATIONS: PostgresMigration[] = [
     `,
   },
   {
+    // #451: see the SQLite migration of the same version.
+    version: 13,
+    name: 'admin-audit-log',
+    up: `
+      CREATE TABLE admin_audit_log (
+        id         BIGSERIAL PRIMARY KEY,
+        at         TEXT NOT NULL,
+        key_name   TEXT NOT NULL,
+        action     TEXT NOT NULL,
+        target     TEXT NOT NULL,
+        request_id TEXT
+      );
+      CREATE INDEX idx_admin_audit_log_action ON admin_audit_log (action, id);
+    `,
+    down: `
+      DROP TABLE IF EXISTS admin_audit_log;
+    `,
+  },
+  {
     version: 13,
     name: 'partition-events-by-ledger',
     up: `

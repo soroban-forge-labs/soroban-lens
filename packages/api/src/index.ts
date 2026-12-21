@@ -1,12 +1,13 @@
 /** Module 3 — Query API. */
-export { createApiServer, shutdownApiServer } from './server.js';
+export { createApiServer, shutdownApiServer, DEFAULT_MAX_BODY_BYTES } from './server.js';
 export type { ApiServerOptions, ShutdownOptions, ServerTimeouts } from './server.js';
 export { loadContractLabels } from './labels.js';
 export { ApiError } from './errors.js';
 export { ApiMetrics, startApiMetricsServer, parseMetricsPort, routeLabel } from './metrics.js';
 export { TokenBucketLimiter } from './rate-limit.js';
 export type { RateLimitOptions, RateLimitDecision } from './rate-limit.js';
-export { ApiKeyAuthenticator } from './auth.js';
+export { ApiKeyAuthenticator, DEFAULT_KEY_EXPIRY_WARNING_MS } from './auth.js';
+export type { ApiKeyAuthenticatorOptions, ApiKeyInfo, ApiKeyScope, KeyCheck } from './auth.js';
 export { EventStreamHub } from './stream.js';
 export type { EventStreamOptions } from './stream.js';
 export type { ApiErrorBody, ProblemDetails } from './errors.js';

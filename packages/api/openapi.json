@@ -4,7 +4,7 @@
     "title": "soroban-lens Query API",
     "version": "0.1.0",
     "summary": "Read-only HTTP API over indexed Soroban contract events.",
-    "description": "Serves events indexed from a Soroban RPC node. Read-only. Unauthenticated and unlimited by default; an operator can turn on per-IP rate limiting (`LENS_RATE_LIMIT_RPS`) and API keys (`LENS_API_KEYS`), in which case every route except `/health`, `/openapi.json` and `/docs` requires a key sent as `X-API-Key` or `Authorization: Bearer`, and a client over its limit receives `429` with `Retry-After`.\n\nPagination is keyset-based: pass the `nextCursor` from a response back as `cursor`. Pass the `prevCursor` back as `cursor` together with `direction=backward` to return to the previous page; paging forward and then back returns the original page exactly. Pages stay stable while the indexer writes new events behind them, which offset pagination cannot promise.\n\n`GET /events` and `GET /contracts/{contractId}/events` carry an `ETag` derived from the newest indexed event id and the request's filter. Send it back as `If-None-Match` and an unchanged poll is answered with `304` and no body. `GET /events/stream` pushes new events as Server-Sent Events instead of polling.\n\nDecoded integer values are JSON **strings**, not numbers. Soroban `i128`/`u128` amounts routinely exceed `Number.MAX_SAFE_INTEGER`, so treating them as numbers loses precision on large transfers. Decoded `bytes` are lower-case hex strings.\n\nEvery route below also accepts `HEAD`, which returns the same status and headers as `GET` with an empty body \u2014 including the `Content-Length` the body would have had. The `head` operations are not listed separately.\n\nResponses of 1KB or more are gzip- or deflate-compressed when the request's `Accept-Encoding` header allows it, with `Vary: Accept-Encoding` set so a cache in front of this API knows the body varies by that header. A request sending no `Accept-Encoding` \u2014 or `identity` \u2014 always gets uncompressed JSON.\n\nTwo features are **off by default** because they widen what the server does: `/graphql` (a query endpoint over the same data) and `/webhooks` (the server POSTs events to client-supplied URLs). Both answer `404` until an operator enables them; see the API README. When API keys are also enabled, send the key as `X-API-Key` so `Authorization: Bearer` stays free for the webhook token.",
+    "description": "Serves events indexed from a Soroban RPC node. Read-only. Unauthenticated and unlimited by default; an operator can turn on per-IP rate limiting (`LENS_RATE_LIMIT_RPS`) and API keys (`LENS_API_KEYS`), in which case every route except `/health`, `/openapi.json` and `/docs` requires a key sent as `X-API-Key` or `Authorization: Bearer`, and a client over its limit receives `429` with `Retry-After`.\n\nPagination is keyset-based: pass the `nextCursor` from a response back as `cursor`. Pass the `prevCursor` back as `cursor` together with `direction=backward` to return to the previous page; paging forward and then back returns the original page exactly. Pages stay stable while the indexer writes new events behind them, which offset pagination cannot promise.\n\n`GET /events` and `GET /contracts/{contractId}/events` carry an `ETag` derived from the newest indexed event id and the request's filter. Send it back as `If-None-Match` and an unchanged poll is answered with `304` and no body. `GET /events/stream` pushes new events as Server-Sent Events instead of polling.\n\nDecoded integer values are JSON **strings**, not numbers. Soroban `i128`/`u128` amounts routinely exceed `Number.MAX_SAFE_INTEGER`, so treating them as numbers loses precision on large transfers. Decoded `bytes` are lower-case hex strings.\n\nEvery route below also accepts `HEAD`, which returns the same status and headers as `GET` with an empty body — including the `Content-Length` the body would have had. The `head` operations are not listed separately.\n\nResponses of 1KB or more are gzip- or deflate-compressed when the request's `Accept-Encoding` header allows it, with `Vary: Accept-Encoding` set so a cache in front of this API knows the body varies by that header. A request sending no `Accept-Encoding` — or `identity` — always gets uncompressed JSON.\n\nTwo features are **off by default** because they widen what the server does: `/graphql` (a query endpoint over the same data) and `/webhooks` (the server POSTs events to client-supplied URLs). Both answer `404` until an operator enables them; see the API README. When API keys are also enabled, send the key as `X-API-Key` so `Authorization: Bearer` stays free for the webhook token.",
     "license": {
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
@@ -36,6 +36,10 @@
     {
       "name": "webhooks",
       "description": "Optional webhook subscriptions"
+    },
+    {
+      "name": "admin",
+      "description": "Operator routes: API keys and the audit log. Need an `admin`-scoped key."
     }
   ],
   "paths": {
@@ -78,7 +82,7 @@
             "$ref": "#/components/responses/InternalError"
           },
           "503": {
-            "description": "Degraded \u2014 store unwritable or schema out of date",
+            "description": "Degraded — store unwritable or schema out of date",
             "content": {
               "application/json": {
                 "schema": {
@@ -325,9 +329,6 @@
           },
           "504": {
             "$ref": "#/components/responses/GatewayTimeout"
-          },
-          "400": {
-            "$ref": "#/components/responses/BadRequest"
           }
         }
       }
@@ -720,7 +721,7 @@
           "contracts"
         ],
         "summary": "What typed decoding knows about a contract",
-        "description": "Where the contract's spec came from \u2014 its own Wasm, or the built-in Stellar Asset Contract spec \u2014 and which SEP-48 events it declares. Events from a contract with a spec carry a `typed` view alongside the generic decoding. Returns 404 when no lookup has been made yet; a lookup that found nothing is a 200 with `source: \"none\"` and the reason in `error`.",
+        "description": "Where the contract's spec came from — its own Wasm, or the built-in Stellar Asset Contract spec — and which SEP-48 events it declares. Events from a contract with a spec carry a `typed` view alongside the generic decoding. Returns 404 when no lookup has been made yet; a lookup that found nothing is a 200 with `source: \"none\"` and the reason in `error`.",
         "operationId": "getContractSpec",
         "parameters": [
           {
@@ -1167,7 +1168,8 @@
           "504": {
             "$ref": "#/components/responses/GatewayTimeout"
           }
-        }
+        },
+        "description": "Events across every contract, filtered and paged. Content negotiation (#449): send `Accept: text/csv` (or `?format=csv`) for a CSV stream of every matching event, written by the same serializer as `GET /contracts/{contractId}/events?format=csv`; `Accept: application/x-ndjson` streams NDJSON; anything else, including `*/*` and a browser's default `Accept`, gets the JSON page. When both are listed, the higher `q` wins, and `?format` wins over `Accept`. Responses carry `Vary: Accept`."
       }
     },
     "/batch": {
@@ -1618,7 +1620,7 @@
             "$ref": "#/components/responses/MethodNotAllowed"
           },
           "413": {
-            "description": "Body larger than 100 KiB",
+            "description": "Body larger than `maxBodyBytes` (`LENS_MAX_BODY_BYTES`, default 102400 bytes = 100 KiB). Refused from `Content-Length` before the body is read when the header is present.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1730,7 +1732,7 @@
         ],
         "summary": "Register a webhook",
         "operationId": "createWebhook",
-        "description": "Matching events are POSTed as JSON `{ deliveryId, subscriptionId, event }` to `url`, in event order, starting with events indexed after registration. Each request carries `X-Lens-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of \"<t>.<raw body>\" keyed with the secret>`, plus `X-Lens-Delivery` (stable across retries \u2014 de-duplicate on it), `X-Lens-Event-Id` and `X-Lens-Attempt`. A non-2xx answer or a network error is retried with exponential backoff (up to 5 attempts; 4xx other than 408/429 is not retried); after that the event is recorded as a dead letter. Redirects are not followed. Delivery attempts are rate limited per webhook and per target host, and targets must be public hosts. Webhooks and dead letters are held in memory and are lost when the API restarts.",
+        "description": "Matching events are POSTed as JSON `{ deliveryId, subscriptionId, event }` to `url`, in event order, starting with events indexed after registration. Each request carries `X-Lens-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of \"<t>.<raw body>\" keyed with the secret>`, plus `X-Lens-Delivery` (stable across retries — de-duplicate on it), `X-Lens-Event-Id` and `X-Lens-Attempt`. A non-2xx answer or a network error is retried with exponential backoff (up to 5 attempts; 4xx other than 408/429 is not retried); after that the event is recorded as a dead letter. Redirects are not followed. Delivery attempts are rate limited per webhook and per target host, and targets must be public hosts. Webhooks and dead letters are held in memory and are lost when the API restarts.",
         "requestBody": {
           "required": true,
           "content": {
@@ -2355,6 +2357,176 @@
           }
         }
       }
+    },
+    "/admin/keys": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "List API keys and their expiry",
+        "operationId": "listApiKeys",
+        "description": "Every configured key's name, scope and expiry (#452), soonest expiry first. Never the key material. Needs an `admin`-scoped key; answers `404` when `LENS_API_KEYS` is not set. Keys are configured as `name:key:scope[:expiry]`; an expired key is refused with `401`.",
+        "parameters": [
+          {
+            "name": "expiringWithinDays",
+            "in": "query",
+            "schema": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 3650
+            },
+            "description": "Only keys that expire within this many days and have not yet."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The keys.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "keys"
+                  ],
+                  "properties": {
+                    "keys": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ApiKeyInfo"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "No API keys are configured, so admin routes do not exist.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          }
+        }
+      }
+    },
+    "/admin/audit-log": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Admin audit log",
+        "operationId": "listAdminAuditLog",
+        "description": "Admin actions (#451), newest first: creating and deleting webhooks, with the acting key's name, the action, its target and the time. Stored in the `admin_audit_log` table of the database (schema v13). Needs an `admin`-scoped key; answers `404` when `LENS_API_KEYS` is not set.",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500,
+              "default": 50
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "The previous page's `nextCursor`: only entries older than it."
+          },
+          {
+            "name": "action",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Only this action, e.g. `webhook.delete`."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of entries.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "entries",
+                    "nextCursor"
+                  ],
+                  "properties": {
+                    "entries": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/AdminAuditEntry"
+                      }
+                    },
+                    "nextCursor": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "No API keys are configured, so admin routes do not exist.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2382,7 +2554,7 @@
       "Cursor": {
         "name": "cursor",
         "in": "query",
-        "description": "Keyset cursor \u2014 the `nextCursor` of a previous response (or, with `direction=backward`, its `prevCursor`).",
+        "description": "Keyset cursor — the `nextCursor` of a previous response (or, with `direction=backward`, its `prevCursor`).",
         "schema": {
           "type": "string"
         }
@@ -2403,7 +2575,7 @@
       "Topic": {
         "name": "topic",
         "in": "query",
-        "description": "Topic prefix filter, positional and repeatable. `?topic=transfer` matches events whose first topic is `transfer`; `?topic=*&topic=order` matches events whose second topic is `order`. At most 4, because only the first four topic positions are indexed \u2014 note that events themselves may carry more than four topics.",
+        "description": "Topic prefix filter, positional and repeatable. `?topic=transfer` matches events whose first topic is `transfer`; `?topic=*&topic=order` matches events whose second topic is `order`. At most 4, because only the first four topic positions are indexed — note that events themselves may carry more than four topics.",
         "explode": true,
         "schema": {
           "type": "array",
@@ -2595,7 +2767,7 @@
       "Address": {
         "name": "address",
         "in": "query",
-        "description": "Match any event mentioning this address anywhere \u2014 a topic segment (indexed or beyond the 4-segment ceiling) or nested inside the decoded value. Accepts G/C StrKeys with 55 characters or an M muxed-account StrKey with 68 characters.",
+        "description": "Match any event mentioning this address anywhere — a topic segment (indexed or beyond the 4-segment ceiling) or nested inside the decoded value. Accepts G/C StrKeys with 55 characters or an M muxed-account StrKey with 68 characters.",
         "required": false,
         "schema": {
           "type": "string",
@@ -2606,7 +2778,7 @@
       "AddressPosition": {
         "name": "addressPosition",
         "in": "query",
-        "description": "Narrow `address` to where it appears: `topic0`\u2026`topicN`, or `value` for anywhere in the event data. For a SAC transfer, `topic1` is the sender and `topic2` the recipient. Requires `address`.",
+        "description": "Narrow `address` to where it appears: `topic0`…`topicN`, or `value` for anywhere in the event data. For a SAC transfer, `topic1` is the sender and `topic2` the recipient. Requires `address`.",
         "required": false,
         "schema": {
           "type": "string",
@@ -2617,7 +2789,7 @@
       "Search": {
         "name": "search",
         "in": "query",
-        "description": "Substring match against a decoded event's topics and value, via a trigram full-text index. At least 3 characters \u2014 shorter terms match nothing, since trigram indexing works on 3-character runs.",
+        "description": "Substring match against a decoded event's topics and value, via a trigram full-text index. At least 3 characters — shorter terms match nothing, since trigram indexing works on 3-character runs.",
         "required": false,
         "schema": {
           "type": "string"
@@ -2844,7 +3016,7 @@
         }
       },
       "Unauthorized": {
-        "description": "The instance requires an API key and none, or an invalid one, was sent, or `/webhooks` requires `Authorization: Bearer <token>` and it was missing or wrong. Only returned when the operator has configured `LENS_API_KEYS`.",
+        "description": "The instance requires an API key and none, or an invalid one, was sent, or `/webhooks` requires `Authorization: Bearer <token>` and it was missing or wrong. Only returned when the operator has configured `LENS_API_KEYS`. An expired key (#452) is refused with this status too, and the message names the key and when it expired.",
         "headers": {
           "WWW-Authenticate": {
             "description": "The authentication challenge.",
@@ -2955,6 +3127,21 @@
       },
       "PayloadTooLarge": {
         "description": "The request body is larger than the server accepts.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          },
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "The API key is valid but lacks the scope this route needs (`admin`).",
         "content": {
           "application/json": {
             "schema": {
@@ -3080,7 +3267,7 @@
           },
           "topics": {
             "type": "array",
-            "description": "Full decoded topic list. May contain more than four entries \u2014 the four-segment limit applies to RPC filters, not to emitted events.",
+            "description": "Full decoded topic list. May contain more than four entries — the four-segment limit applies to RPC filters, not to emitted events.",
             "items": {
               "$ref": "#/components/schemas/DecodedValue"
             }
@@ -3236,7 +3423,7 @@
           },
           "eventCount": {
             "type": "integer",
-            "description": "Event declarations in the spec. Zero means no event will ever have a typed view \u2014 typically a contract built before soroban-sdk 23."
+            "description": "Event declarations in the spec. Zero means no event will ever have a typed view — typically a contract built before soroban-sdk 23."
           },
           "error": {
             "type": "string",
@@ -3298,7 +3485,7 @@
           },
           "totalIsEstimate": {
             "type": "boolean",
-            "description": "True when `total` came from a short-lived cache rather than a fresh COUNT(*) \u2014 accurate as of a couple of seconds ago, not necessarily this instant. Omitted entirely on an exact, freshly-computed count."
+            "description": "True when `total` came from a short-lived cache rather than a fresh COUNT(*) — accurate as of a couple of seconds ago, not necessarily this instant. Omitted entirely on an exact, freshly-computed count."
           },
           "emptyReason": {
             "type": "string",
@@ -3609,7 +3796,8 @@
                   "unauthorized",
                   "payload_too_large",
                   "rate_limited",
-                  "too_many_webhooks"
+                  "too_many_webhooks",
+                  "forbidden"
                 ]
               },
               "message": {
@@ -3621,7 +3809,7 @@
               },
               "requestId": {
                 "type": "string",
-                "description": "Matches the X-Request-Id response header and every structured log record for this request (#46) \u2014 quote it in a bug report to find the whole story server-side."
+                "description": "Matches the X-Request-Id response header and every structured log record for this request (#46) — quote it in a bug report to find the whole story server-side."
               }
             }
           }
@@ -3680,19 +3868,28 @@
           },
           "type": {
             "type": "string",
-            "enum": ["contract", "system"]
+            "enum": [
+              "contract",
+              "system"
+            ]
           },
           "topics": {
             "type": "array",
             "maxItems": 4,
             "items": {
-              "type": ["string", "null"]
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "topicTypes": {
             "type": "array",
             "items": {
-              "type": ["string", "null"]
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "fromLedger": {
@@ -3773,11 +3970,17 @@
           },
           "order": {
             "type": "string",
-            "enum": ["asc", "desc"]
+            "enum": [
+              "asc",
+              "desc"
+            ]
           },
           "direction": {
             "type": "string",
-            "enum": ["forward", "backward"]
+            "enum": [
+              "forward",
+              "backward"
+            ]
           }
         }
       },
@@ -4160,6 +4363,97 @@
             }
           }
         }
+      },
+      "ApiKeyInfo": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "scope",
+          "expiresAt",
+          "expired",
+          "expiringSoon",
+          "expiresInSeconds"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The key's configured name. The key itself is never shown."
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "read",
+              "admin"
+            ]
+          },
+          "expiresAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the key stops working, or null if it never expires."
+          },
+          "expired": {
+            "type": "boolean"
+          },
+          "expiringSoon": {
+            "type": "boolean",
+            "description": "Expires within the warning window (`LENS_API_KEY_EXPIRY_WARNING_DAYS`, default 14) and has not yet."
+          },
+          "expiresInSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Negative once expired; null if it never expires."
+          }
+        }
+      },
+      "AdminAuditEntry": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "at",
+          "keyName",
+          "action",
+          "target",
+          "requestId"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "Increasing; newer entries have larger ids."
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "keyName": {
+            "type": "string",
+            "description": "Name of the API key that acted (never the key), `webhooks-token` when only `LENS_WEBHOOKS_TOKEN` authorised it, or `anonymous`."
+          },
+          "action": {
+            "type": "string",
+            "examples": [
+              "webhook.create",
+              "webhook.delete"
+            ]
+          },
+          "target": {
+            "type": "string",
+            "description": "What the action was done to, e.g. a webhook id."
+          },
+          "requestId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The request's `X-Request-Id`."
+          }
+        }
       }
     },
     "securitySchemes": {
@@ -4177,7 +4471,7 @@
     },
     "headers": {
       "Link": {
-        "description": "RFC 8288 pagination links: `<\u2026>; rel=\"next\"` when `nextCursor` is set, and `<\u2026>; rel=\"prev\"` when `prevCursor` is set (it pages with `direction=backward`). Each target is this request's URL, as a relative reference, with only `cursor` and `direction` changed. Exposed to browsers through `Access-Control-Expose-Headers`.",
+        "description": "RFC 8288 pagination links: `<…>; rel=\"next\"` when `nextCursor` is set, and `<…>; rel=\"prev\"` when `prevCursor` is set (it pages with `direction=backward`). Each target is this request's URL, as a relative reference, with only `cursor` and `direction` changed. Exposed to browsers through `Access-Control-Expose-Headers`.",
         "schema": {
           "type": "string"
         },

@@ -26,7 +26,7 @@ curl "localhost:8080/contracts/CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2
 | `GET /contracts/{id}/activity` | Event counts per `minute`/`hour`/`day` bucket: `?bucket=hour&from=…&to=…`. Empty buckets are omitted. |
 | `GET /contracts/{id}/topics` | Distinct first-topic values, ranked by frequency. |
 | `GET /contracts/{id}/spec` | Where the contract's spec came from and which events it declares. `404` before any lookup. |
-| `GET /events` | Events across all contracts. |
+| `GET /events` | Events across all contracts. `Accept: text/csv` (or `?format=csv`) returns the same CSV as the export path; `Accept: application/x-ndjson` streams NDJSON. |
 | `GET /events/stream` | Live events as Server-Sent Events, same filters as `/events` plus `contractId`. |
 | `GET /events/{id}` | One event by RPC event id. |
 | `GET /openapi.json` | The spec below, served from disk. |
@@ -316,6 +316,54 @@ instance behaves exactly as before. `/health`, `/openapi.json` and `/docs` are
 never gated, so probes and the spec keep working. Set `LENS_CORS_ORIGIN` to
 tighten CORS. See the table below.
 
+## API keys, expiry and the admin routes
+
+Each `LENS_API_KEYS` entry is one of:
+
+| Entry | Meaning |
+|---|---|
+| `key` | Legacy form: an `admin` key named `legacy` that never expires. |
+| `name:key:scope` | A named key with scope `read` or `admin`. |
+| `name:key:scope:expiry` | The same, but the key stops working at `expiry`: a date (`2027-01-31`, midnight UTC) or an ISO-8601 time (`2027-01-31T12:00:00Z`). |
+
+```bash
+LENS_API_KEYS='ops:7f3c…:admin,dashboard:91ab…:read:2027-03-31,partner:c2d0…:read:2027-01-15T09:00:00Z'
+```
+
+**Expiry (#452).** An expired key is refused with `401` and a message that names
+it and says when it expired, e.g. *The API key "partner" expired at
+2027-01-15T09:00:00.000Z.* At startup the API logs a warning for every key that
+has expired or expires within `LENS_API_KEY_EXPIRY_WARNING_DAYS` (default 14).
+An expiry it cannot read stops startup, so a typo never turns into a key that
+never expires.
+
+**Admin routes.** These need an `admin`-scoped key, give `403` for a `read`
+key, and do not exist (`404`) when `LENS_API_KEYS` is unset:
+
+| Route | What it returns |
+|---|---|
+| `GET /admin/keys` | Every key's `name`, `scope`, `expiresAt`, `expired`, `expiringSoon` and `expiresInSeconds`, soonest expiry first. Never the key. `?expiringWithinDays=30` lists only keys about to expire. |
+| `GET /admin/audit-log` | The audit log, newest first: `{ entries, nextCursor }`. Page with `?before=<nextCursor>`, filter with `?action=webhook.delete`, size with `?limit=` (1–500, default 50). |
+
+**Audit log (#451).** Every admin action is recorded with the acting key's name
+(never the key), the action, its target and the time, plus the request's
+`X-Request-Id`. Today the actions are `webhook.create` and `webhook.delete`.
+A webhook call authorised only by `LENS_WEBHOOKS_TOKEN` is recorded as
+`webhooks-token`. Entries are stored in the `admin_audit_log` table of the
+same database (schema v13; the indexer or `lens migrate` applies it). The API
+still opens the event tables read-only: the audit log has its own narrow
+connection that only appends to and reads that one table. On a database not yet
+migrated to v13 the API logs a warning and keeps the entries in memory until
+it restarts.
+
+## Request body size
+
+`POST` routes (`/webhooks`, `/graphql`) accept bodies up to `LENS_MAX_BODY_BYTES`,
+which defaults to **102400 bytes (100 KiB)**. Anything larger gets `413` with
+`code: "payload_too_large"` (#450). A `Content-Length` over the limit is refused
+before the body is read. A chunked body is counted as it arrives and refused as
+soon as it passes the limit, so an oversized upload is never buffered whole.
+
 ## Why plain `node:http`
 
 Read-only GET routes and a regex table. A dependency-light stack is a stated
@@ -332,7 +380,9 @@ goal, and the key check, token bucket and event stream are each small enough
 | `--cors` | `LENS_CORS_ORIGIN` | `*` |
 | | `LENS_RATE_LIMIT_RPS` | off. Requests per second allowed per client IP. |
 | | `LENS_RATE_LIMIT_BURST` | `ceil(LENS_RATE_LIMIT_RPS)`. Bucket size: requests allowed back to back. |
-| | `LENS_API_KEYS` | off. Comma-separated keys; when set, data routes require one. |
+| | `LENS_API_KEYS` | off. Comma-separated keys (`key`, `name:key:scope` or `name:key:scope:expiry`); when set, data routes require one. |
+| | `LENS_API_KEY_EXPIRY_WARNING_DAYS` | `14`. Keys expiring within this many days are logged at startup and flagged `expiringSoon`. |
+| | `LENS_MAX_BODY_BYTES` | `102400` (100 KiB). Largest `POST` body; larger gets `413`. |
 | | `LENS_NDJSON_MAX_ROWS` | `1000000`. Most events one `application/x-ndjson` response carries. |
 | | `LENS_TRUST_PROXY` | off. `1` to key the limiter on `X-Forwarded-For`; only behind a proxy that sets it. |
 | `--shutdown-timeout` | `LENS_SHUTDOWN_TIMEOUT_MS` | `10000` |
