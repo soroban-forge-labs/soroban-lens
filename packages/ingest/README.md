@@ -117,6 +117,8 @@ larger sets across multiple filters automatically.
 | `--once` | — | off — exit once caught up |
 | `--no-resume` | — | off — ignore stored cursors |
 | `--max-events` | — | unlimited |
+| `--max-rps` | `LENS_RPC_MAX_RPS` | no cap |
+| `--log-level` | `LENS_LOG_LEVEL` | `info` |
 
 `mainnet` has no free public RPC with useful retention. Set `LENS_RPC_URL` to
 your own node or a provider before pointing this at mainnet.
@@ -125,6 +127,24 @@ The base poll interval is used after a page containing events. Consecutive
 empty pages double the idle wait, capped at `--poll-max-interval`. An event
 resets the wait to the base interval. Set the cap equal to the base interval
 to retain the fixed-interval behaviour.
+
+`--max-rps` caps requests per second to the RPC provider across every contract
+stream together, retries included, so adding contracts does not multiply the
+load past a paid plan's quota. Requests over the cap wait for their turn; none
+fail because of it. Time spent waiting shows on /metrics as
+`lens_rpc_rate_limit_wait_seconds_total`.
+
+`--log-level debug` writes one line per `getEvents` page to stderr, for telling a
+slow RPC node from a slow store:
+
+```
+[ingest] debug getEvents stream=CDLZ…CYSC latency_ms=412 events=200 ledgers=4695317..4695388
+```
+
+`stream` is the contract the page was for (`*` when unfiltered), `latency_ms`
+covers the whole call including retries and rate-limit waits, and `ledgers` runs
+from the first to the last event (to the node's tip on an empty page). Nothing
+extra is written at `info`.
 
 ## Tests
 

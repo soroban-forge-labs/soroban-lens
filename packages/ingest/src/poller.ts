@@ -12,6 +12,7 @@ import { RetryExhaustedError, sleep as defaultSleep } from './retry.js';
 import type { EventBatch, EventFilter, PollerOptions, RawEvent, RetentionState } from './types.js';
 import type { IngestMetrics } from './metrics.js';
 import { AdaptivePageSize } from './page-size.js';
+import { logRpcPages } from './request-log.js';
 import { DEFAULT_REORG_DEPTH, describeReorg, diffLedgerWindow, isEmptyDiff, type ReorgStore } from './reorg.js';
 
 /**
@@ -212,6 +213,12 @@ export interface PollerDeps {
   now?: () => number;
   signal?: AbortSignal;
   log?: (message: string) => void;
+  /**
+   * Debug-level log (#349): one line per `getEvents` page with the stream,
+   * latency, event count and ledger range. Off unless given; nothing it
+   * writes goes to `log`.
+   */
+  debug?: (message: string) => void;
   metrics?: IngestMetrics;
   /**
    * Where stored events are read back for reorg checks (#3). Without one there
@@ -356,7 +363,7 @@ export class EventPoller {
   constructor(options: PollerOptions, deps: PollerDeps) {
     assertContractIds(options.contractIds);
     this.#options = options;
-    this.#client = deps.client;
+    this.#client = deps.debug ? logRpcPages(deps.client, deps.debug) : deps.client;
     this.#cursors = deps.cursors ?? new MemoryCursorStore();
     this.#explicitCursorKey = deps.cursorKey !== undefined;
     this.#key = deps.cursorKey ?? defaultCursorKey(deps.client.rpcUrl, options.contractIds, {
@@ -386,6 +393,19 @@ export class EventPoller {
 
   get cursorKey(): string {
     return this.#key;
+  }
+
+  /**
+   * Counts the events dedupe dropped from this round, per contract (#351). A
+   * sudden rise usually means a cursor that stopped advancing.
+   */
+  #countDuplicates(all: readonly RawEvent[], fresh: readonly RawEvent[]): void {
+    if (!this.#metrics || all.length === fresh.length) return;
+    // Counted, not matched: the same event object can appear twice in a page.
+    const dropped = new Map<string, number>();
+    for (const e of all) dropped.set(e.contractId, (dropped.get(e.contractId) ?? 0) + 1);
+    for (const e of fresh) dropped.set(e.contractId, dropped.get(e.contractId)! - 1);
+    for (const [contractId, n] of dropped) this.#metrics.eventsDeduplicated(n, contractId);
   }
 
   /**
@@ -727,6 +747,7 @@ export class EventPoller {
       }
       const caughtUp = results.every((r) => r.batch.events.length < pageSize);
       const fresh = allEvents.filter((event) => seen.add(event.id));
+      this.#countDuplicates(allEvents, fresh);
       const lastLedger = allEvents.at(-1)?.ledger ?? 0;
 
       if (!caughtUp && pageSize >= MAX_PAGE_SIZE) {

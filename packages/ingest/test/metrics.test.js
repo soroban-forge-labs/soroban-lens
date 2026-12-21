@@ -48,12 +48,12 @@ test('histogram buckets are cumulative with an infinite bucket equal to count', 
   metrics.rpcDuration('getEvents', 0.05);
   metrics.rpcDuration('getEvents', 40);
   const text = metrics.render();
-  assert.match(text, /bucket\{method="getEvents",le="0.01"\} 0\n/);
-  assert.match(text, /bucket\{method="getEvents",le="0.05"\} 1\n/);
-  assert.match(text, /bucket\{method="getEvents",le="30"\} 1\n/);
-  assert.match(text, /bucket\{method="getEvents",le="\+Inf"\} 2\n/);
-  assert.match(text, /duration_seconds_sum\{method="getEvents"\} 40.05\n/);
-  assert.match(text, /duration_seconds_count\{method="getEvents"\} 2\n/);
+  assert.match(text, /bucket\{method="getEvents",endpoint="unknown",le="0.01"\} 0\n/);
+  assert.match(text, /bucket\{method="getEvents",endpoint="unknown",le="0.05"\} 1\n/);
+  assert.match(text, /bucket\{method="getEvents",endpoint="unknown",le="30"\} 1\n/);
+  assert.match(text, /bucket\{method="getEvents",endpoint="unknown",le="\+Inf"\} 2\n/);
+  assert.match(text, /duration_seconds_sum\{method="getEvents",endpoint="unknown"\} 40.05\n/);
+  assert.match(text, /duration_seconds_count\{method="getEvents",endpoint="unknown"\} 2\n/);
   assert.ok(text.endsWith('\n'));
 });
 

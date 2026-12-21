@@ -7,6 +7,8 @@
  */
 import { parseArgs } from 'node:util';
 import { LensRpcClient } from './rpc-client.js';
+import { parseMaxRequestsPerSecond } from './rate-limit.js';
+import { parseLogLevel } from './request-log.js';
 import { EventPoller } from './poller.js';
 import { FileCursorStore, MemoryCursorStore } from './cursor.js';
 import { resolveNetwork, NETWORKS } from './networks.js';
@@ -112,6 +114,10 @@ Options:
       --retry-attempts <n> Total RPC attempts including the first (default: 5).
       --retry-base-delay <ms>  First retry delay (default: 250).
       --retry-max-delay <ms>   Ceiling on any one retry delay (default: 30000).
+      --max-rps <n>        Cap on RPC requests per second across every contract
+                           stream; requests over it wait (default: no cap).
+      --log-level <level>  info | debug. debug logs each getEvents page's latency,
+                           event count and ledger range (default: info).
       --cursor-dir <path>  Where to persist resume state (default: ./data).
       --no-resume          Ignore and do not write any stored cursor.
       --once               Exit once caught up to the current tip.
@@ -132,6 +138,7 @@ Environment:
   LENS_RPC_CA_FILE, LENS_RPC_REQUEST_TIMEOUT_MS, LENS_SUMMARY_INTERVAL_MS
   LENS_RETRY_ATTEMPTS, LENS_RETRY_BASE_DELAY_MS, LENS_RETRY_MAX_DELAY_MS
   LENS_STALLED_THRESHOLD_MS
+  LENS_RPC_MAX_RPS, LENS_LOG_LEVEL
   LENS_MAX_BATCH_BYTES
   LENS_METRICS_PORT, LENS_METRICS_HOST
   HTTPS_PROXY, HTTP_PROXY, NO_PROXY (inherited from the environment for RPC requests)
@@ -167,6 +174,8 @@ async function main(argv: string[]): Promise<number> {
       'retry-attempts': { type: 'string' },
       'retry-base-delay': { type: 'string' },
       'retry-max-delay': { type: 'string' },
+      'max-rps': { type: 'string' },
+      'log-level': { type: 'string' },
       'cursor-dir': { type: 'string' },
       'no-resume': { type: 'boolean' },
       once: { type: 'boolean' },
@@ -320,6 +329,16 @@ async function main(argv: string[]): Promise<number> {
     ...numeric('maxDelayMs', values['retry-max-delay'] ?? process.env.LENS_RETRY_MAX_DELAY_MS),
   };
 
+  let maxRequestsPerSecond: number | undefined;
+  let logLevel: ReturnType<typeof parseLogLevel>;
+  try {
+    maxRequestsPerSecond = parseMaxRequestsPerSecond(values['max-rps'] ?? process.env.LENS_RPC_MAX_RPS);
+    logLevel = parseLogLevel(values['log-level'] ?? process.env.LENS_LOG_LEVEL);
+  } catch (error) {
+    process.stderr.write(`error: ${error instanceof Error ? error.message : String(error)}\n`);
+    return 2;
+  }
+
   const caFile = values['rpc-ca-file'] ?? process.env.LENS_RPC_CA_FILE;
 
   const port = parseMetricsPort(values['metrics-port'] ?? process.env.LENS_METRICS_PORT);
@@ -327,6 +346,8 @@ async function main(argv: string[]): Promise<number> {
   const client = new LensRpcClient({
     metrics,
     rpcUrl: network.rpcUrl,
+    // One limit for every contract stream, not one per stream (#348).
+    ...(maxRequestsPerSecond !== undefined ? { maxRequestsPerSecond } : {}),
     ...(Object.keys(headers).length > 0 ? { headers } : {}),
     ...(caFile !== undefined && caFile.trim() !== '' ? { caFile } : {}),
     ...(rpcRequestTimeoutMs !== undefined ? { requestTimeoutMs: rpcRequestTimeoutMs } : {}),
@@ -442,6 +463,7 @@ async function main(argv: string[]): Promise<number> {
       metrics,
       signal: abortController.signal,
       log: (m) => process.stderr.write(`[ingest] ${m}\n`),
+      ...(logLevel === 'debug' ? { debug: (m: string) => process.stderr.write(`[ingest] debug ${m}\n`) } : {}),
     },
   );
 
