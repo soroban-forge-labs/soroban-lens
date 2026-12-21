@@ -62,8 +62,8 @@ async function withReceiver(responder, run) {
   }
 }
 
-async function withApi(webhooks, run) {
-  const store = new SqliteEventStore({ path: ':memory:' });
+async function withApi(webhooks, run, storeOptions = {}) {
+  const store = new SqliteEventStore({ path: ':memory:', ...storeOptions });
   const server = createApiServer({ store, webhooks });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -377,4 +377,29 @@ test('the timestamp cannot be swapped without breaking the signature', () => {
   // Any matching v1 is enough, so a sender can dual-sign while rotating a secret.
   const other = signWebhookPayload('another-secret-of-length', t, body);
   assert.ok(verifyWebhookSignature(secret, `t=${t},v1=${other},v1=${sig}`, body, { nowSeconds: t }));
+});
+
+test('a webhook with a typed field filter only receives matching events', async () => {
+  const fixtureSpecs = JSON.parse(readFileSync(new URL('../../../fixtures/testnet-specs.json', import.meta.url), 'utf8')).specs;
+  const spec = fixtureSpecs.find((record) => record.contractId === SAC);
+  await withReceiver(() => ({}), async ({ received, url }) => {
+    await withApi(FAST, async ({ store, call }) => {
+      await store.saveContractSpec(spec);
+      const reg = await call('POST', '/webhooks', {
+        url,
+        filter: { typedField: 'amount', typedGte: '1000000' },
+      });
+      assert.equal(reg.res.status, 201);
+
+      await store.insertEvents(sacEvents);
+      await waitFor(() => received.length >= 1);
+      await new Promise((r) => setTimeout(r, 100));
+
+      assert.ok(received.length > 0, 'at least one event delivered');
+      assert.ok(received.every((r) => {
+        const amount = r.json.event.typed?.fields.find((f) => f.name === 'amount')?.value;
+        return typeof amount === 'string' && BigInt(amount) >= 1_000_000n;
+      }), 'every delivered event matches the typed filter');
+    });
+  }, { typedFieldIndex: true });
 });

@@ -329,3 +329,26 @@ test('topicType carries the ScVal type exactly where topicKey has a value (#146)
   assert.equal(topicType({ type: 'vec', value: [1] }), null);
   assert.equal(topicType(undefined), null);
 });
+
+// ---------------------------------------------------------------------------
+// #147: pooled decoding must preserve order and match single-threaded output
+// ---------------------------------------------------------------------------
+
+import { decodeEventsPooled } from '../dist/index.js';
+
+test('pooled decoding matches single-threaded decodeEvent output, in order (#147)', async () => {
+  const undecodable = {
+    id: 'bad-pooled', type: 'contract', ledger: 1, ledgerClosedAt: '2026-09-15T19:22:52Z',
+    contractId: 'CA', topic: ['not-valid-xdr!!'], value: 'also-bad!!',
+    txHash: 'ff', transactionIndex: 0, operationIndex: 0, inSuccessfulContractCall: true,
+  };
+  const inputs = [...fixture.events, undecodable];
+
+  const expected = inputs.map((raw) => decodeEvent(raw));
+  const pooled = await decodeEventsPooled(inputs, { poolSize: 4 });
+
+  assert.equal(pooled.length, expected.length);
+  assert.deepEqual(pooled, expected);
+  assert.deepEqual(pooled.map((e) => e.id), inputs.map((e) => e.id));
+  assert.ok(pooled.at(-1).decodeError, 'undecodable events must keep their decodeError through the pool');
+});
