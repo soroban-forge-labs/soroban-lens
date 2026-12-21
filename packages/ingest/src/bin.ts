@@ -41,6 +41,8 @@ function parseHeaders(flags: string[] | undefined, env: string | undefined): Rec
   return headers;
 }
 
+import { StartDateError, findStartLedger, parseStartDate, rpcLedgerCloseTimes } from './start-date.js';
+
 /** Header names only. Values authenticate to a paid provider. */
 function redactHeaders(headers: Record<string, string>): string {
   return Object.keys(headers)
@@ -85,6 +87,9 @@ Options:
   -r, --rpc-url <url>      Override the network's RPC URL. The node's passphrase
                            must match --network, or the run fails before indexing.
       --start-ledger <n>   First ledger to read when no cursor is stored.
+      --start-date <date>  Or the first ledger closed at or after this ISO 8601 date
+                           (2026-03-01, 2026-03-01T09:30:00Z), found with getLedgers.
+                           (env LENS_START_DATE)
       --page-size <n>      Events per RPC page, 1-10000 (default: 200).
       --poll-interval <ms> Wait after catching up to the tip (default: 2000).
       --poll-max-interval <ms> Maximum idle wait after repeated empty polls (default: 30000).
@@ -131,6 +136,7 @@ async function main(argv: string[]): Promise<number> {
       network: { type: 'string', short: 'n' },
       'rpc-url': { type: 'string', short: 'r' },
       'start-ledger': { type: 'string' },
+      'start-date': { type: 'string' },
       'page-size': { type: 'string' },
       'poll-interval': { type: 'string' },
       'poll-max-interval': { type: 'string' },
@@ -272,6 +278,34 @@ async function main(argv: string[]): Promise<number> {
 
   const dataDir = values['cursor-dir'] ?? process.env.LENS_DATA_DIR ?? './data';
   const cursors = values['no-resume'] ? new MemoryCursorStore() : new FileCursorStore(dataDir);
+
+  // #362: a start date becomes a ledger by binary search over getLedgers close
+  // times, before anything is read; it only places streams with no cursor yet.
+  const startDate = values['start-date'] ?? process.env.LENS_START_DATE;
+  if (startDate !== undefined && startDate.trim() !== '') {
+    try {
+      if (startLedger !== undefined) throw new StartDateError('use either --start-date or --start-ledger, not both');
+      const found = await findStartLedger(
+        rpcLedgerCloseTimes({ rpcUrl: network.rpcUrl, ...(Object.keys(headers).length > 0 ? { headers } : {}), retry }),
+        parseStartDate(startDate),
+      );
+      startLedger = found.ledger;
+      process.stderr.write(
+        `[ingest] start date ${startDate} is ledger ${found.ledger} (closed ${new Date(found.closeTime * 1000).toISOString()}), ` +
+          `found in ${found.lookups} lookups\n`,
+      );
+    } catch (error) {
+      if (!(error instanceof StartDateError)) throw error;
+      process.stderr.write(`error: ${error.message}\n`);
+      return 2;
+    }
+    try {
+      validateEndLedgerRange(endLedger, startLedger, values['no-resume'] === true);
+    } catch (error) {
+      process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+      return 2;
+    }
+  }
 
   const abortController = new AbortController();
   let shutdownRequested = false;

@@ -126,6 +126,8 @@ const noopLogger: Logger = { debug() {}, info() {}, warn() {}, error() {} };
 /** Ids per DELETE in `deleteEvents`, well under SQLite's 32 766 bound-parameter ceiling. */
 const DELETE_CHUNK = 500;
 
+import { assertTransactionSources, type TransactionSource } from './transaction-sources.js';
+
 export class SqliteEventStore implements EventStore {
   readonly #db: DatabaseSync;
   readonly #path: string;
@@ -992,6 +994,41 @@ export class SqliteEventStore implements EventStore {
     }
     this.#countCache.clear();
     return removed;
+  }
+
+  async saveTransactionSources(sources: TransactionSource[]): Promise<number> {
+    this.#ensureWritable('saveTransactionSources');
+    assertTransactionSources(sources);
+    if (sources.length === 0) return 0;
+    const insert = this.#db.prepare(
+      'INSERT OR IGNORE INTO transaction_sources (tx_hash, source_account, ledger) VALUES (?, ?, ?)',
+    );
+    let added = 0;
+    this.#db.exec('BEGIN');
+    try {
+      for (const s of sources) added += Number(insert.run(s.txHash, s.sourceAccount, s.ledger).changes);
+      this.#db.exec('COMMIT');
+    } catch (error) {
+      this.#db.exec('ROLLBACK');
+      throw error;
+    }
+    return added;
+  }
+
+  async getTransactionSources(txHashes: string[]): Promise<Map<string, string>> {
+    const found = new Map<string, string>();
+    const unique = [...new Set(txHashes)];
+    // Bound the placeholder count per statement.
+    for (let i = 0; i < unique.length; i += 500) {
+      const chunk = unique.slice(i, i + 500);
+      const rows = this.#db
+        .prepare(
+          `SELECT tx_hash, source_account FROM transaction_sources WHERE tx_hash IN (${chunk.map(() => '?').join(', ')})`,
+        )
+        .all(...chunk) as { tx_hash: string; source_account: string }[];
+      for (const row of rows) found.set(row.tx_hash, row.source_account);
+    }
+    return found;
   }
 
   async pruneBefore(ledger: number): Promise<number> {

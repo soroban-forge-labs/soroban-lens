@@ -71,6 +71,24 @@ export type { RetryOptions, RpcErrorKind, RpcErrorClass } from './retry.js';
 
 export { IngestMetrics } from './metrics.js';
 export { startMetricsServer, closeMetricsServer, parseMetricsPort } from './metrics-server.js';
+export { PageRetry, DEFAULT_PAGE_RETRIES } from './page-retry.js';
+export type { PageHandler, PageRetryOptions } from './page-retry.js';
+export {
+  TransactionSourceResolver,
+  rpcTransactionFetcher,
+  sourceAccountOf,
+  DEFAULT_TX_SOURCE_CACHE_SIZE,
+  DEFAULT_TX_SOURCE_CONCURRENCY,
+} from './tx-source.js';
+export type {
+  RawTransactionResponse,
+  RpcTransactionFetcherOptions,
+  TransactionFetcher,
+  TransactionSourceInfo,
+  TransactionSourceResolverOptions,
+} from './tx-source.js';
+export { StartDateError, findStartLedger, parseStartDate, rpcLedgerCloseTimes } from './start-date.js';
+export type { LedgerCloseTime, LedgerCloseTimes, RpcLedgerCloseTimesOptions, StartLedger } from './start-date.js';
 
 export { FailoverRpcClient } from './rpc-pool.js';
 export type { RpcPoolOptions } from './rpc-pool.js';

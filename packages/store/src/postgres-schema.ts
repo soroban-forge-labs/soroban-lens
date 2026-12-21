@@ -274,4 +274,20 @@ export const POSTGRES_MIGRATIONS: PostgresMigration[] = [
       DROP TABLE IF EXISTS typed_event_fields;
     `,
   },
+  {
+    version: 13,
+    name: 'transaction-sources',
+    up: `
+      CREATE TABLE transaction_sources (
+        tx_hash TEXT PRIMARY KEY,
+        source_account TEXT NOT NULL,
+        ledger BIGINT NOT NULL
+      );
+      CREATE INDEX idx_transaction_sources_account
+        ON transaction_sources (source_account, ledger);
+    `,
+    down: `
+      DROP TABLE IF EXISTS transaction_sources;
+    `,
+  },
 ];

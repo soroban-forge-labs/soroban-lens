@@ -67,6 +67,12 @@ export class IngestMetrics {
     this.#rpcAvailable = true;
   }
   rpcExhausted(): void { this.#rpcAvailable = false; }
+  #pageRetries = 0;
+  #txSourceLookups = 0;
+  /** A page's handler failed and the page is being fetched again (#364). */
+  pageRetried(): void { this.#pageRetries++; }
+  /** One `getTransaction` call made to find a transaction's source account (#358). */
+  txSourceLookup(): void { this.#txSourceLookups++; }
   isReady(maxAgeMs: number, now = performance.now()): boolean {
     return this.#rpcAvailable && this.#lastPageFetchedAt !== undefined &&
       now - this.#lastPageFetchedAt <= maxAgeMs;
@@ -97,6 +103,12 @@ export class IngestMetrics {
       '# HELP lens_rpc_stalled Whether the RPC node tip has stopped advancing beyond the configured threshold.',
       '# TYPE lens_rpc_stalled gauge',
       `lens_rpc_stalled ${Number(this.#stalled)}`,
+      '# HELP lens_page_retries_total Pages fetched again from their starting cursor after storing them failed.',
+      '# TYPE lens_page_retries_total counter',
+      `lens_page_retries_total ${this.#pageRetries}`,
+      '# HELP lens_tx_source_lookups_total getTransaction calls made to record transaction source accounts.',
+      '# TYPE lens_tx_source_lookups_total counter',
+      `lens_tx_source_lookups_total ${this.#txSourceLookups}`,
       '# HELP lens_metrics_ready Whether a page has been acknowledged.',
       '# TYPE lens_metrics_ready gauge',
       `lens_metrics_ready ${Number(this.#ready)}`,

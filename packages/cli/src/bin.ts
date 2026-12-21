@@ -76,6 +76,10 @@ Options:
       --topic <t>         Topic filter, positional and repeatable; '*' matches any one
                           position. (env LENS_TOPICS)
       --type <t>          Event type filter: contract | system | diagnostic. (env LENS_EVENT_TYPE)
+      --start-date <date> index: begin at the first ledger closed at or after this ISO 8601
+                          date (2026-03-01 or 2026-03-01T09:30:00Z), found with getLedgers.
+                          Instead of --start-ledger; only for streams with no saved cursor.
+                          (env LENS_START_DATE)
       --page-size <n>     Events per RPC page, 1-10000. (env LENS_PAGE_SIZE)
       --page-size-min <n> Let the page size adapt, no lower than this. (env LENS_PAGE_SIZE_MIN)
       --page-size-max <n> Let the page size adapt, no higher than this. (env LENS_PAGE_SIZE_MAX)
@@ -124,6 +128,8 @@ class ExportUsageError extends Error {
   override readonly name = 'ExportUsageError';
 }
 
+import { StartDateError, applyStartDate } from './start-date.js';
+
 async function main(argv: string[]): Promise<number> {
   const command = argv[0];
   const rest = command && !command.startsWith('-') ? argv.slice(1) : argv;
@@ -140,6 +146,7 @@ async function main(argv: string[]): Promise<number> {
       db: { type: 'string', short: 'd' },
       'data-dir': { type: 'string' },
       'start-ledger': { type: 'string' },
+      'start-date': { type: 'string' },
       'end-ledger': { type: 'string' },
       topic: { type: 'string', multiple: true },
       type: { type: 'string' },
@@ -320,6 +327,17 @@ async function main(argv: string[]): Promise<number> {
     }
 
     case 'index': {
+      try {
+        await applyStartDate(config, values['start-date'] ?? process.env.LENS_START_DATE, (m) =>
+          process.stderr.write(`[lens] ${m}\n`),
+        );
+      } catch (error) {
+        if (error instanceof StartDateError) {
+          process.stderr.write(`error: ${error.message}\n`);
+          return 2;
+        }
+        throw error;
+      }
       const controller = new AbortController();
       for (const signal of ['SIGINT', 'SIGTERM'] as const) {
         process.on(signal, () => {
