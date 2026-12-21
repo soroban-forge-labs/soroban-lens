@@ -374,6 +374,18 @@ export const MIGRATIONS: Migration[] = [
       DROP TABLE IF EXISTS typed_event_fields;
     `,
   },
+  {
+    version: 13,
+    name: 'partition-events-by-ledger',
+    // #401 is a Postgres-only change: the matching Postgres migration
+    // converts `events` to native range partitioning by `ledger`, which
+    // `node:sqlite` has no equivalent for. This is a deliberate no-op kept
+    // only so `schema_migrations` stays numbered the same across both
+    // backends (see the module comment in postgres-schema.ts) — SQLite's
+    // own pruning already deletes by ledger range without partitions.
+    up: ``,
+    down: ``,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION: number = MIGRATIONS.reduce(
