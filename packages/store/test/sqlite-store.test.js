@@ -1794,6 +1794,27 @@ test('importSnapshot is idempotent — importing the same file twice does not du
   await rm(dir, { recursive: true, force: true });
 });
 
+test('importSnapshot reports malformed NDJSON with a line number', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'lens-snap-'));
+  const badPath = join(dir, 'bad.ndjson');
+  const source = await seeded();
+  await source.exportSnapshot(join(dir, 'ok.ndjson'));
+  // Write a file with a good line, then a malformed line.
+  const { writeFileSync } = await import('node:fs');
+  const good = readFileSync(join(dir, 'ok.ndjson'), 'utf8').trim().split('\n')[0];
+  writeFileSync(badPath, good + '\n{not json\n', 'utf8');
+
+  const target = new SqliteEventStore({ path: ':memory:' });
+  await assert.rejects(() => target.importSnapshot(badPath), (err) => {
+    assert.match(err.message, /invalid NDJSON/);
+    assert.match(err.message, /:2:/);
+    return true;
+  });
+
+  await target.close();
+  await rm(dir, { recursive: true, force: true });
+});
+
 test('an empty database exports an empty, valid snapshot', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'lens-snap-'));
   const snapshotPath = join(dir, 'snapshot.ndjson');

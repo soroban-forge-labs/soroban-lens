@@ -276,6 +276,161 @@ export const POSTGRES_MIGRATIONS: PostgresMigration[] = [
   },
   {
     version: 13,
+    name: 'partition-events-by-ledger',
+    up: `
+      -- #401: convert events to a native range-partitioned table, keyed on
+      -- ledger, so pruning old ledgers can become DETACH + DROP PARTITION
+      -- instead of a row-by-row DELETE, and the planner can prune whole
+      -- partitions out of a ledger-range query.
+      --
+      -- Postgres requires any unique constraint on a partitioned table's
+      -- partition key, so the primary key becomes (id, ledger). The three
+      -- tables that referenced events(id) each gain a ledger column so their
+      -- own FK can become the matching composite (event_id, ledger) and keep
+      -- ON DELETE CASCADE working exactly as before.
+      --
+      -- A single DEFAULT partition is created up front rather than one range
+      -- per ledger: it is always correct for any ledger value without this
+      -- migration having to guess future ranges. Ranged partitions for real
+      -- ledger windows (e.g. one per few million ledgers) can be split out of
+      -- the default with CREATE TABLE ... PARTITION OF events FOR VALUES
+      -- FROM (...) TO (...) plus a data migration out of the default, at
+      -- whatever cadence an operator wants — that's an operational task, not
+      -- something this migration can do once for a store it has never seen.
+
+      ALTER TABLE event_addresses ADD COLUMN ledger INTEGER;
+      ALTER TABLE event_topics ADD COLUMN ledger INTEGER;
+      ALTER TABLE typed_event_fields ADD COLUMN ledger INTEGER;
+
+      UPDATE event_addresses a SET ledger = e.ledger FROM events e WHERE e.id = a.event_id;
+      UPDATE event_topics a SET ledger = e.ledger FROM events e WHERE e.id = a.event_id;
+      UPDATE typed_event_fields a SET ledger = e.ledger FROM events e WHERE e.id = a.event_id;
+
+      ALTER TABLE event_addresses ALTER COLUMN ledger SET NOT NULL;
+      ALTER TABLE event_topics ALTER COLUMN ledger SET NOT NULL;
+      ALTER TABLE typed_event_fields ALTER COLUMN ledger SET NOT NULL;
+
+      ALTER TABLE event_addresses DROP CONSTRAINT event_addresses_event_id_fkey;
+      ALTER TABLE event_topics DROP CONSTRAINT event_topics_event_id_fkey;
+      ALTER TABLE typed_event_fields DROP CONSTRAINT typed_event_fields_event_id_fkey;
+
+      ALTER TABLE events RENAME TO events_unpartitioned;
+
+      CREATE TABLE events (
+        id                   TEXT COLLATE "C" NOT NULL,
+        contract_id          TEXT    NOT NULL,
+        type                 TEXT    NOT NULL CHECK (type IN ('contract', 'system')),
+        ledger               INTEGER NOT NULL,
+        ledger_closed_at     TEXT    NOT NULL,
+        closed_at_unix       BIGINT  NOT NULL,
+        tx_hash              TEXT    NOT NULL,
+        transaction_index    INTEGER NOT NULL,
+        operation_index      INTEGER NOT NULL,
+        in_successful_call   BOOLEAN NOT NULL,
+
+        topics_json          JSONB   NOT NULL,
+        topics_xdr_json      TEXT    NOT NULL,
+        topic_count          INTEGER NOT NULL,
+
+        topic0               TEXT,
+        topic1               TEXT,
+        topic2               TEXT,
+        topic3               TEXT,
+
+        topic0_type          TEXT,
+        topic1_type          TEXT,
+        topic2_type          TEXT,
+        topic3_type          TEXT,
+
+        value_type           TEXT    NOT NULL,
+        value_json           JSONB   NOT NULL,
+        value_xdr            TEXT    NOT NULL,
+
+        decode_error         TEXT,
+        indexed_at           TEXT    NOT NULL,
+
+        PRIMARY KEY (id, ledger)
+      ) PARTITION BY RANGE (ledger);
+
+      CREATE TABLE events_default PARTITION OF events DEFAULT;
+
+      CREATE INDEX idx_events_contract_id_desc ON events (contract_id, id DESC);
+      CREATE INDEX idx_events_ledger           ON events (ledger);
+      CREATE INDEX idx_events_topic0           ON events (topic0, id DESC);
+      CREATE INDEX idx_events_contract_topic0  ON events (contract_id, topic0, id DESC);
+      CREATE INDEX idx_events_tx_hash          ON events (tx_hash);
+      CREATE INDEX idx_events_topics_gin       ON events USING GIN (topics_json jsonb_path_ops);
+      CREATE INDEX idx_events_indexed_at       ON events (indexed_at DESC);
+      CREATE INDEX idx_events_closed_at_unix   ON events (closed_at_unix, id DESC);
+
+      INSERT INTO events (
+        id, contract_id, type, ledger, ledger_closed_at, closed_at_unix,
+        tx_hash, transaction_index, operation_index, in_successful_call,
+        topics_json, topics_xdr_json, topic_count, topic0, topic1, topic2, topic3,
+        topic0_type, topic1_type, topic2_type, topic3_type,
+        value_type, value_json, value_xdr, decode_error, indexed_at
+      )
+      SELECT
+        id, contract_id, type, ledger, ledger_closed_at, closed_at_unix,
+        tx_hash, transaction_index, operation_index, in_successful_call,
+        topics_json, topics_xdr_json, topic_count, topic0, topic1, topic2, topic3,
+        topic0_type, topic1_type, topic2_type, topic3_type,
+        value_type, value_json, value_xdr, decode_error, indexed_at
+      FROM events_unpartitioned;
+
+      DROP TABLE events_unpartitioned;
+
+      ALTER TABLE event_addresses
+        ADD CONSTRAINT event_addresses_event_fk
+        FOREIGN KEY (event_id, ledger) REFERENCES events (id, ledger) ON DELETE CASCADE;
+      ALTER TABLE event_topics
+        ADD CONSTRAINT event_topics_event_fk
+        FOREIGN KEY (event_id, ledger) REFERENCES events (id, ledger) ON DELETE CASCADE;
+      ALTER TABLE typed_event_fields
+        ADD CONSTRAINT typed_event_fields_event_fk
+        FOREIGN KEY (event_id, ledger) REFERENCES events (id, ledger) ON DELETE CASCADE;
+    `,
+    // Best-effort reversal: collapses back to one plain table. The trigram
+    // indexes from migration 5 are optional and are not recreated here if
+    // that migration was skipped on this install — same as the up side,
+    // which does not recreate them either (they are independent, unaffected
+    // by partitioning and left exactly where the earlier migration put them
+    // when it is still applied at this point in the chain).
+    down: `
+      ALTER TABLE event_addresses DROP CONSTRAINT event_addresses_event_fk;
+      ALTER TABLE event_topics DROP CONSTRAINT event_topics_event_fk;
+      ALTER TABLE typed_event_fields DROP CONSTRAINT typed_event_fields_event_fk;
+
+      CREATE TABLE events_unpartitioned (LIKE events INCLUDING DEFAULTS);
+      INSERT INTO events_unpartitioned SELECT * FROM events;
+      DROP TABLE events;
+      ALTER TABLE events_unpartitioned RENAME TO events;
+
+      ALTER TABLE events ADD PRIMARY KEY (id);
+
+      CREATE INDEX idx_events_contract_id_desc ON events (contract_id, id DESC);
+      CREATE INDEX idx_events_ledger           ON events (ledger);
+      CREATE INDEX idx_events_topic0           ON events (topic0, id DESC);
+      CREATE INDEX idx_events_contract_topic0  ON events (contract_id, topic0, id DESC);
+      CREATE INDEX idx_events_tx_hash          ON events (tx_hash);
+      CREATE INDEX idx_events_topics_gin       ON events USING GIN (topics_json jsonb_path_ops);
+      CREATE INDEX idx_events_indexed_at       ON events (indexed_at DESC);
+      CREATE INDEX idx_events_closed_at_unix   ON events (closed_at_unix, id DESC);
+
+      ALTER TABLE event_addresses ADD CONSTRAINT event_addresses_event_id_fkey
+        FOREIGN KEY (event_id) REFERENCES events(id) ON DELETE CASCADE;
+      ALTER TABLE event_topics ADD CONSTRAINT event_topics_event_id_fkey
+        FOREIGN KEY (event_id) REFERENCES events(id) ON DELETE CASCADE;
+      ALTER TABLE typed_event_fields ADD CONSTRAINT typed_event_fields_event_id_fkey
+        FOREIGN KEY (event_id) REFERENCES events(id) ON DELETE CASCADE;
+
+      ALTER TABLE event_addresses DROP COLUMN ledger;
+      ALTER TABLE event_topics DROP COLUMN ledger;
+      ALTER TABLE typed_event_fields DROP COLUMN ledger;
+    `,
+  },
+  {
+    version: 14,
     name: 'daily-rollup',
     up: `
       CREATE TABLE event_daily_counts (
@@ -344,7 +499,7 @@ export const POSTGRES_MIGRATIONS: PostgresMigration[] = [
     `,
   },
   {
-    version: 14,
+    version: 15,
     name: 'batch-checksums',
     up: `
       CREATE TABLE insert_batches (

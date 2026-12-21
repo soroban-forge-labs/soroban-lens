@@ -376,6 +376,18 @@ export const MIGRATIONS: Migration[] = [
   },
   {
     version: 13,
+    name: 'partition-events-by-ledger',
+    // #401 is a Postgres-only change: the matching Postgres migration
+    // converts `events` to native range partitioning by `ledger`, which
+    // `node:sqlite` has no equivalent for. This is a deliberate no-op kept
+    // only so `schema_migrations` stays numbered the same across both
+    // backends (see the module comment in postgres-schema.ts) — SQLite's
+    // own pruning already deletes by ledger range without partitions.
+    up: ``,
+    down: ``,
+  },
+  {
+    version: 14,
     name: 'daily-rollup',
     up: `
       -- #400: (contract, first topic, UTC day) -> count, so activity charts and
@@ -445,7 +457,7 @@ export const MIGRATIONS: Migration[] = [
     `,
   },
   {
-    version: 14,
+    version: 15,
     name: 'batch-checksums',
     up: `
       -- #395: one row per inserted batch with a SHA-256 over the raw XDR of the

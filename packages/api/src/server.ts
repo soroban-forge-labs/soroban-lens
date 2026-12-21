@@ -14,6 +14,7 @@ import { dirname, join } from 'node:path';
 import {
   MAX_QUERY_LIMIT,
   DEFAULT_MAX_QUERY_LIMIT,
+  DEFAULT_QUERY_LIMIT,
   LATEST_SCHEMA_VERSION,
   ContractTypedDecoder,
   decodeContractCursor,
@@ -24,7 +25,7 @@ import {
   type Logger,
   type StreamState,
 } from '@soroban-lens/store';
-import { ApiError } from './errors.js';
+import { ApiError, isQueryTimeout } from './errors.js';
 import { MIN_TOPIC_COLUMNS, eventCsvHeader, eventCsvRow, wantsCsv } from './csv.js';
 import { DEFAULT_NDJSON_MAX_ROWS, NDJSON_CONTENT_TYPE, trailerLine, wantsNdjson } from './ndjson.js';
 import { wantsProblemJson, PROBLEM_CONTENT_TYPE } from './errors.js';
@@ -34,10 +35,12 @@ import {
   assertTxHash,
   parseActivityQuery,
   parseEventQuery,
+  parseEventQueryObject,
   parseLimit,
   parseFields,
   parseIds,
   selectFields,
+  MAX_BATCH_QUERIES,
 } from './params.js';
 import { executeGraphQL, type GraphQLOptions } from './graphql.js';
 import { WebhookManager, type WebhookOptions } from './webhooks.js';
@@ -106,6 +109,25 @@ export interface ApiServerOptions {
    * caller's job, on a port of its own: see `startApiMetricsServer`.
    */
   metrics?: ApiMetrics;
+  /**
+   * Log at `warn` any request that takes longer than this many milliseconds,
+   * with its route, query and request id (#457). Defaults to 1000; 0 turns it
+   * off. The live `/events/stream` is never reported, since it is meant to stay open.
+   */
+  slowRequestMs?: number;
+  /**
+   * Longest a route handler may spend before the request is answered with
+   * `504` and a problem+json body suggesting a narrower filter (#459). Off by
+   * default. A store that cancels its own long queries (Postgres
+   * `statement_timeout`) gets the same `504` whether or not this is set.
+   */
+  queryTimeoutMs?: number;
+  /**
+   * When the unversioned routes will go away (#460). Unversioned routes send
+   * `Deprecation: true` and a `Link` to their `/v1` equivalent regardless;
+   * with a date set they also send `Sunset`, in HTTP-date form.
+   */
+  sunsetDate?: Date | string;
 }
 
 /** Largest request body accepted by the POST routes. */
@@ -405,7 +427,14 @@ const routes: Route[] = [
     handler: async ({ store }) => {
       const [stats, streams] = await Promise.all([store.getStats(), store.listStreamStates()]);
       const now = Date.now();
-      return { body: { ...stats, streams: streams.map((s) => withLag(s, now)) } };
+      return {
+        body: {
+          ...stats,
+          // Which engine and schema this deployment runs, readable from outside (#458).
+          store: { backend: store.backend, schemaVersion: stats.schemaVersion },
+          streams: streams.map((s) => withLag(s, now)),
+        },
+      };
     },
   },
   {
@@ -655,6 +684,63 @@ const routes: Route[] = [
       if (ndjson) return { stream: ndjsonExport(store, specs, fields, eventQuery, ndjsonCap) };
       const page = await store.queryEvents(eventQuery);
       return { body: { ...page, events: selectFields(await specs.annotate(page.events), fields) } };
+    },
+  },
+  {
+    // Run several filters in one request, sharing one read transaction (#432).
+    // Returns an array of pages in the same order as the queries, capped on
+    // query count and total rows so one request cannot ask for unbounded work.
+    method: 'POST',
+    pattern: /^\/batch$/,
+    handler: async ({ store, specs, readJson }) => {
+      const body = await readJson();
+      if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+        throw ApiError.badRequest('The request body must be a JSON object.');
+      }
+      const input = body as Record<string, unknown>;
+      const rawQueries = input['queries'];
+      if (!Array.isArray(rawQueries)) {
+        throw ApiError.badRequest('"queries" must be an array of filter objects.', 'queries');
+      }
+      if (rawQueries.length === 0) {
+        throw ApiError.badRequest('"queries" must contain at least one filter.', 'queries');
+      }
+      if (rawQueries.length > MAX_BATCH_QUERIES) {
+        throw ApiError.badRequest(
+          `At most ${MAX_BATCH_QUERIES} queries per batch, got ${rawQueries.length}.`,
+          'queries',
+        );
+      }
+
+      // Parse every filter up front so a malformed one fails fast, before any
+      // store read. Each query is independent of the others.
+      const queries: EventQuery[] = [];
+      let totalLimit = 0;
+      for (const [i, raw] of rawQueries.entries()) {
+        const query = parseEventQueryObject(raw);
+        const limit = query.limit ?? DEFAULT_QUERY_LIMIT;
+        totalLimit += limit;
+        if (totalLimit > MAX_QUERY_LIMIT) {
+          throw ApiError.badRequest(
+            `Total batch limit across queries must not exceed ${MAX_QUERY_LIMIT}.`,
+            `queries[${i}].limit`,
+          );
+        }
+        queries.push(query);
+      }
+
+      // One sequential pass over the store: each read sees a consistent
+      // snapshot, and the brief span of the batch keeps them effectively
+      // within one read transaction.
+      const results: unknown[] = [];
+      for (const query of queries) {
+        const page = await store.queryEvents(query);
+        results.push({
+          ...page,
+          events: await specs.annotate(page.events),
+        });
+      }
+      return { body: { results } };
     },
   },
   {
@@ -1001,6 +1087,10 @@ export function createApiServer(options: ApiServerOptions): Server {
   const limiter = options.rateLimit ? new TokenBucketLimiter(options.rateLimit) : undefined;
   const auth = new ApiKeyAuthenticator(options.apiKeys ?? []);
   const trustProxy = options.trustProxy ?? false;
+  const slowRequestMs = options.slowRequestMs ?? DEFAULT_SLOW_REQUEST_MS;
+  const queryTimeoutMs = options.queryTimeoutMs;
+  const sunsetHeader = options.sunsetDate !== undefined ? new Date(options.sunsetDate).toUTCString() : undefined;
+  if (sunsetHeader === 'Invalid Date') throw new RangeError('sunsetDate must be a valid date.');
   // One per server: specs are per database, and the TTL is what lets a spec
   // the indexer fetches after startup show up without restarting the API.
   const specs = new SpecCache((contractId) => store.getContractSpec(contractId));
@@ -1044,6 +1134,7 @@ export function createApiServer(options: ApiServerOptions): Server {
     // Set once a route matches; until then a request counts as unmatched, so
     // an unknown path adds to one series instead of creating a new one.
     let metricsRoute = UNMATCHED_ROUTE;
+    let pretty = false;
     if (options.metrics) {
       const metrics = options.metrics;
       const startedAt = performance.now();
@@ -1063,6 +1154,28 @@ export function createApiServer(options: ApiServerOptions): Server {
     const requestId =
       (Array.isArray(inbound) ? inbound[0] : inbound)?.trim().slice(0, 200) || randomUUID();
     res.setHeader('X-Request-Id', requestId);
+    // One line per slow request (#457), written when the response is done so
+    // the duration and status are final. 'close' fires for aborted ones too.
+    if (slowRequestMs > 0 && !/^\/(?:v1\/)?events\/stream\/?$/.test(url.pathname)) {
+      res.once('close', () => {
+        const durationMs = Date.now() - started;
+        if (durationMs <= slowRequestMs) return;
+        log.warn(
+          'slow_request',
+          `${req.method} ${url.pathname}${url.search} took ${durationMs}ms (over ${slowRequestMs}ms)`,
+          {
+            method: req.method,
+            route: metricsRoute,
+            path: url.pathname,
+            query: url.search.replace(/^\?/, ''),
+            status: res.statusCode,
+            durationMs,
+            thresholdMs: slowRequestMs,
+            requestId,
+          },
+        );
+      });
+    }
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     if (url.pathname === '/docs') res.setHeader('Content-Security-Policy', DOCS_CSP);
@@ -1080,7 +1193,8 @@ export function createApiServer(options: ApiServerOptions): Server {
       'Content-Type, Authorization, X-API-Key, If-None-Match, Last-Event-ID',
     );
     // Without this a browser hides ETag and Retry-After from cross-origin scripts.
-    res.setHeader('Access-Control-Expose-Headers', 'ETag, Retry-After, X-Request-Id, Deprecation');
+    res.setHeader('Access-Control-Expose-Headers', 'ETag, Link, Retry-After, X-Request-Id, Deprecation');
+    res.setHeader('Access-Control-Expose-Headers', 'ETag, Retry-After, X-Request-Id, Deprecation, Sunset, Link');
 
     if (req.method === 'OPTIONS') {
       res.writeHead(204).end();
@@ -1105,6 +1219,14 @@ export function createApiServer(options: ApiServerOptions): Server {
       // a 405 does too, since the path is known even when the method is not.
       const labelled = candidates.find((r) => r.method === method) ?? candidates[0];
       if (labelled) metricsRoute = routeLabel(labelled.pattern);
+
+      // The unversioned paths are on their way out (#460): say so on every
+      // response from one, errors included, and point at the /v1 equivalent.
+      if (!versioned && candidates.length > 0) {
+        res.setHeader('Deprecation', 'true');
+        if (sunsetHeader) res.setHeader('Sunset', sunsetHeader);
+        res.appendHeader('Link', `</v1${rawPath === '/' ? '' : rawPath}${url.search}>; rel="successor-version"`);
+      }
 
       // Before the 404 and the schema check, so a caller who is throttled or
       // unauthenticated learns nothing about which routes exist or what state the
@@ -1134,6 +1256,8 @@ export function createApiServer(options: ApiServerOptions): Server {
         throw ApiError.notFound(`No route for ${req.method} ${path}. See GET /openapi.json.`);
       }
       const route = candidates.find((r) => r.method === method);
+      // Checked before the route so it is rejected the same way everywhere.
+      pretty = parsePretty(url.searchParams);
       if (!route) {
         const allowed = [...new Set(candidates.map((r) => r.method))];
         throw new ApiError(
@@ -1178,7 +1302,7 @@ export function createApiServer(options: ApiServerOptions): Server {
       }
 
       const match = route.pattern.exec(path);
-      const result = await route.handler({
+      const handled = route.handler({
         params: match ? match.slice(1) : [],
         query: url.searchParams,
         accept: req.headers.accept,
@@ -1192,6 +1316,7 @@ export function createApiServer(options: ApiServerOptions): Server {
         res,
         streams,
       });
+      const result = await (queryTimeoutMs ? withQueryTimeout(handled, queryTimeoutMs) : handled);
 
       if ('stream' in result) {
         await sendStream(res, result.stream, isHead, req.headers['accept-encoding']);
@@ -1205,6 +1330,7 @@ export function createApiServer(options: ApiServerOptions): Server {
       }
 
       if (!result.handled) {
+        if ((result.status ?? 200) === 200) setPaginationLinks(res, url, result.body);
         await send(
           res,
           result.status ?? 200,
@@ -1214,6 +1340,7 @@ export function createApiServer(options: ApiServerOptions): Server {
           req.headers['accept-encoding'],
           etag && (result.status ?? 200) === 200 ? { etag } : undefined,
           cacheControlFor(req.method, path),
+          pretty,
         );
       }
       const status = result.status ?? 200;
@@ -1250,12 +1377,18 @@ export function createApiServer(options: ApiServerOptions): Server {
       const apiError =
         error instanceof ApiError
           ? error
-          : new ApiError(500, 'internal_error', error instanceof Error ? error.message : String(error));
+          : isQueryTimeout(error)
+            ? ApiError.queryTimeout()
+            : new ApiError(500, 'internal_error', error instanceof Error ? error.message : String(error));
       if (apiError.allow) res.setHeader('Allow', apiError.allow);
       if (apiError.wwwAuthenticate) res.setHeader('WWW-Authenticate', apiError.wwwAuthenticate);
       if (apiError.retryAfterSeconds !== undefined) {
         res.setHeader('Retry-After', String(apiError.retryAfterSeconds));
       }
+      // The rest of an oversized body is still on the wire. Reusing the
+      // connection would read it as the next request (or stall the client),
+      // so close it once this response is sent.
+      if (apiError.status === 413) res.setHeader('Connection', 'close');
       if (apiError.status >= 500) {
         log.error(
           'request_failed',
@@ -1271,8 +1404,35 @@ export function createApiServer(options: ApiServerOptions): Server {
         problem ? PROBLEM_CONTENT_TYPE : undefined,
         isHead,
         req.headers['accept-encoding'],
+        undefined,
+        undefined,
+        // A bad ?pretty= value is itself reported; format that error readably
+        // whenever the client clearly meant "yes".
+        pretty || PRETTY_TRUE.has(url.searchParams.get('pretty') ?? ''),
       );
     }
+  }
+}
+
+/** Default for `slowRequestMs`: a request over a second is worth a line in the log. */
+const DEFAULT_SLOW_REQUEST_MS = 1000;
+
+/**
+ * Reject with a 504 if `work` is still running after `ms` (#459). The store
+ * cannot always be told to stop — a `node:sqlite` read runs to completion —
+ * so this frees the client and the response, not the query itself.
+ */
+async function withQueryTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(ApiError.queryTimeout()), ms);
+  });
+  try {
+    return await Promise.race([work, expired]);
+  } finally {
+    clearTimeout(timer);
+    // The losing promise may reject later; that must not become unhandled.
+    work.catch(() => undefined);
   }
 }
 
@@ -1339,6 +1499,48 @@ async function sendStream(
   else await pipeline(source, res);
 }
 
+const PRETTY_TRUE = new Set(['1', 'true']);
+const PRETTY_FALSE = new Set(['0', 'false', '']);
+
+/** `?pretty=1|true` indents the JSON body (#448); `0`, `false` or absent keeps it compact. */
+function parsePretty(params: URLSearchParams): boolean {
+  const raw = params.get('pretty');
+  if (raw === null) return false;
+  const value = raw.trim().toLowerCase();
+  if (PRETTY_TRUE.has(value)) return true;
+  if (PRETTY_FALSE.has(value)) return false;
+  throw ApiError.badRequest(`"pretty" must be 1, true, 0 or false, got "${raw}".`, 'pretty');
+}
+
+/**
+ * RFC 8288 `Link` headers for a paginated body (#447): `rel="next"` from
+ * `nextCursor`, and `rel="prev"` from `prevCursor` (which pages with
+ * `direction=backward`). The target is the request's own URL with only the
+ * cursor and direction replaced, so every filter carries over. It is a
+ * relative reference, resolved against the request URL, so a proxy's host or
+ * scheme never has to be guessed.
+ */
+export function paginationLinks(url: URL, body: unknown): string | undefined {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) return undefined;
+  const { nextCursor, prevCursor } = body as { nextCursor?: unknown; prevCursor?: unknown };
+  const link = (cursor: string, backward: boolean, rel: string): string => {
+    const params = new URLSearchParams(url.searchParams);
+    params.set('cursor', cursor);
+    if (backward) params.set('direction', 'backward');
+    else params.delete('direction');
+    return `<${url.pathname}?${params.toString()}>; rel="${rel}"`;
+  };
+  const links: string[] = [];
+  if (typeof nextCursor === 'string' && nextCursor !== '') links.push(link(nextCursor, false, 'next'));
+  if (typeof prevCursor === 'string' && prevCursor !== '') links.push(link(prevCursor, true, 'prev'));
+  return links.length > 0 ? links.join(', ') : undefined;
+}
+
+function setPaginationLinks(res: ServerResponse, url: URL, body: unknown): void {
+  const value = paginationLinks(url, body);
+  if (value) res.setHeader('Link', value);
+}
+
 async function send(
   res: ServerResponse,
   status: number,
@@ -1348,10 +1550,12 @@ async function send(
   acceptEncoding?: string | string[],
   validator?: { etag: string },
   cacheControl?: string,
+  pretty = false,
 ): Promise<void> {
   // A handler that already produced a JSON string (the OpenAPI document) passes
-  // it through untouched rather than being re-serialised.
-  const payload = typeof body === 'string' ? body : JSON.stringify(body, null, 2);
+  // it through untouched rather than being re-serialised. Everything else is
+  // compact unless the client asked for `?pretty=1` (#448).
+  const payload = typeof body === 'string' ? body : pretty ? `${JSON.stringify(body, null, 2)}\n` : JSON.stringify(body);
   const rawBytes = Buffer.byteLength(payload);
 
   const encoding = rawBytes >= COMPRESSION_THRESHOLD_BYTES ? pickEncoding(acceptEncoding) : undefined;

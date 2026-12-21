@@ -132,6 +132,23 @@ export interface SqliteStoreOptions {
    * adds per-event decoding and side-table writes.
    */
   typedFieldIndex?: boolean;
+  /**
+   * SQLite page cache size, forwarded to `PRAGMA cache_size`. Positive values
+   * are a page count; negative values are a KiB budget (SQLite's own
+   * convention). Defaults to -8000 (~8MB), SQLite's historical default,
+   * which is too small for a multi-GB events database doing filtered scans.
+   * A larger cache (e.g. -64000 for ~64MB) trades process memory for fewer
+   * disk reads on repeated queries.
+   */
+  cacheSizeKb?: number;
+  /**
+   * SQLite memory-mapped I/O window, forwarded to `PRAGMA mmap_size`, in
+   * bytes. 0 disables mmap. Letting the OS page cache serve reads via mmap
+   * can reduce syscall overhead on read-heavy workloads against a large
+   * file. Defaults to 0 (disabled) to match prior behavior; set it to the
+   * expected database size (or a fixed budget like 256MB) to enable it.
+   */
+  mmapSizeBytes?: number;
 }
 
 const noopLogger: Logger = { debug() {}, info() {}, warn() {}, error() {} };
@@ -147,6 +164,7 @@ const noopLogger: Logger = { debug() {}, info() {}, warn() {}, error() {} };
 const DELETE_CHUNK = 500;
 
 export class SqliteEventStore implements EventStore {
+  readonly backend = 'sqlite' as const;
   readonly #db: DatabaseSync;
   readonly #path: string;
   readonly #log: Logger;
@@ -198,6 +216,14 @@ export class SqliteEventStore implements EventStore {
       // statement can still briefly block a writer; a generous timeout plus the
       // retry helper below is what keeps that from surfacing as a test failure.
       this.#db.exec('PRAGMA busy_timeout = 5000');
+
+      // #404: configurable cache/mmap size for larger databases. Applied to
+      // every connection, including read-only ones — a reader scanning a
+      // large file benefits from both just as much as the writer.
+      const cacheSizeKb = options.cacheSizeKb ?? -8000;
+      this.#db.exec(`PRAGMA cache_size = ${cacheSizeKb}`);
+      const mmapSizeBytes = options.mmapSizeBytes ?? 0;
+      if (mmapSizeBytes > 0) this.#db.exec(`PRAGMA mmap_size = ${mmapSizeBytes}`);
 
       this.#searchAvailable = options.forceDisableFts5 ? false : this.#hasFts5();
       if (options.migrateOnOpen !== false && !readOnly) this.#migrateSync();
@@ -1797,6 +1823,7 @@ export class SqliteEventStore implements EventStore {
     const BATCH_SIZE = 500;
     let batch: LensEvent[] = [];
     let inserted = 0;
+    let lineNumber = 0;
 
     const flush = async (): Promise<void> => {
       if (batch.length === 0) return;
@@ -1805,9 +1832,21 @@ export class SqliteEventStore implements EventStore {
     };
 
     for await (const line of lines) {
+      lineNumber++;
       const trimmed = line.trim();
       if (trimmed === '') continue; // NDJSON: a blank line is not a record
-      batch.push(JSON.parse(trimmed) as LensEvent);
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch (error) {
+        throw new Error(
+          `invalid NDJSON at ${srcPath}:${lineNumber}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error(`invalid NDJSON at ${srcPath}:${lineNumber}: expected a JSON object event`);
+      }
+      batch.push(parsed as LensEvent);
       if (batch.length >= BATCH_SIZE) await flush();
     }
     await flush();

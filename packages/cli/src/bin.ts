@@ -63,9 +63,11 @@ Usage:
                                      or a .parquet path), backend-portable. Filters:
                                     -c <id>, --from-ledger/--to-ledger <n>,
                                     --from-time/--to-time <t>.
+  lens store export --ndjson [...]   Same as export; writes to stdout when path is '-' or omitted.
   lens backup <path>                 Consistent copy of the whole database, safe while indexing.
   lens restore <path> [--force]      Replace the database with a backup (stop the indexer first).
   lens import <path>                 Load an NDJSON snapshot written by 'lens export'.
+  lens store import <path>           Same as import (NDJSON).
   lens spec [list]                   Show which contracts have a spec for typed decoding.
   lens spec fetch -c <id>            Look a contract's spec up on-chain now (refreshes it).
   lens spec refresh [--only-missing] Re-fetch every stored contract's spec (or only the missing ones).
@@ -103,6 +105,9 @@ Options:
       --poll-max-interval <n> Maximum idle wait after repeated empty polls. (env LENS_POLL_MAX_INTERVAL_MS)
       --once              index: stop once caught up to the network tip.
       --max-events <n>    index: stop after this many events.
+      --shard <N/M>       index: process only the streams whose stable hash mod M equals N
+                          (0 <= N < M). Run M processes with N = 0..M-1 to spread decoding
+                          across cores. Requires a shared database (Postgres) for M > 1.
       --fixture <path>    seed: file to load (default fixtures/testnet-events.json).
       --before-ledger <n> prune: delete events with ledger below this.
       --older-than-days <n>
@@ -173,6 +178,7 @@ async function main(argv: string[]): Promise<number> {
       'retry-base-delay': { type: 'string' },
       'retry-max-delay': { type: 'string' },
       once: { type: 'boolean' },
+      shard: { type: 'string' },
       all: { type: 'boolean' },
       repair: { type: 'boolean' },
       force: { type: 'boolean' },
@@ -190,6 +196,7 @@ async function main(argv: string[]): Promise<number> {
       'older-than-days': { type: 'string' },
       fix: { type: 'boolean' },
       'only-missing': { type: 'boolean' },
+      ndjson: { type: 'boolean' },
       concurrency: { type: 'string' },
       address: { type: 'string' },
       'tx-hash': { type: 'string' },
@@ -238,7 +245,31 @@ async function main(argv: string[]): Promise<number> {
     contractIds = values.contract;
   }
 
-  const config = resolveConfig({
+  // --shard N/M: validated here so a typo fails with exit code 2 before any
+  // database or network work happens.
+  let shard: { index: number; count: number } | undefined;
+  if (values.shard !== undefined) {
+    const match = /^(\d+)\/(\d+)$/.exec(values.shard.trim());
+    if (!match) {
+      process.stderr.write(`error: --shard must be N/M (e.g. 0/4), got "${values.shard}"\n`);
+      return 2;
+    }
+    const index = Number(match[1]);
+    const count = Number(match[2]);
+    if (!Number.isInteger(count) || count < 1) {
+      process.stderr.write(`error: --shard M must be a positive integer, got "${values.shard}"\n`);
+      return 2;
+    }
+    if (!Number.isInteger(index) || index < 0 || index >= count) {
+      process.stderr.write(`error: --shard N must satisfy 0 <= N < M (M=${count}), got "${values.shard}"\n`);
+      return 2;
+    }
+    shard = { index, count };
+  }
+
+  let config: ReturnType<typeof resolveConfig>;
+  try {
+    config = resolveConfig({
     ...(values.network !== undefined ? { network: values.network } : {}),
     ...(values['rpc-url'] !== undefined ? { rpcUrl: values['rpc-url'] } : {}),
     ...(values['rpc-url-list'] !== undefined ? { rpcUrls: values['rpc-url-list'] } : {}),
@@ -260,7 +291,12 @@ async function main(argv: string[]): Promise<number> {
     ...(values['retry-attempts'] !== undefined ? { retryAttempts: Number(values['retry-attempts']) } : {}),
     ...(values['retry-base-delay'] !== undefined ? { retryBaseDelay: Number(values['retry-base-delay']) } : {}),
     ...(values['retry-max-delay'] !== undefined ? { retryMaxDelay: Number(values['retry-max-delay']) } : {}),
-  });
+    ...(shard !== undefined ? { shard: `${shard.index}/${shard.count}` } : {}),
+    });
+  } catch (error) {
+    process.stderr.write(`error: ${error instanceof Error ? error.message : String(error)}\n`);
+    return 2;
+  }
 
   switch (command) {
     case 'doctor': {
@@ -352,13 +388,21 @@ async function main(argv: string[]): Promise<number> {
           controller.abort();
         });
       }
-      const result = await runIndexer({
-        config,
-        signal: controller.signal,
-        log: (m) => process.stderr.write(`[lens] ${m}\n`),
-        ...(values['max-events'] ? { maxEvents: Number(values['max-events']) } : {}),
-        ...(values.once ? { stopWhenCaughtUp: true } : {}),
-      });
+      let result: Awaited<ReturnType<typeof runIndexer>>;
+      try {
+        result = await runIndexer({
+          config,
+          signal: controller.signal,
+          log: (m) => process.stderr.write(`[lens] ${m}\n`),
+          ...(values['max-events'] ? { maxEvents: Number(values['max-events']) } : {}),
+          ...(values.once ? { stopWhenCaughtUp: true } : {}),
+        });
+      } catch (error) {
+        // Startup refusals (SQLite lock held by another indexer, Postgres
+        // standby waiting for the primary) are operator-facing, not crashes.
+        process.stderr.write(`error: ${error instanceof Error ? error.message : String(error)}\n`);
+        return 1;
+      }
       process.stderr.write(
         `[lens] stopped: ${result.inserted} new event(s) of ${result.seen} seen, through ledger ${result.lastLedger}\n`,
       );
@@ -836,6 +880,98 @@ async function main(argv: string[]): Promise<number> {
       return 0;
     }
 
+    case 'store': {
+      const sub = positionals[0];
+      if (sub !== 'export' && sub !== 'import') {
+        process.stderr.write(`error: unknown store subcommand "${sub ?? ''}" (export | import)\n`);
+        return 2;
+      }
+      if (sub === 'export') {
+        // `lens store export --ndjson [path|-]` (path optional; '-' or omitted => stdout)
+        const pathArg = positionals[1];
+        const toStdout = !pathArg || pathArg === '-';
+        const filter: EventQuery = {};
+        const contracts = values.contract ?? [];
+        for (const c of contracts) {
+          if (!isContractId(c)) {
+            process.stderr.write(`error: "${c}" is not a contract id. ${CONTRACT_ID_HINT}\n`);
+            return 2;
+          }
+        }
+        if (contracts.length === 1) filter.contractId = contracts[0];
+        else if (contracts.length > 1) filter.contractIds = contracts;
+        const ledgerBound = (key: 'from-ledger' | 'to-ledger'): number | undefined => {
+          const raw = values[key];
+          if (raw === undefined) return undefined;
+          const n = Number(raw);
+          if (!Number.isInteger(n) || n < 0) {
+            throw new ExportUsageError(`--${key} must be a non-negative integer, got "${raw}"`);
+          }
+          return n;
+        };
+        try {
+          const fromLedger = ledgerBound('from-ledger');
+          const toLedger = ledgerBound('to-ledger');
+          if (fromLedger !== undefined) filter.fromLedger = fromLedger;
+          if (toLedger !== undefined) filter.toLedger = toLedger;
+        } catch (error) {
+          if (error instanceof ExportUsageError) {
+            process.stderr.write(`error: ${error.message}\n`);
+            return 2;
+          }
+          throw error;
+        }
+        const store = new SqliteEventStore({ path: config.dbPath });
+        try {
+          if (toStdout) {
+            // Stream to stdout as NDJSON.
+            const BATCH = 1000;
+            let cursor: string | undefined;
+            let count = 0;
+            for (;;) {
+              const page = await store.queryEvents({
+                ...filter,
+                order: 'asc',
+                limit: BATCH,
+                skipTotal: true,
+                ...(cursor ? { cursor } : {}),
+              });
+              for (const event of page.events) {
+                process.stdout.write(`${JSON.stringify(event)}\n`);
+                count++;
+              }
+              if (!page.nextCursor) break;
+              cursor = page.nextCursor;
+            }
+            process.stderr.write(`[lens] exported ${count} event(s) to stdout\n`);
+          } else {
+            const count = await store.exportSnapshot(pathArg, Object.keys(filter).length ? filter : undefined);
+            process.stderr.write(`[lens] exported ${count} event(s) to ${pathArg}\n`);
+          }
+        } finally {
+          await store.close();
+        }
+        return 0;
+      }
+      // import
+      const path = positionals[1];
+      if (!path) {
+        process.stderr.write('error: lens store import requires a source path\n');
+        return 2;
+      }
+      const store = new SqliteEventStore({ path: config.dbPath, typedFieldIndex: config.typedFieldIndex });
+      try {
+        const count = await store.importSnapshot(path);
+        process.stderr.write(`[lens] imported ${count} new event(s) from ${path}\n`);
+      } catch (error) {
+        process.stderr.write(`error: ${error instanceof Error ? error.message : String(error)}\n`);
+        return 1;
+      } finally {
+        await store.close();
+      }
+      return 0;
+    }
+
     case 'spec': {
       const sub = positionals[0] ?? 'list';
       const store = new SqliteEventStore({ path: config.dbPath, typedFieldIndex: config.typedFieldIndex });
@@ -963,8 +1099,11 @@ function generateCompletion(shell: string): string {
   local cur prev commands options
   cur="\${COMP_WORDS[COMP_CWORD]}"
   prev="\${COMP_WORDS[COMP_CWORD-1]}"
+  commands="doctor index seed stats tail prune redecode verify migrate export import backup restore spec completion config store"
   commands="doctor index seed stats tail prune redecode verify rollup store archive contract migrate export import backup restore spec completion config"
   options="-c --contract -n --network -r --rpc-url -d --db --data-dir --start-ledger --page-size --page-size-min --page-size-max --reorg-depth --poll-interval --once --max-events --fixture --before-ledger --force --fix --topic --address --tx-hash --search --successful-only --from-ledger --to-ledger --from-time --to-time --json --only-missing --concurrency --end-ledger --type -h --help"
+  commands="doctor index seed stats tail prune redecode verify migrate export import backup restore spec completion config"
+  options="-c --contract -n --network -r --rpc-url -d --db --data-dir --start-ledger --page-size --page-size-min --page-size-max --reorg-depth --poll-interval --once --max-events --shard --fixture --before-ledger --force --fix --topic --address --tx-hash --search --successful-only --from-ledger --to-ledger --from-time --to-time --json --only-missing --concurrency --end-ledger --type -h --help"
 
   if [ $COMP_CWORD -eq 1 ]; then
     COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
@@ -1033,6 +1172,7 @@ complete -c lens -n "__fish_use_subcommand" -a config -d "Print the resolved con
 complete -c lens -n "__fish_use_subcommand" -a completion -d "Generate shell completions"
 complete -c lens -l only-missing -d "spec refresh: skip contracts that already have a spec"
 complete -c lens -l concurrency -x -d "spec refresh: concurrent lookups"
+complete -c lens -l shard -x -d "index: process only shard N of M (N/M)"
 complete -c lens -l network -s n -x -a "testnet mainnet futurenet"
 complete -c lens -l help -s h -d "Show help"`;
 
