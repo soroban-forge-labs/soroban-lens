@@ -1,5 +1,7 @@
 import { decodeEvent, topicKey } from './decode.js';
 import { LATEST_SCHEMA_VERSION } from './schema.js';
+import type { DailyRollupRow, TypedFieldValuesPage, TypedFieldValuesQuery } from './analytics.js';
+import type { VacuumResult } from './store.js';
 import {
   normaliseLimit,
   resolvePruneFilter,
@@ -44,6 +46,39 @@ import type {
  * real backend.
  */
 export class MemoryEventStore implements EventStore {
+  readonly backend = 'sqlite' as const;
+  readonly #hidden = new Map<string, string>();
+
+  async listTypedFieldValues(_query: TypedFieldValuesQuery): Promise<TypedFieldValuesPage> {
+    return { values: [], nextCursor: null };
+  }
+
+  async listDailyRollup(_contractId?: string): Promise<DailyRollupRow[]> {
+    return [];
+  }
+
+  async rebuildDailyRollup(): Promise<number> {
+    return 0;
+  }
+
+  async hideContract(contractId: string): Promise<boolean> {
+    if (this.#hidden.has(contractId)) return false;
+    this.#hidden.set(contractId, new Date().toISOString());
+    return true;
+  }
+
+  async unhideContract(contractId: string): Promise<boolean> {
+    return this.#hidden.delete(contractId);
+  }
+
+  async listHiddenContracts(): Promise<{ contractId: string; hiddenAt: string }[]> {
+    return [...this.#hidden].map(([contractId, hiddenAt]) => ({ contractId, hiddenAt }));
+  }
+
+  async vacuum(): Promise<VacuumResult> {
+    return { beforeBytes: null, afterBytes: null };
+  }
+
   events = new Map<string, LensEvent>();
   #specs = new Map<string, ContractSpecRecord>();
   #streams = new Map<string, StreamState>();

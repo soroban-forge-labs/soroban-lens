@@ -7,8 +7,16 @@ import {
   type ReadMethod,
   type ReadWorkerData,
 } from './pool-protocol.js';
-import { streamEventsViaPaging, type EventStore, type PruneFilter, type PruneToSizeResult } from './store.js';
-import type { ListTopicsOptions } from './types.js';
+import {
+  streamEventsViaPaging,
+  type EventStore,
+  type PruneFilter,
+  type PruneOptions,
+  type PruneToSizeResult,
+  type VacuumResult,
+} from './store.js';
+import type { ListTopicsOptions, StoreStatsOptions } from './types.js';
+import type { DailyRollupRow, IntegrityProblem, TypedFieldValuesPage, TypedFieldValuesQuery } from './analytics.js';
 import type {
   AddressContractSummary,
   ContractPage,
@@ -36,9 +44,17 @@ export interface PooledStoreOptions extends SqliteStoreOptions {
    * query at a time. More workers buy concurrency, not throughput per query.
    */
   poolSize?: number;
+  /**
+   * How many threads decode XDR payloads during backfill/insert. Defaults to
+   * `poolSize` (or 2 when that is unset). Decoding is pure CPU work, so unlike
+   * reads these workers hold no SQLite connection and can be sized to the
+   * machine's cores. Output order is preserved regardless of size.
+   */
+  decodePoolSize?: number;
 }
 
 const DEFAULT_POOL_SIZE = 2;
+const DEFAULT_DECODE_POOL_SIZE = 2;
 
 interface Pending {
   readonly request: PoolRequest;
@@ -50,6 +66,24 @@ interface Slot {
   readonly worker: Worker;
   /** The job this worker is running, or null when it is idle. */
   inFlight: Pending | null;
+  alive: boolean;
+}
+
+interface DecodePending {
+  readonly seq: number;
+  readonly payload: string;
+  readonly resolve: (value: unknown) => void;
+  readonly reject: (error: Error) => void;
+}
+
+type DecodeWorkerResponse =
+  | { kind: 'ready' }
+  | { kind: 'result'; seq: number; value: unknown }
+  | { kind: 'error'; seq: number; error: { name: string; message: string; stack?: string } };
+
+interface DecodeSlot {
+  readonly worker: Worker;
+  inFlight: DecodePending | null;
   alive: boolean;
 }
 
@@ -69,11 +103,16 @@ interface Slot {
  * calling thread exactly as before.
  */
 export class PooledSqliteEventStore implements EventStore {
+  readonly backend = 'sqlite' as const;
   readonly #writer: SqliteEventStore;
   readonly #slots: Slot[] = [];
   /** Jobs waiting for a worker, oldest first. */
   readonly #queue: Pending[] = [];
   readonly #inFlight = new Map<number, Pending>();
+  readonly #decodeSlots: DecodeSlot[] = [];
+  readonly #decodeQueue: DecodePending[] = [];
+  readonly #decodeInFlight = new Map<number, DecodePending>();
+  #decodeSeq = 0;
   #seq = 0;
   #closed = false;
 
@@ -100,12 +139,22 @@ export class PooledSqliteEventStore implements EventStore {
       throw new Error('PooledSqliteEventStore needs a file path; :memory: is private to one connection');
     }
 
-    const { poolSize: _poolSize, ...writerOptions } = options;
+    const decodePoolSize = options.decodePoolSize ?? poolSize ?? DEFAULT_DECODE_POOL_SIZE;
+    if (!Number.isInteger(decodePoolSize) || decodePoolSize < 1) {
+      throw new Error(
+        `decodePoolSize must be a positive integer, got ${String(options.decodePoolSize)}`,
+      );
+    }
+
+    const { poolSize: _poolSize, decodePoolSize: _decodePoolSize, ...writerOptions } = options;
     const writer = new SqliteEventStore(writerOptions);
     const store = new PooledSqliteEventStore(writer);
 
     try {
-      await Promise.all(Array.from({ length: poolSize }, () => store.#spawn(options)));
+      await Promise.all([
+        ...Array.from({ length: poolSize }, () => store.#spawn(options)),
+        ...Array.from({ length: decodePoolSize }, () => store.#spawnDecode()),
+      ]);
     } catch (error) {
       // Leave nothing running behind a failed open.
       await store.close();
@@ -122,6 +171,11 @@ export class PooledSqliteEventStore implements EventStore {
   /** How many read workers are alive. */
   get poolSize(): number {
     return this.#slots.filter((slot) => slot.alive).length;
+  }
+
+  /** How many decode workers are alive. */
+  get decodePoolSize(): number {
+    return this.#decodeSlots.filter((slot) => slot.alive).length;
   }
 
   async #spawn(options: PooledStoreOptions): Promise<void> {
@@ -181,6 +235,132 @@ export class PooledSqliteEventStore implements EventStore {
         this.#fail(slot, new Error(`read worker exited with code ${code}`));
         settle(new Error(`read worker exited with code ${code} before it was ready`));
       });
+    });
+  }
+
+  async #spawnDecode(): Promise<void> {
+    const worker = new Worker(new URL('./decode-worker.js', import.meta.url));
+    const slot: DecodeSlot = { worker, inFlight: null, alive: false };
+    this.#decodeSlots.push(slot);
+
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const settle = (error?: Error): void => {
+        if (settled) return;
+        settled = true;
+        if (error) reject(error);
+        else resolve();
+      };
+
+      worker.on('message', (message: DecodeWorkerResponse) => {
+        switch (message.kind) {
+          case 'ready':
+            slot.alive = true;
+            settle();
+            worker.unref();
+            return;
+          case 'result':
+            this.#settleDecode(slot, message.seq, (pending) => {
+              pending.resolve(message.value);
+            });
+            return;
+          case 'error':
+            this.#settleDecode(slot, message.seq, (pending) => {
+              pending.reject(reviveError(message.error));
+            });
+            return;
+        }
+      });
+
+      worker.on('error', (error: Error) => {
+        this.#failDecode(slot, error);
+        settle(error);
+      });
+
+      worker.on('exit', (code) => {
+        const error = new Error(`decode worker exited with code ${code}`);
+        this.#failDecode(slot, error);
+        settle(error);
+      });
+    });
+  }
+
+  #settleDecode(
+    slot: DecodeSlot,
+    seq: number,
+    finish: (pending: DecodePending) => void,
+  ): void {
+    const pending = this.#decodeInFlight.get(seq);
+    this.#decodeInFlight.delete(seq);
+    if (slot.inFlight?.seq === seq) slot.inFlight = null;
+    slot.worker.unref();
+    if (pending) finish(pending);
+    this.#drainDecode();
+  }
+
+  #failDecode(slot: DecodeSlot, error: Error): void {
+    slot.alive = false;
+    const pending = slot.inFlight;
+    slot.inFlight = null;
+    if (pending) {
+      this.#decodeInFlight.delete(pending.seq);
+      pending.reject(error);
+    }
+    if (this.#closed) return;
+    if (this.#decodeSlots.every((other) => !other.alive)) {
+      while (this.#decodeQueue.length > 0) {
+        this.#decodeQueue.shift()?.reject(new Error(`every decode worker has died: ${error.message}`));
+      }
+    }
+  }
+
+  #drainDecode(): void {
+    for (const slot of this.#decodeSlots) {
+      if (this.#decodeQueue.length === 0) return;
+      if (!slot.alive || slot.inFlight !== null) continue;
+      const pending = this.#decodeQueue.shift();
+      if (pending) this.#assignDecode(slot, pending);
+    }
+  }
+
+  #assignDecode(slot: DecodeSlot, pending: DecodePending): void {
+    slot.inFlight = pending;
+    this.#decodeInFlight.set(pending.seq, pending);
+    slot.worker.ref();
+    slot.worker.postMessage({ seq: pending.seq, payload: pending.payload });
+  }
+
+  /**
+   * Decode raw XDR payloads on the decode pool, preserving input order.
+   *
+   * Each payload is dispatched independently so the pool can spread the work,
+   * but the returned array is assembled by original index — a slow payload
+   * never reorders the output relative to single-threaded decoding.
+   */
+  async decodeEvents(payloads: string[]): Promise<LensEvent[]> {
+    if (this.#closed) throw new Error('store is closed');
+    if (payloads.length === 0) return [];
+    if (this.#decodeSlots.every((slot) => !slot.alive)) {
+      throw new Error('no decode workers are alive');
+    }
+    const results = await Promise.all(
+      payloads.map((payload) => this.#decodeOne(payload)),
+    );
+    return results;
+  }
+
+  #decodeOne(payload: string): Promise<LensEvent> {
+    const seq = this.#decodeSeq++;
+    return new Promise<LensEvent>((resolve, reject) => {
+      const pending: DecodePending = {
+        seq,
+        payload,
+        resolve: resolve as (value: unknown) => void,
+        reject,
+      };
+      const idle = this.#decodeSlots.find((slot) => slot.alive && slot.inFlight === null);
+      if (idle) this.#assignDecode(idle, pending);
+      else this.#decodeQueue.push(pending);
     });
   }
 
@@ -293,8 +473,20 @@ export class PooledSqliteEventStore implements EventStore {
     return this.#read('countByTimeBucket', [query, bucket]);
   }
 
-  async getStats(): Promise<StoreStats> {
-    return this.#read('getStats', []);
+  async listTypedFieldValues(query: TypedFieldValuesQuery): Promise<TypedFieldValuesPage> {
+    return this.#read('listTypedFieldValues', [query]);
+  }
+
+  async listDailyRollup(contractId?: string): Promise<DailyRollupRow[]> {
+    return this.#read('listDailyRollup', [contractId]);
+  }
+
+  async getStats(options?: StoreStatsOptions): Promise<StoreStats> {
+    return this.#read('getStats', [options]);
+  }
+
+  async vacuum(): Promise<VacuumResult> {
+    return this.#writer.vacuum();
   }
 
   async healthCheck(): Promise<{ ok: boolean; detail: string }> {
@@ -317,7 +509,7 @@ export class PooledSqliteEventStore implements EventStore {
     return this.#read('listStreamStates', []);
   }
 
-  async checkIntegrity(): Promise<{ kind: 'event' | 'contract_summary'; id: string; problems: string[] }[]> {
+  async checkIntegrity(): Promise<IntegrityProblem[]> {
     return this.#read('checkIntegrity', []);
   }
 
@@ -347,6 +539,22 @@ export class PooledSqliteEventStore implements EventStore {
     return this.#writer.rebuildSearchIndex();
   }
 
+  async rebuildDailyRollup(): Promise<number> {
+    return this.#writer.rebuildDailyRollup();
+  }
+
+  async hideContract(contractId: string): Promise<boolean> {
+    return this.#writer.hideContract(contractId);
+  }
+
+  async unhideContract(contractId: string): Promise<boolean> {
+    return this.#writer.unhideContract(contractId);
+  }
+
+  async listHiddenContracts(): Promise<{ contractId: string; hiddenAt: string }[]> {
+    return this.#read('listHiddenContracts', []);
+  }
+
   /** Writes: `VACUUM INTO` a temp file, then reads it back through a second connection. */
   async exportSnapshot(destPath: string, filter?: EventQuery): Promise<number> {
     return this.#writer.exportSnapshot(destPath, filter);
@@ -363,6 +571,15 @@ export class PooledSqliteEventStore implements EventStore {
 
   async insertEvents(events: RawEventInput[]): Promise<number> {
     return this.#writer.insertEvents(events);
+  }
+
+  /**
+   * Backfill helper: decode raw XDR payloads on the decode pool, then insert
+   * the decoded events. Output order matches single-threaded decoding.
+   */
+  async backfillEvents(payloads: string[]): Promise<number> {
+    const decoded = await this.decodeEvents(payloads);
+    return this.#writer.insertDecoded(decoded);
   }
 
   async insertDecoded(events: LensEvent[]): Promise<number> {
@@ -386,8 +603,8 @@ export class PooledSqliteEventStore implements EventStore {
     return this.#writer.pruneBefore(ledger);
   }
 
-  async prune(filter: PruneFilter): Promise<number> {
-    return this.#writer.prune(filter);
+  async prune(filter: PruneFilter, options?: PruneOptions): Promise<number> {
+    return this.#writer.prune(filter, options);
   }
 
   async deleteEvents(ids: string[]): Promise<number> {
@@ -426,15 +643,28 @@ export class PooledSqliteEventStore implements EventStore {
     }
     this.#inFlight.clear();
 
+    while (this.#decodeQueue.length > 0) {
+      this.#decodeQueue.shift()?.reject(new Error('store is closed'));
+    }
+    for (const pending of this.#decodeInFlight.values()) {
+      pending.reject(new Error('store is closed'));
+    }
+    this.#decodeInFlight.clear();
+
     // Every spawned worker, not only the usable ones: one that failed to open
     // its connection is still a thread holding this process open.
-    await Promise.all(
-      this.#slots.map(async (slot) => {
+    await Promise.all([
+      ...this.#slots.map(async (slot) => {
         slot.inFlight = null;
         slot.alive = false;
         await slot.worker.terminate();
       }),
-    );
+      ...this.#decodeSlots.map(async (slot) => {
+        slot.inFlight = null;
+        slot.alive = false;
+        await slot.worker.terminate();
+      }),
+    ]);
     await this.#writer.close();
   }
 }

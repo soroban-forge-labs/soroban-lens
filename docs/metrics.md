@@ -29,6 +29,7 @@ An invalid port or occupied bind address fails startup.
 | `lens_rpc_failovers_total` | Number of times the pool switched away from the active provider after an error |
 | `lens_rpc_provider_errors_total{index}` | Failed attempts per provider `index`, so a flaky backup is visible even when the primary recovers |
 | `lens_cursor_restarts_total` | Successful cursor clears following a retention gap |
+| `lens_ingest_queue_depth` | Number of fetched pages waiting to be written to the store; the poller stops fetching and waits when the bounded queue is full, so a slow store applies backpressure instead of growing memory |
 
 The same server exposes `/healthz` and `/readyz` as JSON endpoints. Liveness
 returns `200 {"status":"ok"}` while the process can serve requests. Readiness
@@ -39,6 +40,13 @@ retries, or when the last successful page is stale. Empty pages count as
 successful fetches, so a quiet contract at the network tip remains ready.
 After exhausted retries, the poller waits one interval and tries again, allowing
 readiness to recover when the RPC returns.
+
+Two counters cover work beyond reading pages:
+
+| Metric | Meaning |
+| --- | --- |
+| `lens_page_retries_total` | Pages fetched again from their starting cursor because storing them failed (#364). The stream keeps running; after `LENS_PAGE_RETRIES` (default 5) failures in a row on one page it stops as before. A steady climb means the database is in trouble |
+| `lens_tx_source_lookups_total` | `getTransaction` calls made to record transaction source accounts, when `LENS_TX_SOURCES` is on (#358); see [transaction sources](transaction-sources.md) for the cost |
 
 The Compose indexer enables this endpoint on its internal network. A healthcheck
 can use it without publishing the metrics port to the host:
@@ -59,6 +67,10 @@ services:
 
 Metrics live in memory and reset when the process restarts. The event counter is
 an ingestion throughput measure, not the number of unique rows in storage.
+Fetched pages pass through a bounded queue before being written, so a slow store
+makes the poller wait rather than buffer without limit; `lens_ingest_queue_depth`
+sits at the queue's capacity while the store is the bottleneck and drains once
+it catches up.
 A consumer that stops immediately after a yielded batch has not acknowledged
 that page under the poller's cursor protocol. Metrics update on empty pages too.
 The poller reports a stalled RPC tip after 60 seconds without advancement by

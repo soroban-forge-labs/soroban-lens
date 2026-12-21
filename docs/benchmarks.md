@@ -159,3 +159,79 @@ or a failed request, and after a shrink will not grow back past the size that
 was too much until 50 good pages in a row. In the timeout scenario, slow pages
 shrink it before any request actually fails, which is why the error count stays
 at zero.
+
+## Query plans (#385)
+
+`bench/query-plans.js` loads the synthetic dataset (skewed: a few contracts hold
+most events, ids are TOIDs so id order is ledger order), runs ANALYZE, runs each
+scenario through the real store, and explains every SELECT the store issued:
+`EXPLAIN QUERY PLAN` on SQLite, `EXPLAIN (ANALYZE)` on Postgres.
+
+```sh
+npm run build -w @soroban-lens/store
+node bench/query-plans.js --events 100000 --postgres-url postgres://localhost/lens
+```
+
+The run below used 100,000 events over 1,000 contracts, SQLite 3.53 (Node 26)
+and Postgres 16. The hot contract holds about 10% of the events and the cold one 18.
+
+### The main list query
+
+`GET /contracts/{id}/events`: `contract_id = ? ORDER BY id DESC LIMIT n`,
+with `id < cursor` on later pages.
+
+| | SQLite | Postgres |
+|---|---|---|
+| First page | `idx_events_contract_id_desc (contract_id=?)` | backward scan of `events_pkey`, filtering by contract (453 rows read for 51) |
+| Next page by cursor | `idx_events_contract_id_desc (contract_id=? AND id<?)` | backward scan of `events_pkey` from the cursor (550 rows read for 51) |
+| Oldest first by cursor | same index, forward | forward scan of `events_pkey` from the cursor |
+| A cold contract | `idx_events_contract_id_desc` | `idx_events_contract_id_desc` |
+| Total (`COUNT(*)`) | covering scan of `idx_events_contract_id_desc` | index-only scan of `idx_events_contract_id_desc` |
+| "Is there a newer page" probe | covering index seek | index-only scan |
+
+No full table scan on either backend. On Postgres, for a contract holding a tenth
+of the table the planner prefers walking the primary key and skipping other
+contracts' rows: about 10 rows per result row, already in order. That is
+cheaper than it looks, and it switches to `idx_events_contract_id_desc` as soon
+as the contract is a small share of the table (the cold contract). The plan
+test below proves an index is always available; it does not pin which one.
+
+The `COUNT(*)` that gives `total` was a sequential scan on Postgres right after
+loading, before VACUUM had set the visibility map. Autovacuum does that within
+minutes of a bulk load; the script runs `VACUUM ANALYZE` as autovacuum would.
+`skipTotal=true` avoids the count entirely, and the count is cached for two
+seconds either way.
+
+### Other filters
+
+| Query | SQLite | Postgres |
+|---|---|---|
+| Contract and ledger range | `idx_events_contract_ledger (contract_id=? AND ledger>? AND ledger<?)`, then sort | `idx_events_ledger` for a narrow range (1,020 rows read for 51 ledgers); the probe uses `idx_events_contract_ledger` |
+| Contract and first topic | `idx_events_contract_topic0` | backward `events_pkey` (hot contract); `idx_events_contract_topic0` for the probe |
+| All contracts, newest first | backward scan of the primary key, `LIMIT` stops it after one page | same |
+| Ledger range only | `idx_events_ledger`, then a sort of that range | same |
+| Transaction hash | `idx_events_tx_hash` | same |
+
+The hidden-contracts filter (`contract_id NOT IN (SELECT ... hidden_contracts)`)
+is a lookup in that table's primary key on SQLite and a hashed subplan on
+Postgres. The `Seq Scan on hidden_contracts` in Postgres plans is over that
+tiny table, not over events.
+
+### What changed
+
+Before this, "contract and ledger range" on SQLite walked every event in the
+ledger range through `idx_events_ledger` and dropped other contracts' rows. On a
+busy network that is every contract's traffic for the range. Migration 18 adds
+`idx_events_contract_ledger (contract_id, ledger, id)` on both backends, which
+narrows to the contract first. It also serves the existence probe as a covering
+index. No index was removed: each existing one is chosen by at least one
+scenario above.
+
+### Keeping it that way
+
+- `packages/store/test/query-plans.test.js` checks the SQLite plans of the
+  store's real statements (no full scans, expected indexes).
+- `packages/store/test/postgres-query-plans.test.js` runs with
+  `LENS_TEST_POSTGRES_URL` set. With `enable_seqscan = off` it fails if the
+  main list query, its cursor pages, its count or the contract-and-ledger query
+  plan a `Seq Scan on events`, which only happens when no index fits.
