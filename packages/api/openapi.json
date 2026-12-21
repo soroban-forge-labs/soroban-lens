@@ -151,6 +151,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           }
         },
         "parameters": [
@@ -218,6 +221,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           }
         },
         "parameters": [
@@ -316,6 +322,12 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
           }
         }
       }
@@ -543,6 +555,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           }
         },
         "description": "Three situations used to look identical here. They no longer do: a contract this instance has never indexed an event for is `404`; a contract that is indexed but has no events matching the filters returns `200` with an empty `events` array and `emptyReason: \"no_matching_events\"`."
@@ -619,6 +634,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           }
         }
       }
@@ -689,6 +707,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           }
         }
       }
@@ -762,6 +783,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           }
         }
       }
@@ -855,6 +879,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           }
         }
       }
@@ -1136,6 +1163,53 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
+          }
+        }
+      }
+    },
+    "/batch": {
+      "post": {
+        "tags": [
+          "events"
+        ],
+        "summary": "Run several event filters in one request",
+        "operationId": "batchEvents",
+        "description": "Takes up to 10 filter objects and returns their result pages in the same order, sharing one read transaction. Each query accepts the same fields as `GET /events` (contractId, topics, address, typedField, etc.). The sum of all `limit` values must not exceed 1000. Each result is an `EventPage`-shaped object with an `events` array plus pagination fields.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BatchRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "One result page per query, in the same order as the queries.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Batch"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -1249,6 +1323,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           }
         }
       }
@@ -1344,6 +1421,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           }
         }
       }
@@ -1477,6 +1557,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           }
         }
       },
@@ -1557,6 +1640,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           }
         },
         "parameters": [
@@ -2138,6 +2224,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           }
         }
       }
@@ -2260,6 +2349,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/GatewayTimeout"
           }
         }
       }
@@ -2437,7 +2529,7 @@
       "TypedGt": {
         "name": "typedGt",
         "in": "query",
-        "description": "Exclusive lower bound for an integer typed field, within signed 64-bit range.",
+        "description": "Exclusive lower bound for an integer typed field, anywhere in the i128/u128 range (-2^127 to 2^128 - 1), compared as an exact decimal.",
         "schema": {
           "type": "string",
           "pattern": "^-?(0|[1-9][0-9]*)$"
@@ -2446,7 +2538,7 @@
       "TypedGte": {
         "name": "typedGte",
         "in": "query",
-        "description": "Inclusive lower bound for an integer typed field, within signed 64-bit range.",
+        "description": "Inclusive lower bound for an integer typed field, anywhere in the i128/u128 range (-2^127 to 2^128 - 1), compared as an exact decimal.",
         "schema": {
           "type": "string",
           "pattern": "^-?(0|[1-9][0-9]*)$"
@@ -2455,7 +2547,7 @@
       "TypedLt": {
         "name": "typedLt",
         "in": "query",
-        "description": "Exclusive upper bound for an integer typed field, within signed 64-bit range.",
+        "description": "Exclusive upper bound for an integer typed field, anywhere in the i128/u128 range (-2^127 to 2^128 - 1), compared as an exact decimal.",
         "schema": {
           "type": "string",
           "pattern": "^-?(0|[1-9][0-9]*)$"
@@ -2464,7 +2556,7 @@
       "TypedLte": {
         "name": "typedLte",
         "in": "query",
-        "description": "Inclusive upper bound for an integer typed field, within signed 64-bit range.",
+        "description": "Inclusive upper bound for an integer typed field, anywhere in the i128/u128 range (-2^127 to 2^128 - 1), compared as an exact decimal.",
         "schema": {
           "type": "string",
           "pattern": "^-?(0|[1-9][0-9]*)$"
@@ -2700,6 +2792,21 @@
       },
       "NotFound": {
         "description": "No such resource",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          },
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        }
+      },
+      "GatewayTimeout": {
+        "description": "The query ran past its time limit and was cancelled. Narrow the filter (a contractId, a topic, a smaller ledger or time range) or lower the limit and try again.",
         "content": {
           "application/json": {
             "schema": {
@@ -3365,9 +3472,30 @@
           {
             "type": "object",
             "required": [
+              "store",
               "streams"
             ],
             "properties": {
+              "store": {
+                "type": "object",
+                "description": "Which storage engine and schema this deployment runs.",
+                "required": [
+                  "backend",
+                  "schemaVersion"
+                ],
+                "properties": {
+                  "backend": {
+                    "type": "string",
+                    "enum": [
+                      "sqlite",
+                      "postgres"
+                    ]
+                  },
+                  "schemaVersion": {
+                    "type": "integer"
+                  }
+                }
+              },
               "streams": {
                 "type": "array",
                 "items": {
@@ -3471,6 +3599,160 @@
           }
         }
       },
+      "BatchRequest": {
+        "type": "object",
+        "required": [
+          "queries"
+        ],
+        "additionalProperties": false,
+        "description": "A batch of up to 10 event filters, each using the same fields as a `GET /events` query.",
+        "properties": {
+          "queries": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 10,
+            "items": {
+              "$ref": "#/components/schemas/EventQuery"
+            },
+            "description": "The filters to run, in the order their results should be returned."
+          }
+        }
+      },
+      "Batch": {
+        "type": "object",
+        "required": [
+          "results"
+        ],
+        "description": "One result page per query, in the same order as the queries.",
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EventPage"
+            }
+          }
+        }
+      },
+      "EventQuery": {
+        "type": "object",
+        "description": "A filter for querying events, matching the query parameters of `GET /events`.",
+        "additionalProperties": false,
+        "properties": {
+          "contractId": {
+            "type": "string",
+            "pattern": "^C[A-Z2-7]{55}$"
+          },
+          "contractIds": {
+            "type": "array",
+            "maxItems": 20,
+            "items": {
+              "type": "string",
+              "pattern": "^C[A-Z2-7]{55}$"
+            }
+          },
+          "type": {
+            "type": "string",
+            "enum": ["contract", "system"]
+          },
+          "topics": {
+            "type": "array",
+            "maxItems": 4,
+            "items": {
+              "type": ["string", "null"]
+            }
+          },
+          "topicTypes": {
+            "type": "array",
+            "items": {
+              "type": ["string", "null"]
+            }
+          },
+          "fromLedger": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "toLedger": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "fromTime": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "toTime": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "indexedAfter": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "txHash": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{64}$"
+          },
+          "address": {
+            "type": "string",
+            "pattern": "^(?:[GC][A-Z2-7]{55}|M[A-Z2-7]{68})$"
+          },
+          "addressPosition": {
+            "type": "string"
+          },
+          "search": {
+            "type": "string"
+          },
+          "transactionIndex": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "operationIndex": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "typedField": {
+            "type": "string",
+            "minLength": 1
+          },
+          "typedValue": {
+            "type": "string"
+          },
+          "typedGt": {
+            "type": "string",
+            "pattern": "^-?(0|[1-9][0-9]*)$"
+          },
+          "typedGte": {
+            "type": "string",
+            "pattern": "^-?(0|[1-9][0-9]*)$"
+          },
+          "typedLt": {
+            "type": "string",
+            "pattern": "^-?(0|[1-9][0-9]*)$"
+          },
+          "typedLte": {
+            "type": "string",
+            "pattern": "^-?(0|[1-9][0-9]*)$"
+          },
+          "successfulOnly": {
+            "type": "boolean"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "order": {
+            "type": "string",
+            "enum": ["asc", "desc"]
+          },
+          "direction": {
+            "type": "string",
+            "enum": ["forward", "backward"]
+          }
+        }
+      },
       "EventBatch": {
         "type": "object",
         "description": "Returned when `ids` is supplied: the events that exist, plus the ids that did not.",
@@ -3517,6 +3799,35 @@
           "address": {
             "type": "string",
             "pattern": "^(?:[GC][A-Z2-7]{55}|M[A-Z2-7]{68})$"
+          },
+          "typedField": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Name of the typed contract event field to filter; required with a typed value or numeric bound."
+          },
+          "typedValue": {
+            "type": "string",
+            "description": "Exact rendered value to match for typedField."
+          },
+          "typedGt": {
+            "type": "string",
+            "pattern": "^-?(0|[1-9][0-9]*)$",
+            "description": "Exclusive lower bound for an integer typed field, within signed 64-bit range."
+          },
+          "typedGte": {
+            "type": "string",
+            "pattern": "^-?(0|[1-9][0-9]*)$",
+            "description": "Inclusive lower bound for an integer typed field, within signed 64-bit range."
+          },
+          "typedLt": {
+            "type": "string",
+            "pattern": "^-?(0|[1-9][0-9]*)$",
+            "description": "Exclusive upper bound for an integer typed field, within signed 64-bit range."
+          },
+          "typedLte": {
+            "type": "string",
+            "pattern": "^-?(0|[1-9][0-9]*)$",
+            "description": "Inclusive upper bound for an integer typed field, within signed 64-bit range."
           }
         }
       },

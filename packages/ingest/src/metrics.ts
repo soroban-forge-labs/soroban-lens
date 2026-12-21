@@ -22,6 +22,10 @@ export class IngestMetrics {
   #providers = new Set<number>([0]);
   #failovers = 0;
   #providerErrors = new Map<string, number>();
+  #queueDepth = 0;
+
+  /** Bounded fetch-to-write queue depth (#371). */
+  setQueueDepth(depth: number): void { this.#queueDepth = depth; }
 
   /** RPC pool (#322): which provider index is serving. Labels carry the index, never the URL. */
   setActiveProvider(index: number, _label: string): void {
@@ -124,6 +128,9 @@ export class IngestMetrics {
       '# TYPE lens_rpc_provider_errors_total counter',
       ...[...this.#providerErrors].sort(([a], [b]) => a.localeCompare(b))
         .map(([index, count]) => `lens_rpc_provider_errors_total{index="${index}"} ${count}`),
+      '# HELP lens_ingest_queue_depth Items waiting in the bounded fetch-to-write queue.',
+      '# TYPE lens_ingest_queue_depth gauge',
+      `lens_ingest_queue_depth ${this.#queueDepth}`,
       '',
     ].join('\n');
   }

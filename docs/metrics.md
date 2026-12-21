@@ -29,6 +29,7 @@ An invalid port or occupied bind address fails startup.
 | `lens_rpc_failovers_total` | Number of times the pool switched away from the active provider after an error |
 | `lens_rpc_provider_errors_total{index}` | Failed attempts per provider `index`, so a flaky backup is visible even when the primary recovers |
 | `lens_cursor_restarts_total` | Successful cursor clears following a retention gap |
+| `lens_ingest_queue_depth` | Number of fetched pages waiting to be written to the store; the poller stops fetching and waits when the bounded queue is full, so a slow store applies backpressure instead of growing memory |
 
 The same server exposes `/healthz` and `/readyz` as JSON endpoints. Liveness
 returns `200 {"status":"ok"}` while the process can serve requests. Readiness
@@ -59,6 +60,10 @@ services:
 
 Metrics live in memory and reset when the process restarts. The event counter is
 an ingestion throughput measure, not the number of unique rows in storage.
+Fetched pages pass through a bounded queue before being written, so a slow store
+makes the poller wait rather than buffer without limit; `lens_ingest_queue_depth`
+sits at the queue's capacity while the store is the bottleneck and drains once
+it catches up.
 A consumer that stops immediately after a yielded batch has not acknowledged
 that page under the poller's cursor protocol. Metrics update on empty pages too.
 The poller reports a stalled RPC tip after 60 seconds without advancement by
