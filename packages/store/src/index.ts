@@ -37,6 +37,7 @@ export type {
 } from './store.js';
 export {
   resolvePruneFilter,
+  streamEventsViaPaging,
   PER_CONTRACT_STATS_LIMIT,
   PER_CONTRACT_STATS_TTL_MS,
   MAX_QUERY_LIMIT,
@@ -50,6 +51,8 @@ export {
 
 export { SqliteEventStore, INDEXED_TOPIC_DEPTH } from './sqlite-store.js';
 export type { SqliteStoreOptions } from './sqlite-store.js';
+
+export { MemoryEventStore } from './memory-store.js';
 
 export { PooledSqliteEventStore } from './pooled-store.js';
 export type { PooledStoreOptions } from './pooled-store.js';

@@ -34,6 +34,7 @@ import {
   normaliseLimit,
   MAX_QUERY_CONTRACT_IDS,
   resolvePruneFilter,
+  streamEventsViaPaging,
   type EventStore,
   type PruneFilter,
   type PruneToSizeResult,
@@ -1080,6 +1081,15 @@ export class SqliteEventStore implements EventStore {
     };
   }
 
+  /**
+   * In-memory cache of `getContractSpec` lookups (#195). Spec records are
+   * read far more often than they change — every typed-field decode call
+   * goes through `getContractSpec` — so caching them avoids a round trip to
+   * SQLite on the hot decode path. Invalidated eagerly by `saveContractSpec`,
+   * never left to go stale.
+   */
+  #specCache = new Map<string, ContractSpecRecord | null>();
+
   /** #387: one grouped scan over events, cached for PER_CONTRACT_STATS_TTL_MS. */
   #perContractStats(): { perContract: ContractStorageStats[]; perContractComputedAt: string } {
     const now = this.#now();
@@ -1125,6 +1135,7 @@ export class SqliteEventStore implements EventStore {
 
   async saveContractSpec(record: ContractSpecRecord): Promise<void> {
     this.#ensureWritable('saveContractSpec');
+    this.#specCache.delete(record.contractId);
     this.#db.exec('BEGIN');
     try {
       this.#db
@@ -1181,10 +1192,15 @@ export class SqliteEventStore implements EventStore {
   }
 
   async getContractSpec(contractId: string): Promise<ContractSpecRecord | null> {
+    if (this.#specCache.has(contractId)) {
+      return this.#specCache.get(contractId) ?? null;
+    }
     const row = this.#db.prepare('SELECT * FROM contract_specs WHERE contract_id = ?').get(contractId) as
       | SpecRow
       | undefined;
-    return row ? { ...specSummary(row), entriesXdr: JSON.parse(row.entries_xdr) as string[] } : null;
+    const result = row ? { ...specSummary(row), entriesXdr: JSON.parse(row.entries_xdr) as string[] } : null;
+    this.#specCache.set(contractId, result);
+    return result;
   }
 
   async listContractSpecs(): Promise<Omit<ContractSpecRecord, 'entriesXdr'>[]> {
@@ -1925,6 +1941,10 @@ export class SqliteEventStore implements EventStore {
    * whether to schedule pruneToSize() on an interval. */
   get sizeTargetBytes(): number | undefined {
     return this.#sizeTargetBytes;
+  }
+
+  streamEvents(query?: EventQuery): AsyncIterable<LensEvent> {
+    return streamEventsViaPaging((q) => this.queryEvents(q), query);
   }
 
   async close(): Promise<void> {

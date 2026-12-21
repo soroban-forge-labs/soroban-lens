@@ -7,7 +7,14 @@ import {
   type ReadMethod,
   type ReadWorkerData,
 } from './pool-protocol.js';
-import type { EventStore, PruneFilter, PruneOptions, PruneToSizeResult, VacuumResult } from './store.js';
+import {
+  streamEventsViaPaging,
+  type EventStore,
+  type PruneFilter,
+  type PruneOptions,
+  type PruneToSizeResult,
+  type VacuumResult,
+} from './store.js';
 import type { ListTopicsOptions, StoreStatsOptions } from './types.js';
 import type { DailyRollupRow, IntegrityProblem, TypedFieldValuesPage, TypedFieldValuesQuery } from './analytics.js';
 import type {
@@ -618,6 +625,10 @@ export class PooledSqliteEventStore implements EventStore {
 
   async repairContractSummary(contractId: string): Promise<void> {
     return this.#writer.repairContractSummary(contractId);
+  }
+
+  streamEvents(query?: EventQuery): AsyncIterable<LensEvent> {
+    return streamEventsViaPaging((q) => this.queryEvents(q), query);
   }
 
   async close(): Promise<void> {

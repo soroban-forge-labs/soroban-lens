@@ -36,6 +36,7 @@ import {
   normaliseLimit,
   MAX_QUERY_CONTRACT_IDS,
   resolvePruneFilter,
+  streamEventsViaPaging,
   type EventStore,
   type PruneFilter,
   type PruneToSizeResult,
@@ -1032,7 +1033,16 @@ export class PostgresEventStore implements EventStore {
   // contract specs and stream state
   // ---------------------------------------------------------------------------
 
+  /**
+   * In-memory cache of `getContractSpec` lookups (#195), mirroring the SQLite
+   * backend. A Postgres round trip is strictly more expensive than SQLite's,
+   * so the cache matters more here, not less. Invalidated eagerly by
+   * `saveContractSpec`.
+   */
+  #specCache = new Map<string, ContractSpecRecord | null>();
+
   async saveContractSpec(record: ContractSpecRecord): Promise<void> {
+    this.#specCache.delete(record.contractId);
     await this.#tx(async (db) => {
       await db.query(
         `INSERT INTO contract_specs (contract_id, source, wasm_hash, entries_xdr, event_count, error, fetched_at)
@@ -1077,9 +1087,14 @@ export class PostgresEventStore implements EventStore {
   }
 
   async getContractSpec(contractId: string): Promise<ContractSpecRecord | null> {
+    if (this.#specCache.has(contractId)) {
+      return this.#specCache.get(contractId) ?? null;
+    }
     const { rows } = await this.#readPool.query('SELECT * FROM contract_specs WHERE contract_id = $1', [contractId]);
     const row = rows[0];
-    return row ? { ...specSummary(row), entriesXdr: JSON.parse(String(row['entries_xdr'])) as string[] } : null;
+    const result = row ? { ...specSummary(row), entriesXdr: JSON.parse(String(row['entries_xdr'])) as string[] } : null;
+    this.#specCache.set(contractId, result);
+    return result;
   }
 
   async listContractSpecs(): Promise<Omit<ContractSpecRecord, 'entriesXdr'>[]> {
@@ -1704,6 +1719,10 @@ export class PostgresEventStore implements EventStore {
     }
     await flush();
     return inserted;
+  }
+
+  streamEvents(query?: EventQuery): AsyncIterable<LensEvent> {
+    return streamEventsViaPaging((q) => this.queryEvents(q), query);
   }
 
   async close(): Promise<void> {
