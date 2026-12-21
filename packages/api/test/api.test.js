@@ -2624,7 +2624,7 @@ test('loadContractLabels: missing file is no labels, bad ids fail', async () => 
 });
 
 /** Boot a server over the fixture with the given options, hand the test a `get`, and tear it down. */
-async function withOptions(options, run) {
+async function withApiOptions(options, run) {
   const store = new SqliteEventStore({ path: ':memory:' });
   await store.insertEvents(fixture.events);
   const server = createApiServer({ store, ...options });
@@ -2653,7 +2653,7 @@ describe('contract labels in URLs (#461)', () => {
   const labels = { [SAC]: 'USDC SAC', [OTHER_CONTRACT]: 'oracle' };
 
   test('a label works wherever a contract id does, in paths', async () => {
-    await withOptions({ contractLabels: labels }, async ({ get }) => {
+    await withApiOptions({ contractLabels: labels }, async ({ get }) => {
       const byId = await get(`/contracts/${SAC}/events?limit=50`);
       const byLabel = await get(`/contracts/${encodeURIComponent('USDC SAC')}/events?limit=50`);
       assert.equal(byLabel.res.status, 200);
@@ -2668,7 +2668,7 @@ describe('contract labels in URLs (#461)', () => {
   });
 
   test('a label works in the contractId and contractIds filters', async () => {
-    await withOptions({ contractLabels: labels }, async ({ get }) => {
+    await withApiOptions({ contractLabels: labels }, async ({ get }) => {
       const single = await get(`/events?contractId=${encodeURIComponent('USDC SAC')}&limit=100`);
       assert.equal(single.res.status, 200);
       assert.ok(single.body.events.length > 0);
@@ -2684,12 +2684,12 @@ describe('contract labels in URLs (#461)', () => {
   });
 
   test('a label matches case-insensitively, and an exact match wins over a looser one', async () => {
-    await withOptions({ contractLabels: { [SAC]: 'Token', [OTHER_CONTRACT]: 'token' } }, async ({ get }) => {
+    await withApiOptions({ contractLabels: { [SAC]: 'Token', [OTHER_CONTRACT]: 'token' } }, async ({ get }) => {
       const exact = await get('/events?contractId=Token&limit=100');
       assert.equal(exact.res.status, 200);
       assert.ok(exact.body.events.every((e) => e.contractId === SAC));
     });
-    await withOptions({ contractLabels: labels }, async ({ get }) => {
+    await withApiOptions({ contractLabels: labels }, async ({ get }) => {
       const loose = await get('/events?contractId=usdc%20sac&limit=100');
       assert.equal(loose.res.status, 200);
       assert.ok(loose.body.events.every((e) => e.contractId === SAC));
@@ -2697,7 +2697,7 @@ describe('contract labels in URLs (#461)', () => {
   });
 
   test('an ambiguous label is 409 ambiguous_label and names the contracts', async () => {
-    await withOptions({ contractLabels: { [SAC]: 'shared', [OTHER_CONTRACT]: 'shared' } }, async ({ get }) => {
+    await withApiOptions({ contractLabels: { [SAC]: 'shared', [OTHER_CONTRACT]: 'shared' } }, async ({ get }) => {
       for (const path of [
         '/contracts/shared/events',
         '/contracts/shared/stats',
@@ -2715,18 +2715,18 @@ describe('contract labels in URLs (#461)', () => {
   });
 
   test('an unknown label is still the usual 400, and no labels means ids only', async () => {
-    await withOptions({ contractLabels: labels }, async ({ get }) => {
+    await withApiOptions({ contractLabels: labels }, async ({ get }) => {
       const { res, body } = await get('/contracts/nonesuch/events');
       assert.equal(res.status, 400);
       assert.equal(body.error.parameter, 'contractId');
     });
-    await withOptions({}, async ({ get }) => {
+    await withApiOptions({}, async ({ get }) => {
       assert.equal((await get('/contracts/USDC%20SAC/events')).res.status, 400);
     });
   });
 
   test('a real contract id is never read as a label', async () => {
-    await withOptions({ contractLabels: { [SAC]: OTHER_CONTRACT } }, async ({ get }) => {
+    await withApiOptions({ contractLabels: { [SAC]: OTHER_CONTRACT } }, async ({ get }) => {
       const { res, body } = await get(`/events?contractId=${OTHER_CONTRACT}&limit=100`);
       assert.equal(res.status, 200);
       assert.ok(body.events.every((e) => e.contractId === OTHER_CONTRACT));
@@ -2738,7 +2738,7 @@ describe('?decode=false returns only raw XDR (#462)', () => {
   const DECODED = ['topics', 'value', 'typed', 'decodeError'];
 
   test('decoded fields are left out and the raw XDR is kept', async () => {
-    await withOptions({}, async ({ get }) => {
+    await withApiOptions({}, async ({ get }) => {
       const { res, body } = await get(`/contracts/${SAC}/events?decode=false&limit=50`);
       assert.equal(res.status, 200);
       assert.ok(body.events.length > 0);
@@ -2753,7 +2753,7 @@ describe('?decode=false returns only raw XDR (#462)', () => {
   });
 
   test('the default and decode=true are unchanged', async () => {
-    await withOptions({}, async ({ get }) => {
+    await withApiOptions({}, async ({ get }) => {
       const base = await get(`/contracts/${SAC}/events?limit=5`);
       const explicit = await get(`/contracts/${SAC}/events?limit=5&decode=true`);
       assert.deepEqual(explicit.body, base.body);
@@ -2762,7 +2762,7 @@ describe('?decode=false returns only raw XDR (#462)', () => {
   });
 
   test('works on /events, /events/{id}, ?ids= and NDJSON, and combines with ?fields=', async () => {
-    await withOptions({}, async ({ get }) => {
+    await withApiOptions({}, async ({ get }) => {
       const list = await get('/events?decode=false&limit=3');
       assert.ok(list.body.events.every((e) => !('topics' in e) && !('value' in e)));
 
@@ -2785,7 +2785,7 @@ describe('?decode=false returns only raw XDR (#462)', () => {
   });
 
   test('decode must be a boolean, and cannot be combined with types', async () => {
-    await withOptions({}, async ({ get }) => {
+    await withApiOptions({}, async ({ get }) => {
       const bad = await get('/events?decode=maybe');
       assert.equal(bad.res.status, 400);
       assert.equal(bad.body.error.parameter, 'decode');
@@ -2796,7 +2796,7 @@ describe('?decode=false returns only raw XDR (#462)', () => {
   });
 
   test('decode=false does not consult the spec cache', async () => {
-    await withOptions({}, async ({ get }) => {
+    await withApiOptions({}, async ({ get }) => {
       const typed = await get(`/contracts/${SAC}/events?limit=50`);
       assert.ok(typed.body.events.some((e) => 'typed' in e), 'fixture should have a typed SAC event');
       const raw = await get(`/contracts/${SAC}/events?limit=50&decode=false`);
@@ -2825,14 +2825,14 @@ describe('?types=1 returns each decoded value with its ScVal type (#463)', () =>
   }
 
   test('without ?types the response has no ScVal trees', async () => {
-    await withOptions({}, async ({ get }) => {
+    await withApiOptions({}, async ({ get }) => {
       const { body } = await get('/events?limit=5');
       assert.ok(body.events.every((e) => !('topicsScVal' in e) && !('valueScVal' in e)));
     });
   });
 
   test('every ScVal arm in the fixture comes back typed, and the root agrees with value.type', async () => {
-    await withOptions({}, async ({ get }) => {
+    await withApiOptions({}, async ({ get }) => {
       const expected = new Set();
       for (const e of fixture.events) {
         for (const t of e.topic) arms(t, expected);
@@ -2865,7 +2865,7 @@ describe('?types=1 returns each decoded value with its ScVal type (#463)', () =>
   });
 
   test('a symbol and a string are told apart, and nested values keep their types', async () => {
-    await withOptions({}, async ({ get }) => {
+    await withApiOptions({}, async ({ get }) => {
       const all = (await get('/events?types=1&limit=100')).body.events;
 
       const symbolTopic = all.find((e) => e.topicsScVal[0]?.type === 'symbol');
@@ -2886,7 +2886,7 @@ describe('?types=1 returns each decoded value with its ScVal type (#463)', () =>
   });
 
   test('works on /events/{id} and the contract route, combines with ?fields=, and rejects bad values', async () => {
-    await withOptions({}, async ({ get }) => {
+    await withApiOptions({}, async ({ get }) => {
       const list = await get(`/contracts/${SAC}/events?types=true&limit=2`);
       assert.ok(list.body.events.every((e) => e.valueScVal && e.topicsScVal));
 
