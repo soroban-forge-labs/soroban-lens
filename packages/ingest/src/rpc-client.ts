@@ -143,10 +143,12 @@ export class LensRpcClient {
   readonly #metrics: IngestMetrics | undefined;
   readonly #requestTimeoutMs: number;
   readonly #dispatcher: Dispatcher | undefined;
-  readonly #server: rpc.Server;
+  #server: rpc.Server;
+  #headers: Record<string, string> | undefined;
 
   constructor(options: RpcClientOptions) {
     this.rpcUrl = options.rpcUrl;
+    this.#headers = options.headers;
     this.#requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.#dispatcher = buildDispatcher(options.rpcUrl, options.caFile);
     this.#server = new rpc.Server(options.rpcUrl, {
@@ -157,6 +159,28 @@ export class LensRpcClient {
     });
     this.#retry = options.retry ?? {};
     this.#metrics = options.metrics;
+  }
+
+  /**
+   * Swap the credentials used for subsequent requests (#368).
+   *
+   * Rebuilds the underlying SDK server with the new headers. Requests already
+   * in flight hold a reference to the previous server instance and complete
+   * unaffected; the next request picks up the new headers.
+   */
+  updateHeaders(headers: Record<string, string> | undefined): void {
+    this.#headers = headers;
+    this.#server = new rpc.Server(this.rpcUrl, {
+      allowHttp: this.rpcUrl.startsWith('http://'),
+      timeout: 30 * 1000,
+      ...(headers ? { headers } : {}),
+      ...(this.#dispatcher ? { fetch: this.#makeFetch() } : {}),
+    });
+  }
+
+  /** The headers currently applied to outgoing requests. */
+  get headers(): Record<string, string> | undefined {
+    return this.#headers;
   }
 
   /**

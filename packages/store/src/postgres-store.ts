@@ -86,6 +86,11 @@ export interface PostgresStoreOptions {
   maxSizeBytes?: number;
   /** Persist typed fields for equality/range filters. Disabled by default. */
   typedFieldIndex?: boolean;
+  /**
+   * How long `acquireAdvisoryLock` waits for the lock before rejecting, in ms.
+   * Defaults to waiting indefinitely (the standby behaviour of #366).
+   */
+  advisoryLockTimeoutMs?: number;
 }
 
 const noopLogger: Logger = { debug() {}, info() {}, warn() {}, error() {} };
@@ -130,6 +135,7 @@ export class PostgresEventStore implements EventStore {
   readonly #now: () => number;
   readonly #maxSizeBytes: number | undefined;
   readonly #typedFieldIndex: boolean;
+  readonly #advisoryLockTimeoutMs: number | undefined;
   readonly #countCache = new Map<string, { total: number; expiresAt: number }>();
 
   constructor(pool: PgPool, options: PostgresStoreOptions = {}, ownsPool = false) {
@@ -140,6 +146,7 @@ export class PostgresEventStore implements EventStore {
     this.#now = options.now ?? Date.now;
     this.#maxSizeBytes = options.maxSizeBytes;
     this.#typedFieldIndex = options.typedFieldIndex ?? false;
+    this.#advisoryLockTimeoutMs = options.advisoryLockTimeoutMs;
   }
 
   /** Open a pool, apply pending migrations (unless disabled) and return the store. */
@@ -798,6 +805,63 @@ export class PostgresEventStore implements EventStore {
   async listStreamStates(): Promise<StreamState[]> {
     const { rows } = await this.#pool.query('SELECT * FROM stream_state ORDER BY key COLLATE "C"');
     return rows.map(streamState);
+  }
+
+  /**
+   * Take a session-level Postgres advisory lock for `key` (a shard or stream
+   * name), so only one indexer writes it at a time (#366).
+   *
+   * The lock is held on a dedicated pooled connection, not on a transaction:
+   * it lives until the returned release function runs or the connection dies.
+   * That is what makes failover work — a standby calling this blocks inside
+   * `pg_advisory_lock` until the active indexer's process exits and Postgres
+   * drops its session, then wakes up and resumes from the persisted cursor.
+   *
+   * Rejects if the connection is lost while waiting, so the caller can retry.
+   */
+  async acquireAdvisoryLock(key: string): Promise<() => Promise<void>> {
+    const lockKey = advisoryLockKey(key);
+    const client = await this.#pool.connect();
+    let released = false;
+
+    const release = async (): Promise<void> => {
+      if (released) return;
+      released = true;
+      try {
+        await client.query('SELECT pg_advisory_unlock($1)', [lockKey]);
+      } finally {
+        client.release();
+      }
+    };
+
+    try {
+      if (this.#advisoryLockTimeoutMs !== undefined) {
+        const timeout = Math.max(0, Math.trunc(this.#advisoryLockTimeoutMs));
+        const { rows } = await client.query('SELECT pg_try_advisory_lock($1) AS locked', [lockKey]);
+        if (rows[0]?.['locked'] !== true) {
+          const deadline = Date.now() + timeout;
+          let locked = false;
+          while (!locked) {
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) {
+              throw new Error(`timed out after ${timeout}ms waiting for advisory lock "${key}"`);
+            }
+            await new Promise((resolve) => setTimeout(resolve, Math.min(100, remaining)));
+            const attempt = await client.query('SELECT pg_try_advisory_lock($1) AS locked', [lockKey]);
+            locked = attempt.rows[0]?.['locked'] === true;
+          }
+        }
+      } else {
+        await client.query('SELECT pg_advisory_lock($1)', [lockKey]);
+      }
+    } catch (error) {
+      // The connection may be unusable; drop it rather than returning it to the pool.
+      client.release(error instanceof Error ? error : true);
+      throw error;
+    }
+
+    this.#log.info('advisory_lock_acquired', `acquired advisory lock for "${key}"`, { key });
+    return release;
   }
 
   // ---------------------------------------------------------------------------
@@ -1467,6 +1531,24 @@ function buildWhere(query: EventQuery): { clause: string; values: unknown[] } {
 
 /** The indexed topic columns, in position order — the only valid `topicN` names. */
 const TOPIC_COLUMNS = ['topic0', 'topic1', 'topic2', 'topic3'] as const;
+
+/**
+ * Stable 64-bit signed key for `pg_advisory_lock(bigint)` from an arbitrary
+ * shard name. FNV-1a over the UTF-8 bytes, folded into the signed range so the
+ * same shard name always maps to the same lock across processes and restarts.
+ */
+function advisoryLockKey(key: string): string {
+  let hash = 0xcbf29ce484222325n;
+  const prime = 0x100000001b3n;
+  const mask = 0xffffffffffffffffn;
+  for (const byte of new TextEncoder().encode(key)) {
+    hash ^= BigInt(byte);
+    hash = (hash * prime) & mask;
+  }
+  // Postgres BIGINT is signed; reinterpret the top bit as the sign.
+  const signed = hash >= 0x8000000000000000n ? hash - 0x10000000000000000n : hash;
+  return signed.toString();
+}
 
 function likeEscape(text: string): string {
   return text.replace(/[\\%_]/g, (c) => `\\${c}`);

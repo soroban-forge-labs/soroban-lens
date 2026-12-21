@@ -99,5 +99,13 @@ export { RecordedRpcClient } from './recorded-client.js';
 export { RpcRecorder } from './recorder.js';
 export type { RecordingFixture, RecordedExchange, RecorderOptions } from './recorder.js';
 
+export {
+  parseShard,
+  assignShard,
+  filterStreamsForShard,
+  streamHash,
+  InvalidShardError,
+} from './shard.js';
+export type { Shard } from './shard.js';
 export { diffContracts, describeContractDiff, reloadContracts } from './contract-reload.js';
 export type { ContractDiff, ContractReloadResult, ContractStream } from './contract-reload.js';

@@ -322,7 +322,7 @@ export function contractCursorKey(baseKey: string, contractId: string): string {
 }
 
 export class EventPoller {
-  readonly #client: RpcReadClient;
+  #client: RpcReadClient;
   readonly #cursors: CursorStore;
   readonly #key: string;
   readonly #sleep: (ms: number) => Promise<void>;
@@ -368,6 +368,15 @@ export class EventPoller {
 
   get cursorKey(): string {
     return this.#key;
+  }
+
+  /**
+   * Swap the RPC client used for subsequent requests (#368). In-flight pages
+   * keep the client they started with; the next page fetch picks up the new
+   * one, so rotated credentials take effect without restarting the indexer.
+   */
+  setClient(client: RpcReadClient): void {
+    this.#client = client;
   }
 
   get maxBatchBytes(): number {
@@ -610,6 +619,9 @@ export class EventPoller {
       if (active.length === 0) return;
       // Fixed for this round of requests: `pager.size` may change once it is measured.
       const pageSize = pager.size;
+      // Read the client once per page so a swap between pages (#368) applies
+      // to every request in this round, while in-flight work is unaffected.
+      const client = this.#client;
       let results: Array<{ stream: PerContractStream; batch: EventBatch }>;
       const requestedAt = this.#now();
       try {
@@ -622,14 +634,14 @@ export class EventPoller {
               ? { cursor: s.cursor, ...(s.startLedger !== undefined ? { fallbackLedger: s.startLedger } : {}) }
               : { startLedger: s.startLedger! }),
           };
-          const batch = await this.#client.getEvents(args);
+          const batch = await client.getEvents(args);
           return { stream: s, batch };
         }));
         pager.recordPage(results.reduce((n, r) => n + r.batch.events.length, 0), this.#now() - requestedAt);
         if (pager.size !== pageSize) this.#log(`page size ${pageSize} -> ${pager.size}`);
       } catch (error) {
         if (isCursorOutOfRange(error) && streams.some((s) => s.cursor)) {
-          const { oldestLedger } = await this.#client.retention();
+          const { oldestLedger } = await client.retention();
           this.#log(
             `stored cursor is outside the retention window; restarting at ledger ${oldestLedger}. ` +
               'Events between the old cursor and that ledger are unrecoverable from this node.',
@@ -855,16 +867,17 @@ export class EventPoller {
     if (!store) return;
     const fromLedger = Math.max(oldestLedger, tip - depth + 1);
     try {
+      const client = this.#client;
       const truth: RawEvent[] = [];
       for (const filter of streamFilters) {
-        let page = await this.#client.getEvents({ filters: [filter], startLedger: fromLedger, limit });
+        let page = await client.getEvents({ filters: [filter], startLedger: fromLedger, limit });
         for (;;) {
           // The tip may have moved while paging; ledgers past it are the main
           // stream's business, and are not stored yet to compare against.
           truth.push(...page.events.filter((e) => e.ledger <= tip));
           const last = page.events.at(-1);
           if (page.events.length < limit || !last || last.ledger > tip) break;
-          page = await this.#client.getEvents({ filters: [filter], cursor: page.cursor, limit });
+          page = await client.getEvents({ filters: [filter], cursor: page.cursor, limit });
         }
       }
       const stored = await store.eventsInLedgers(fromLedger, tip);

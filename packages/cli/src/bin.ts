@@ -84,6 +84,9 @@ Options:
       --poll-max-interval <n> Maximum idle wait after repeated empty polls. (env LENS_POLL_MAX_INTERVAL_MS)
       --once              index: stop once caught up to the network tip.
       --max-events <n>    index: stop after this many events.
+      --shard <N/M>       index: process only the streams whose stable hash mod M equals N
+                          (0 <= N < M). Run M processes with N = 0..M-1 to spread decoding
+                          across cores. Requires a shared database (Postgres) for M > 1.
       --fixture <path>    seed: file to load (default fixtures/testnet-events.json).
       --before-ledger <n> prune: delete events with ledger below this.
       --older-than-days <n>
@@ -154,6 +157,7 @@ async function main(argv: string[]): Promise<number> {
       'retry-base-delay': { type: 'string' },
       'retry-max-delay': { type: 'string' },
       once: { type: 'boolean' },
+      shard: { type: 'string' },
       all: { type: 'boolean' },
       repair: { type: 'boolean' },
       force: { type: 'boolean' },
@@ -213,7 +217,31 @@ async function main(argv: string[]): Promise<number> {
     contractIds = values.contract;
   }
 
-  const config = resolveConfig({
+  // --shard N/M: validated here so a typo fails with exit code 2 before any
+  // database or network work happens.
+  let shard: { index: number; count: number } | undefined;
+  if (values.shard !== undefined) {
+    const match = /^(\d+)\/(\d+)$/.exec(values.shard.trim());
+    if (!match) {
+      process.stderr.write(`error: --shard must be N/M (e.g. 0/4), got "${values.shard}"\n`);
+      return 2;
+    }
+    const index = Number(match[1]);
+    const count = Number(match[2]);
+    if (!Number.isInteger(count) || count < 1) {
+      process.stderr.write(`error: --shard M must be a positive integer, got "${values.shard}"\n`);
+      return 2;
+    }
+    if (!Number.isInteger(index) || index < 0 || index >= count) {
+      process.stderr.write(`error: --shard N must satisfy 0 <= N < M (M=${count}), got "${values.shard}"\n`);
+      return 2;
+    }
+    shard = { index, count };
+  }
+
+  let config: ReturnType<typeof resolveConfig>;
+  try {
+    config = resolveConfig({
     ...(values.network !== undefined ? { network: values.network } : {}),
     ...(values['rpc-url'] !== undefined ? { rpcUrl: values['rpc-url'] } : {}),
     ...(values['rpc-url-list'] !== undefined ? { rpcUrls: values['rpc-url-list'] } : {}),
@@ -235,7 +263,12 @@ async function main(argv: string[]): Promise<number> {
     ...(values['retry-attempts'] !== undefined ? { retryAttempts: Number(values['retry-attempts']) } : {}),
     ...(values['retry-base-delay'] !== undefined ? { retryBaseDelay: Number(values['retry-base-delay']) } : {}),
     ...(values['retry-max-delay'] !== undefined ? { retryMaxDelay: Number(values['retry-max-delay']) } : {}),
-  });
+    ...(shard !== undefined ? { shard: `${shard.index}/${shard.count}` } : {}),
+    });
+  } catch (error) {
+    process.stderr.write(`error: ${error instanceof Error ? error.message : String(error)}\n`);
+    return 2;
+  }
 
   switch (command) {
     case 'doctor': {
@@ -327,13 +360,21 @@ async function main(argv: string[]): Promise<number> {
           controller.abort();
         });
       }
-      const result = await runIndexer({
-        config,
-        signal: controller.signal,
-        log: (m) => process.stderr.write(`[lens] ${m}\n`),
-        ...(values['max-events'] ? { maxEvents: Number(values['max-events']) } : {}),
-        ...(values.once ? { stopWhenCaughtUp: true } : {}),
-      });
+      let result: Awaited<ReturnType<typeof runIndexer>>;
+      try {
+        result = await runIndexer({
+          config,
+          signal: controller.signal,
+          log: (m) => process.stderr.write(`[lens] ${m}\n`),
+          ...(values['max-events'] ? { maxEvents: Number(values['max-events']) } : {}),
+          ...(values.once ? { stopWhenCaughtUp: true } : {}),
+        });
+      } catch (error) {
+        // Startup refusals (SQLite lock held by another indexer, Postgres
+        // standby waiting for the primary) are operator-facing, not crashes.
+        process.stderr.write(`error: ${error instanceof Error ? error.message : String(error)}\n`);
+        return 1;
+      }
       process.stderr.write(
         `[lens] stopped: ${result.inserted} new event(s) of ${result.seen} seen, through ledger ${result.lastLedger}\n`,
       );
@@ -774,7 +815,7 @@ function generateCompletion(shell: string): string {
   cur="\${COMP_WORDS[COMP_CWORD]}"
   prev="\${COMP_WORDS[COMP_CWORD-1]}"
   commands="doctor index seed stats tail prune redecode verify migrate export import backup restore spec completion config"
-  options="-c --contract -n --network -r --rpc-url -d --db --data-dir --start-ledger --page-size --page-size-min --page-size-max --reorg-depth --poll-interval --once --max-events --fixture --before-ledger --force --fix --topic --address --tx-hash --search --successful-only --from-ledger --to-ledger --from-time --to-time --json --only-missing --concurrency --end-ledger --type -h --help"
+  options="-c --contract -n --network -r --rpc-url -d --db --data-dir --start-ledger --page-size --page-size-min --page-size-max --reorg-depth --poll-interval --once --max-events --shard --fixture --before-ledger --force --fix --topic --address --tx-hash --search --successful-only --from-ledger --to-ledger --from-time --to-time --json --only-missing --concurrency --end-ledger --type -h --help"
 
   if [ $COMP_CWORD -eq 1 ]; then
     COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
@@ -843,6 +884,7 @@ complete -c lens -n "__fish_use_subcommand" -a config -d "Print the resolved con
 complete -c lens -n "__fish_use_subcommand" -a completion -d "Generate shell completions"
 complete -c lens -l only-missing -d "spec refresh: skip contracts that already have a spec"
 complete -c lens -l concurrency -x -d "spec refresh: concurrent lookups"
+complete -c lens -l shard -x -d "index: process only shard N of M (N/M)"
 complete -c lens -l network -s n -x -a "testnet mainnet futurenet"
 complete -c lens -l help -s h -d "Show help"`;
 
