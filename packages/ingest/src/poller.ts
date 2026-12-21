@@ -15,6 +15,163 @@ import { AdaptivePageSize } from './page-size.js';
 import { DEFAULT_REORG_DEPTH, describeReorg, diffLedgerWindow, isEmptyDiff, type ReorgStore } from './reorg.js';
 
 /**
+ * Default byte ceiling for a single in-memory batch (#370). Measured on the
+ * raw XDR size of the events (base64-decoded `value` plus each `topic`
+ * segment), so a handful of very large events cannot blow up memory even
+ * though the event count is still under the page limit.
+ */
+export const DEFAULT_MAX_BATCH_BYTES = 4 * 1024 * 1024;
+
+/** Default depth of the bounded fetch -> write queue (#371). */
+export const DEFAULT_QUEUE_DEPTH = 16;
+
+/**
+ * Raw XDR size of an event: the decoded byte length of its base64 `value`
+ * plus the decoded length of every `topic` segment. Cheap and allocation-free
+ * (base64 length is derived arithmetically), which is what makes it usable on
+ * every event of every poll.
+ */
+export function rawEventBytes(event: RawEvent): number {
+  let bytes = base64DecodedLength(event.value);
+  for (const topic of event.topic ?? []) bytes += base64DecodedLength(topic);
+  return bytes;
+}
+
+function base64DecodedLength(value: string | undefined): number {
+  if (!value) return 0;
+  let len = value.length;
+  if (len === 0) return 0;
+  let padding = 0;
+  if (value.charCodeAt(len - 1) === 61 /* '=' */) {
+    padding++;
+    if (len > 1 && value.charCodeAt(len - 2) === 61) padding++;
+  }
+  return Math.max(0, Math.floor((len * 3) / 4) - padding);
+}
+
+/**
+ * Splits events into batches bounded by both event count and raw byte size
+ * (#370). An event larger than the byte ceiling on its own is still emitted,
+ * alone, so a single oversized event can never stall the stream.
+ */
+export function batchByBytes(
+  events: readonly RawEvent[],
+  maxEvents: number,
+  maxBytes: number,
+): RawEvent[][] {
+  const batches: RawEvent[][] = [];
+  let current: RawEvent[] = [];
+  let currentBytes = 0;
+  for (const event of events) {
+    const size = rawEventBytes(event);
+    if (
+      current.length > 0 &&
+      (current.length >= maxEvents || currentBytes + size > maxBytes)
+    ) {
+      batches.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push(event);
+    currentBytes += size;
+  }
+  if (current.length > 0) batches.push(current);
+  return batches;
+}
+
+/** Result of diffing a new contract set against the running streams (#369). */
+export interface ContractStreamDiff {
+  added: string[];
+  removed: string[];
+  unchanged: string[];
+}
+
+/**
+ * Diffs a newly configured contract set against the currently running one.
+ * Order-insensitive; duplicates in the new set are ignored.
+ */
+export function diffContractStreams(
+  active: readonly string[],
+  next: readonly string[],
+): ContractStreamDiff {
+  const activeSet = new Set(active);
+  const nextSet = new Set(next);
+  const added: string[] = [];
+  const removed: string[] = [];
+  const unchanged: string[] = [];
+  for (const id of nextSet) {
+    if (activeSet.has(id)) unchanged.push(id);
+    else added.push(id);
+  }
+  for (const id of activeSet) {
+    if (!nextSet.has(id)) removed.push(id);
+  }
+  return { added, removed, unchanged };
+}
+
+/** Human-readable summary of a contract reload, for the log line (#369). */
+export function describeContractStreamDiff(diff: ContractStreamDiff): string {
+  const fmt = (ids: readonly string[]) => (ids.length === 0 ? 'none' : ids.join(', '));
+  return (
+    `contract reload: added [${fmt(diff.added)}], ` +
+    `removed [${fmt(diff.removed)}], ` +
+    `unchanged [${fmt(diff.unchanged)}]`
+  );
+}
+
+/**
+ * Bounded FIFO queue between fetch and store write (#371). `enqueue` awaits
+ * when the queue is at capacity, so a slow store applies backpressure to the
+ * poller instead of letting buffered batches grow without bound.
+ */
+export class BoundedQueue<T> {
+  readonly #capacity: number;
+  readonly #items: T[] = [];
+  readonly #waiters: Array<() => void> = [];
+  readonly #onDepth: ((depth: number) => void) | undefined;
+
+  constructor(capacity: number, onDepth?: (depth: number) => void) {
+    if (!Number.isFinite(capacity) || capacity < 1) {
+      throw new RangeError('queue capacity must be a finite number of at least 1');
+    }
+    this.#capacity = Math.floor(capacity);
+    this.#onDepth = onDepth;
+  }
+
+  get depth(): number {
+    return this.#items.length;
+  }
+
+  get capacity(): number {
+    return this.#capacity;
+  }
+
+  /** Adds an item, waiting for room when the queue is full. */
+  async enqueue(item: T): Promise<void> {
+    while (this.#items.length >= this.#capacity) {
+      await new Promise<void>((resolve) => this.#waiters.push(resolve));
+    }
+    this.#items.push(item);
+    this.#onDepth?.(this.#items.length);
+  }
+
+  /** Removes the oldest item, waking one waiting producer. */
+  dequeue(): T | undefined {
+    const item = this.#items.shift();
+    if (item !== undefined) {
+      this.#onDepth?.(this.#items.length);
+      const waiter = this.#waiters.shift();
+      if (waiter) waiter();
+    }
+    return item;
+  }
+
+  get size(): number {
+    return this.#items.length;
+  }
+}
+
+/**
  * The poller refuses to start when the node's passphrase does not match the
  * one for the configured network (#139).
  */
@@ -65,6 +222,16 @@ export interface PollerDeps {
    * stream yields nothing for minutes at a time.
    */
   onPoll?: (progress: PollerPollProgress) => void;
+  /**
+   * Byte ceiling for a single in-memory batch (#370), measured on the raw XDR
+   * size of the events. Defaults to {@link DEFAULT_MAX_BATCH_BYTES} (4 MiB).
+   */
+  maxBatchBytes?: number;
+  /**
+   * Depth of the bounded fetch -> write queue (#371). When full, the poller
+   * waits instead of buffering more. Defaults to {@link DEFAULT_QUEUE_DEPTH}.
+   */
+  queueDepth?: number;
 }
 
 export const APPROX_LEDGER_SECONDS = 5;
@@ -167,6 +334,13 @@ export class EventPoller {
   readonly #reorgStore: ReorgStore | undefined;
   readonly #onPoll: ((progress: PollerPollProgress) => void) | undefined;
   readonly #explicitCursorKey: boolean;
+  readonly #maxBatchBytes: number;
+  readonly #queueDepth: number;
+  /** Active per-contract streams, keyed by contract id, for SIGHUP reloads (#369). */
+  readonly #activeStreams = new Map<string, { contractId: string; filter: EventFilter; key: string; cursor: string | undefined; startLedger: number | undefined; done: boolean }>();
+  #streamsRef: Array<{ contractId: string; filter: EventFilter; key: string; cursor: string | undefined; startLedger: number | undefined; done: boolean }> = [];
+  #reloadPending: string[] | undefined;
+  #reloadWaiters: Array<() => void> = [];
 
   constructor(options: PollerOptions, deps: PollerDeps) {
     assertContractIds(options.contractIds);
@@ -185,10 +359,94 @@ export class EventPoller {
     this.#metrics = deps.metrics;
     this.#reorgStore = deps.reorgStore;
     this.#onPoll = deps.onPoll;
+    this.#maxBatchBytes = options.maxBatchBytes ?? DEFAULT_MAX_BATCH_BYTES;
+    if (!Number.isFinite(this.#maxBatchBytes) || this.#maxBatchBytes < 1) {
+      throw new RangeError('maxBatchBytes must be a finite number of at least 1');
+    }
+    this.#queueDepth = options.queueDepth ?? DEFAULT_QUEUE_DEPTH;
   }
 
   get cursorKey(): string {
     return this.#key;
+  }
+
+  get maxBatchBytes(): number {
+    return this.#maxBatchBytes;
+  }
+
+  /**
+   * Reloads the contract list (#369): diffs `contractIds` against the running
+   * streams, starts streams for added contracts, stops streams for removed
+   * ones, and leaves unchanged streams untouched. Safe to call from a SIGHUP
+   * handler; the change is applied at the next poll boundary.
+   */
+  reloadContracts(contractIds: readonly string[]): ContractStreamDiff {
+    assertContractIds(contractIds);
+    const active = [...this.#activeStreams.keys()];
+    const diff = diffContractStreams(active, contractIds);
+    this.#log(describeContractStreamDiff(diff));
+    if (diff.added.length === 0 && diff.removed.length === 0) return diff;
+    this.#reloadPending = [...contractIds];
+    for (const waiter of this.#reloadWaiters.splice(0)) waiter();
+    return diff;
+  }
+
+  /** Applies a pending reload at a poll boundary, returning the new stream list. */
+  async #applyPendingReload(
+    streams: Array<{ contractId: string; filter: EventFilter; key: string; cursor: string | undefined; startLedger: number | undefined; done: boolean }>,
+  ): Promise<Array<{ contractId: string; filter: EventFilter; key: string; cursor: string | undefined; startLedger: number | undefined; done: boolean }>> {
+    if (!this.#reloadPending) return streams;
+    const nextIds = this.#reloadPending;
+    this.#reloadPending = undefined;
+    const eventType = this.#options.eventType ?? 'contract';
+    const filterOpts = { eventType, topics: this.#options.topics };
+    const activeById = new Map(streams.map((s) => [s.contractId, s]));
+    const nextSet = new Set(nextIds);
+    const nextStreams: typeof streams = [];
+    let anyNeedBackfill = false;
+    for (const id of nextIds) {
+      const existing = activeById.get(id);
+      if (existing) {
+        nextStreams.push(existing);
+        continue;
+      }
+      const key = this.#explicitCursorKey
+        ? contractCursorKey(this.#key, id)
+        : defaultCursorKey(this.#client.rpcUrl, [id], filterOpts);
+      const stream = {
+        contractId: id,
+        filter: buildFilters([id], this.#options.topics, eventType)[0]!,
+        key,
+        cursor: undefined as string | undefined,
+        startLedger: undefined as number | undefined,
+        done: false,
+      };
+      const saved = await this.#cursors.load(key);
+      if (saved) {
+        await this.#warnAboutRetentionGap(saved);
+        this.#log(`resuming from cursor ${saved.cursor} (ledger ${saved.ledger}) [${id}]`);
+        stream.cursor = saved.cursor;
+      } else {
+        anyNeedBackfill = true;
+      }
+      nextStreams.push(stream);
+    }
+    // Removed streams simply drop out; their cursors stay in the store so a
+    // later re-add resumes where it left off.
+    for (const id of activeById.keys()) {
+      if (!nextSet.has(id)) this.#log(`stopped stream for contract ${id}`);
+    }
+    if (anyNeedBackfill) {
+      const { latestLedger, oldestLedger } = await this.#client.retention();
+      const requested = this.#options.startLedger ?? oldestLedger;
+      const startLedger = Math.min(Math.max(requested, oldestLedger), latestLedger);
+      for (const s of nextStreams) {
+        if (!s.cursor && s.startLedger === undefined) s.startLedger = startLedger;
+      }
+    }
+    this.#activeStreams.clear();
+    for (const s of nextStreams) this.#activeStreams.set(s.contractId, s);
+    return nextStreams;
   }
 
   async #verifyNetworkPassphraseIfConfigured(): Promise<void> {
@@ -260,7 +518,7 @@ export class EventPoller {
     }
 
     const filterOpts = { eventType, topics: this.#options.topics };
-    const streams: PerContractStream[] = contractIds.length > 0
+    let streams: PerContractStream[] = contractIds.length > 0
       ? contractIds.map((id) => ({
           contractId: id,
           filter: buildFilters([id], this.#options.topics, eventType)[0]!,
@@ -290,6 +548,10 @@ export class EventPoller {
           lastLedger: 0,
           lagLedgers: 0,
         }];
+
+    this.#activeStreams.clear();
+    for (const s of streams) this.#activeStreams.set(s.contractId, s);
+    this.#streamsRef = streams;
 
     let anyNeedBackfill = false;
     for (const s of streams) {
@@ -329,7 +591,18 @@ export class EventPoller {
     let stallReported = false;
     const endLedger = this.#options.endLedger;
 
+    const queue = new BoundedQueue<EventBatch & { progress: PollerProgress }>(
+      this.#queueDepth,
+      (depth) => this.#metrics?.queueDepth(depth),
+    );
+    this.#metrics?.queueDepth(0);
+
     while (!this.#signal?.aborted) {
+      // Apply a SIGHUP contract reload at the poll boundary (#369).
+      if (this.#reloadPending) {
+        streams = await this.#applyPendingReload(streams);
+        this.#streamsRef = streams;
+      }
       // A bounded stream that already saw its short page is done: it is not
       // asked for another page, so a sibling's backfill does not make it
       // re-read anything (#142).
@@ -440,20 +713,33 @@ export class EventPoller {
 
       if (fresh.length > 0) {
         const firstCursor = results[0]?.batch.cursor ?? '';
-        yield {
-          events: fresh,
-          cursor: firstCursor,
-          latestLedger,
-          oldestLedger,
-          progress: {
+        // Bound the batch by bytes as well as count (#370). Each chunk is
+        // enqueued on the bounded queue (#371), which waits when the store is
+        // behind instead of buffering without limit.
+        const chunks = batchByBytes(fresh, pageSize, this.#maxBatchBytes);
+        for (const chunk of chunks) {
+          const batch: EventBatch & { progress: PollerProgress } = {
+            events: chunk,
             cursor: firstCursor,
-            ledger: lastLedger,
             latestLedger,
-            caughtUp,
-            reachedEndLedger,
-            ...ingestionLag(lastLedger, latestLedger, allEvents.at(-1)?.ledgerClosedAt, this.#now()),
-          },
-        };
+            oldestLedger,
+            progress: {
+              cursor: firstCursor,
+              ledger: chunk.at(-1)?.ledger ?? lastLedger,
+              latestLedger,
+              caughtUp,
+              reachedEndLedger,
+              ...ingestionLag(
+                chunk.at(-1)?.ledger ?? lastLedger,
+                latestLedger,
+                chunk.at(-1)?.ledgerClosedAt,
+                this.#now(),
+              ),
+            },
+          };
+          await queue.enqueue(batch);
+          yield batch;
+        }
       }
 
       for (const r of results) {
@@ -538,6 +824,7 @@ export class EventPoller {
       }
 
       if (caughtUp) {
+        if (this.#reloadPending) continue;
         await this.#sleep(idleMs);
         if (allEvents.length === 0) idleMs = Math.min(maxIdleMs, Math.max(baseIdleMs, idleMs * 2));
       }

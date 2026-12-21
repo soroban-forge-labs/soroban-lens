@@ -146,6 +146,13 @@ export interface PollerOptions {
    */
   chunkConcurrency?: number;
   /**
+   * Maximum in-memory size of a batch, measured on the raw XDR size of the
+   * events (base64-decoded topic and value bytes, plus the event's other
+   * fields). The poller flushes the batch when either this limit or the
+   * event-count limit is reached (#370). Defaults to 8 MiB (8 * 1024 * 1024).
+   */
+  maxBatchBytes?: number;
+  /**
    * How often to emit a periodic per-stream summary line at `info` level
    * (#380). Each summary reports the number of events indexed since the last
    * summary, the current ledger, and the lag behind the tip. Defaults to
