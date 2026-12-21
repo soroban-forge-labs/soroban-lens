@@ -26,7 +26,7 @@ curl "localhost:8080/contracts/CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2
 | `GET /contracts/{id}/activity` | Event counts per `minute`/`hour`/`day` bucket: `?bucket=hour&from=…&to=…`. Empty buckets are omitted. |
 | `GET /contracts/{id}/topics` | Distinct first-topic values, ranked by frequency. |
 | `GET /contracts/{id}/spec` | Where the contract's spec came from and which events it declares. `404` before any lookup. |
-| `GET /events` | Events across all contracts. |
+| `GET /events` | Events across all contracts. `Accept: text/csv` (or `?format=csv`) returns the same CSV as the export path; `Accept: application/x-ndjson` streams NDJSON. |
 | `GET /events/stream` | Live events as Server-Sent Events, same filters as `/events` plus `contractId`. |
 | `GET /events/{id}` | One event by RPC event id. |
 | `GET /openapi.json` | The spec below, served from disk. |
@@ -70,6 +70,12 @@ last `lagLedgers`, but `sampleAgeSeconds` keeps growing, so "0 behind, 120 s ago
 is distinguishable from "0 behind, now". Both are `null` until the indexer has
 saved a sample.
 
+### Store backend on `/status`
+
+`/status` also carries `store: { backend, schemaVersion }` — `backend` is
+`sqlite` or `postgres` — so a deployment can be identified from outside without
+shell access.
+
 ### Errors as problem details
 
 Errors are `{ "error": { code, message, parameter?, requestId? } }`. Send
@@ -111,14 +117,27 @@ curl -s localhost:8080/graphql -H 'content-type: application/json' -d '{
 ```
 
 The schema covers events, contracts and topics: `events(...)`, `event(id)`,
-`contracts(limit)`, `contract(id)` and `topics(contractId, limit)`. `events`
+`contracts(limit)`, `contractsConnection(first, after)`, `contract(id)` and
+`topics(contractId, limit)`. `events`
 takes the same filters as the REST routes (`topics`, `fromLedger`, `toLedger`,
 `fromTime`, `toTime`, `txHash`, `address`, `search`, `successfulOnly`, `limit`,
 `topicTypes`, `addressPosition`,
 `cursor`, `order`) and validates them with the same code. `Event.contract`
 joins an event to its contract summary; `Contract.events` and `Contract.topics`
-go the other way. Queries only: mutations, subscriptions and introspection are
-rejected.
+go the other way. Mutations and introspection are rejected.
+
+**Relay connections.** Event pages (`Query.events`, `Contract.events`) and
+`contractsConnection` follow the Relay connection spec: `edges { cursor node }`,
+`nodes`, `pageInfo { hasNextPage hasPreviousPage startCursor endCursor }` and
+`totalCount`, paged with `first`/`after` (forward) or `last`/`before`
+(backward). The older `events`/`nextCursor`/`total` fields stay, so existing
+queries keep working.
+
+**Subscriptions.** `subscription { events(contractId: "C…") { id ledger } }`
+sent with `Accept: text/event-stream` streams one GraphQL result per newly
+indexed matching event over Server-Sent Events (the GraphQL-over-SSE
+"distinct connections" protocol that `graphql-sse` clients speak). It shares
+the live broadcast behind `GET /events/stream`.
 
 **Unbounded queries are refused before the store is touched.** Every document is
 analysed first and rejected with `400` if it is deeper than `maxDepth`
@@ -127,13 +146,18 @@ analysed first and rejected with `400` if it is deeper than `maxDepth`
 field once and multiplies list fields by the number of items they can return, so
 nested pagination is what gets expensive: `contracts(limit: 100) { events(limit: 100) { events { id } } }`
 is far over the default, while one page of 50 events with a few fields is not.
-Documents longer than 10 000 characters are refused too. Error codes appear in
-`errors[].extensions.code`: `QUERY_TOO_DEEP`, `QUERY_TOO_COMPLEX`,
+Documents longer than `maxQueryLength` (`LENS_GRAPHQL_MAX_QUERY_LENGTH`, default
+10 000 characters) are refused too. A limit error also reports the limit, the
+measured value and the setting to change in `extensions` (for example
+`{ "code": "QUERY_TOO_DEEP", "maxDepth": 8, "depth": 9, "setting": "LENS_GRAPHQL_MAX_DEPTH" }`).
+Error codes appear in `errors[].extensions.code`: `QUERY_TOO_DEEP`, `QUERY_TOO_COMPLEX`,
 `QUERY_TOO_LARGE`, `GRAPHQL_PARSE_FAILED`, `GRAPHQL_VALIDATION_FAILED`,
 `BAD_USER_INPUT`.
 
 The implementation is a small hand-written parser and executor rather than
-`graphql-js`, to keep the API free of new runtime dependencies.
+`graphql-js`, to keep the API free of new runtime dependencies. The full schema,
+the cost model, pagination and subscription examples are in
+[docs/graphql.md](../../docs/graphql.md).
 
 ## Webhook subscriptions (optional)
 
@@ -159,7 +183,8 @@ Each matching event is POSTed as `{ "deliveryId", "subscriptionId", "event" }` w
 
 | Header | Meaning |
 |---|---|
-| `X-Lens-Signature` | `t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw body>">`, keyed with the secret. Reject old `t` values to limit replay. `verifyWebhookSignature` (exported) implements the check. |
+| `X-Lens-Timestamp` | When this attempt was sent, in unix seconds. Signed: it is the `t` in `X-Lens-Signature`. |
+| `X-Lens-Signature` | `t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw body>">`, keyed with the secret. Reject a `t` more than 300 s from your clock to stop replays. `verifyWebhookSignature` (exported) implements the check; see [docs/webhooks.md](../../docs/webhooks.md) for receiver examples. |
 | `X-Lens-Delivery` | Stable across retries of one delivery — de-duplicate on it. |
 | `X-Lens-Event-Id` | The event id. |
 | `X-Lens-Attempt` | 1-based attempt number. |
@@ -275,6 +300,28 @@ anywhere in an event. Add `?addressPosition=topic1` (or `topic2`, …, or `value
 to ask where: for a SAC transfer, `topic1` is "transfers from" and `topic2` is
 "transfers to".
 
+**Readable on request, compact by default.** JSON bodies are compact; add
+`?pretty=1` (or `pretty=true`) to any route to get them indented for a browser
+or curl. Errors honour it too, and any other value is a `400` (#448):
+
+```bash
+curl 'http://localhost:8080/stats?pretty=1'
+```
+
+**Pagination links.** Paginated responses (`/events`, `/contracts/{id}/events`,
+`/contracts`) send an RFC 8288 `Link` header next to the body's cursors (#447):
+`<…&cursor=…>; rel="next"` when `nextCursor` is set, and `rel="prev"`
+(`direction=backward`) when `prevCursor` is set. Targets are the request's own
+URL with only the cursor changed, so filters carry over. `Link` is listed in
+`Access-Control-Expose-Headers`, so browser code can read it.
+
+**Every status is documented.** `openapi.json` lists each error a route can
+return (`400`, `401`, `404`, `405`, `413`, `429`, `500`, `503`) as JSON or
+`application/problem+json`. Every success response has a real example
+generated from the fixture (`node packages/api/scripts/openapi-examples.mjs`).
+The test suite fails if a route returns a status the spec doesn't list, or if
+an example stops matching its schema (#445, #446).
+
 **Bad parameters are rejected, not clamped.** `?limit=5000` is a `400` naming
 the offending parameter, not a silently truncated page. Errors are always
 `{"error":{"code","message","parameter?"}}`.
@@ -287,6 +334,54 @@ limit is `429` with `Retry-After`. Both are off unless set, and an unconfigured
 instance behaves exactly as before. `/health`, `/openapi.json` and `/docs` are
 never gated, so probes and the spec keep working. Set `LENS_CORS_ORIGIN` to
 tighten CORS. See the table below.
+
+## API keys, expiry and the admin routes
+
+Each `LENS_API_KEYS` entry is one of:
+
+| Entry | Meaning |
+|---|---|
+| `key` | Legacy form: an `admin` key named `legacy` that never expires. |
+| `name:key:scope` | A named key with scope `read` or `admin`. |
+| `name:key:scope:expiry` | The same, but the key stops working at `expiry`: a date (`2027-01-31`, midnight UTC) or an ISO-8601 time (`2027-01-31T12:00:00Z`). |
+
+```bash
+LENS_API_KEYS='ops:7f3c…:admin,dashboard:91ab…:read:2027-03-31,partner:c2d0…:read:2027-01-15T09:00:00Z'
+```
+
+**Expiry (#452).** An expired key is refused with `401` and a message that names
+it and says when it expired, e.g. *The API key "partner" expired at
+2027-01-15T09:00:00.000Z.* At startup the API logs a warning for every key that
+has expired or expires within `LENS_API_KEY_EXPIRY_WARNING_DAYS` (default 14).
+An expiry it cannot read stops startup, so a typo never turns into a key that
+never expires.
+
+**Admin routes.** These need an `admin`-scoped key, give `403` for a `read`
+key, and do not exist (`404`) when `LENS_API_KEYS` is unset:
+
+| Route | What it returns |
+|---|---|
+| `GET /admin/keys` | Every key's `name`, `scope`, `expiresAt`, `expired`, `expiringSoon` and `expiresInSeconds`, soonest expiry first. Never the key. `?expiringWithinDays=30` lists only keys about to expire. |
+| `GET /admin/audit-log` | The audit log, newest first: `{ entries, nextCursor }`. Page with `?before=<nextCursor>`, filter with `?action=webhook.delete`, size with `?limit=` (1–500, default 50). |
+
+**Audit log (#451).** Every admin action is recorded with the acting key's name
+(never the key), the action, its target and the time, plus the request's
+`X-Request-Id`. Today the actions are `webhook.create` and `webhook.delete`.
+A webhook call authorised only by `LENS_WEBHOOKS_TOKEN` is recorded as
+`webhooks-token`. Entries are stored in the `admin_audit_log` table of the
+same database (schema v13; the indexer or `lens migrate` applies it). The API
+still opens the event tables read-only: the audit log has its own narrow
+connection that only appends to and reads that one table. On a database not yet
+migrated to v13 the API logs a warning and keeps the entries in memory until
+it restarts.
+
+## Request body size
+
+`POST` routes (`/webhooks`, `/graphql`) accept bodies up to `LENS_MAX_BODY_BYTES`,
+which defaults to **102400 bytes (100 KiB)**. Anything larger gets `413` with
+`code: "payload_too_large"` (#450). A `Content-Length` over the limit is refused
+before the body is read. A chunked body is counted as it arrives and refused as
+soon as it passes the limit, so an oversized upload is never buffered whole.
 
 ## Why plain `node:http`
 
@@ -304,7 +399,9 @@ goal, and the key check, token bucket and event stream are each small enough
 | `--cors` | `LENS_CORS_ORIGIN` | `*` |
 | | `LENS_RATE_LIMIT_RPS` | off. Requests per second allowed per client IP. |
 | | `LENS_RATE_LIMIT_BURST` | `ceil(LENS_RATE_LIMIT_RPS)`. Bucket size: requests allowed back to back. |
-| | `LENS_API_KEYS` | off. Comma-separated keys; when set, data routes require one. |
+| | `LENS_API_KEYS` | off. Comma-separated keys (`key`, `name:key:scope` or `name:key:scope:expiry`); when set, data routes require one. |
+| | `LENS_API_KEY_EXPIRY_WARNING_DAYS` | `14`. Keys expiring within this many days are logged at startup and flagged `expiringSoon`. |
+| | `LENS_MAX_BODY_BYTES` | `102400` (100 KiB). Largest `POST` body; larger gets `413`. |
 | | `LENS_NDJSON_MAX_ROWS` | `1000000`. Most events one `application/x-ndjson` response carries. |
 | | `LENS_TRUST_PROXY` | off. `1` to key the limiter on `X-Forwarded-For`; only behind a proxy that sets it. |
 | `--shutdown-timeout` | `LENS_SHUTDOWN_TIMEOUT_MS` | `10000` |
@@ -314,6 +411,9 @@ goal, and the key check, token bucket and event stream are each small enough
 | | `LENS_CONTRACT_LABELS` | off. Path to a JSON file of labels, see below. |
 | `--metrics-port` | `LENS_API_METRICS_PORT` | off. Serve Prometheus request metrics at `/metrics` on this separate port. |
 | `--metrics-host` | `LENS_API_METRICS_HOST` | `127.0.0.1` |
+| | `LENS_SLOW_REQUEST_MS` | `1000`. Requests slower than this are logged at `warn` (`slow_request`) with route, query and request id. `0` turns it off. |
+| | `LENS_QUERY_TIMEOUT_MS` | off. A request whose query runs longer gets `504`, see below. |
+| | `LENS_SUNSET_DATE` | off. Date the unversioned routes go away, sent as `Sunset`. |
 | | `LENS_READ_POOL_SIZE` | `2`. Worker threads serving store reads; `0` serves them on the request thread. |
 
 ### Read pool
@@ -360,6 +460,32 @@ proxy, set `LENS_KEEP_ALIVE_TIMEOUT_MS` **higher than the proxy's idle timeout**
 (AWS ALB defaults to 60s, so the default of 65s suits it; nginx `keepalive_timeout`
 defaults to 75s, so use `80000`). Keep `LENS_HEADERS_TIMEOUT_MS` no larger than
 `LENS_REQUEST_TIMEOUT_MS`.
+
+### Slow requests
+
+Any request that takes longer than `LENS_SLOW_REQUEST_MS` (default 1000) is
+logged at `warn` as `slow_request`, with `route` (the route pattern, not the
+raw path), `query` (the query string), `status`, `durationMs`, `thresholdMs` and
+the `requestId` that is also in the `X-Request-Id` header. `0` turns it off. The
+live `/events/stream` is never reported.
+
+### Query timeouts
+
+A query cancelled for running too long is `504` with code `query_timeout`, not a
+generic `500`. The message — and, with `Accept: application/problem+json`, the
+`detail` — suggests narrowing the filter (a `contractId`, a topic, a smaller
+ledger or time range) or lowering `limit`. A store that cancels its own queries,
+such as Postgres `statement_timeout`, gets this automatically. `LENS_QUERY_TIMEOUT_MS`
+adds an API-side limit on top: the response is a `504` once it passes, though a
+SQLite read already running cannot be interrupted and finishes in the background.
+
+### Deprecated unversioned routes
+
+Every route is served under `/v1`, and the unversioned paths are on their way out.
+A response from an unversioned path carries `Deprecation: true` and
+`Link: </v1/...>; rel="successor-version"` pointing at the same request under `/v1`.
+Set `LENS_SUNSET_DATE` (for example `2027-06-30`) and it also carries `Sunset`, that date
+as an HTTP-date. Requests under `/v1` carry none of these.
 
 ### Contract labels
 

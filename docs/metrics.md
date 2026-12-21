@@ -23,12 +23,16 @@ An invalid port or occupied bind address fails startup.
 | `lens_latest_ledger` | Latest ledger reported by that page |
 | `lens_rpc_stalled` | 1 when the RPC-reported tip has not advanced for the configured threshold; resets to 0 when it advances |
 | `lens_metrics_ready` | 1 after the first acknowledged page; 0 before that |
-| `lens_rpc_request_duration_seconds` | Histogram per `method`, covering every successful or failed attempt, excluding retry waits |
+| `lens_events_deduplicated_total{contract}` | Events the poller dropped as duplicates, within one page or across page boundaries, per contract (same 50-contract label cap as `lens_events_ingested_total`). A sudden rise usually means a cursor that stopped advancing and pages being read twice |
+| `lens_rpc_request_duration_seconds` | Histogram per `method` and `endpoint`, covering every successful or failed attempt, excluding retry and rate-limit waits. `endpoint` is the provider's host and port only, never its path or query string, which often carry API keys. Buckets: 0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10 and 30 seconds |
+| `lens_rpc_rate_limit_waits_total` | Requests that had to wait for the `LENS_RPC_MAX_RPS` / `--max-rps` limit |
+| `lens_rpc_rate_limit_wait_seconds_total` | Total time requests spent waiting for that limit. Its rate is the average number of requests queued; a steady value near the number of streams means the cap, not the node, sets the pace |
 | `lens_rpc_errors_total` | Failed attempts by `method` and `kind`: `rate_limit` (429), `http_4xx` (other client errors: a 401/403 is usually a wrong provider key), `http_5xx` (provider outage), `timeout`, `json_rpc`, or `transport` |
 | `lens_rpc_active_provider{index}` | 1 for the provider currently serving requests, 0 for the others; `index` is the provider's position in the pool, never its URL |
 | `lens_rpc_failovers_total` | Number of times the pool switched away from the active provider after an error |
 | `lens_rpc_provider_errors_total{index}` | Failed attempts per provider `index`, so a flaky backup is visible even when the primary recovers |
 | `lens_cursor_restarts_total` | Successful cursor clears following a retention gap |
+| `lens_ingest_queue_depth` | Number of fetched pages waiting to be written to the store; the poller stops fetching and waits when the bounded queue is full, so a slow store applies backpressure instead of growing memory |
 
 The same server exposes `/healthz` and `/readyz` as JSON endpoints. Liveness
 returns `200 {"status":"ok"}` while the process can serve requests. Readiness
@@ -39,6 +43,13 @@ retries, or when the last successful page is stale. Empty pages count as
 successful fetches, so a quiet contract at the network tip remains ready.
 After exhausted retries, the poller waits one interval and tries again, allowing
 readiness to recover when the RPC returns.
+
+Two counters cover work beyond reading pages:
+
+| Metric | Meaning |
+| --- | --- |
+| `lens_page_retries_total` | Pages fetched again from their starting cursor because storing them failed (#364). The stream keeps running; after `LENS_PAGE_RETRIES` (default 5) failures in a row on one page it stops as before. A steady climb means the database is in trouble |
+| `lens_tx_source_lookups_total` | `getTransaction` calls made to record transaction source accounts, when `LENS_TX_SOURCES` is on (#358); see [transaction sources](transaction-sources.md) for the cost |
 
 The Compose indexer enables this endpoint on its internal network. A healthcheck
 can use it without publishing the metrics port to the host:
@@ -59,6 +70,10 @@ services:
 
 Metrics live in memory and reset when the process restarts. The event counter is
 an ingestion throughput measure, not the number of unique rows in storage.
+Fetched pages pass through a bounded queue before being written, so a slow store
+makes the poller wait rather than buffer without limit; `lens_ingest_queue_depth`
+sits at the queue's capacity while the store is the bottleneck and drains once
+it catches up.
 A consumer that stops immediately after a yielded batch has not acknowledged
 that page under the poller's cursor protocol. Metrics update on empty pages too.
 The poller reports a stalled RPC tip after 60 seconds without advancement by
