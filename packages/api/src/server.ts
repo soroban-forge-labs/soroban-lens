@@ -1133,6 +1133,7 @@ export function createApiServer(options: ApiServerOptions): Server {
     // Set once a route matches; until then a request counts as unmatched, so
     // an unknown path adds to one series instead of creating a new one.
     let metricsRoute = UNMATCHED_ROUTE;
+    let pretty = false;
     if (options.metrics) {
       const metrics = options.metrics;
       const startedAt = performance.now();
@@ -1191,6 +1192,7 @@ export function createApiServer(options: ApiServerOptions): Server {
       'Content-Type, Authorization, X-API-Key, If-None-Match, Last-Event-ID',
     );
     // Without this a browser hides ETag and Retry-After from cross-origin scripts.
+    res.setHeader('Access-Control-Expose-Headers', 'ETag, Link, Retry-After, X-Request-Id, Deprecation');
     res.setHeader('Access-Control-Expose-Headers', 'ETag, Retry-After, X-Request-Id, Deprecation, Sunset, Link');
 
     if (req.method === 'OPTIONS') {
@@ -1253,6 +1255,8 @@ export function createApiServer(options: ApiServerOptions): Server {
         throw ApiError.notFound(`No route for ${req.method} ${path}. See GET /openapi.json.`);
       }
       const route = candidates.find((r) => r.method === method);
+      // Checked before the route so it is rejected the same way everywhere.
+      pretty = parsePretty(url.searchParams);
       if (!route) {
         const allowed = [...new Set(candidates.map((r) => r.method))];
         throw new ApiError(
@@ -1325,6 +1329,7 @@ export function createApiServer(options: ApiServerOptions): Server {
       }
 
       if (!result.handled) {
+        if ((result.status ?? 200) === 200) setPaginationLinks(res, url, result.body);
         await send(
           res,
           result.status ?? 200,
@@ -1334,6 +1339,7 @@ export function createApiServer(options: ApiServerOptions): Server {
           req.headers['accept-encoding'],
           etag && (result.status ?? 200) === 200 ? { etag } : undefined,
           cacheControlFor(req.method, path),
+          pretty,
         );
       }
       const status = result.status ?? 200;
@@ -1378,6 +1384,10 @@ export function createApiServer(options: ApiServerOptions): Server {
       if (apiError.retryAfterSeconds !== undefined) {
         res.setHeader('Retry-After', String(apiError.retryAfterSeconds));
       }
+      // The rest of an oversized body is still on the wire. Reusing the
+      // connection would read it as the next request (or stall the client),
+      // so close it once this response is sent.
+      if (apiError.status === 413) res.setHeader('Connection', 'close');
       if (apiError.status >= 500) {
         log.error(
           'request_failed',
@@ -1393,6 +1403,11 @@ export function createApiServer(options: ApiServerOptions): Server {
         problem ? PROBLEM_CONTENT_TYPE : undefined,
         isHead,
         req.headers['accept-encoding'],
+        undefined,
+        undefined,
+        // A bad ?pretty= value is itself reported; format that error readably
+        // whenever the client clearly meant "yes".
+        pretty || PRETTY_TRUE.has(url.searchParams.get('pretty') ?? ''),
       );
     }
   }
@@ -1483,6 +1498,48 @@ async function sendStream(
   else await pipeline(source, res);
 }
 
+const PRETTY_TRUE = new Set(['1', 'true']);
+const PRETTY_FALSE = new Set(['0', 'false', '']);
+
+/** `?pretty=1|true` indents the JSON body (#448); `0`, `false` or absent keeps it compact. */
+function parsePretty(params: URLSearchParams): boolean {
+  const raw = params.get('pretty');
+  if (raw === null) return false;
+  const value = raw.trim().toLowerCase();
+  if (PRETTY_TRUE.has(value)) return true;
+  if (PRETTY_FALSE.has(value)) return false;
+  throw ApiError.badRequest(`"pretty" must be 1, true, 0 or false, got "${raw}".`, 'pretty');
+}
+
+/**
+ * RFC 8288 `Link` headers for a paginated body (#447): `rel="next"` from
+ * `nextCursor`, and `rel="prev"` from `prevCursor` (which pages with
+ * `direction=backward`). The target is the request's own URL with only the
+ * cursor and direction replaced, so every filter carries over. It is a
+ * relative reference, resolved against the request URL, so a proxy's host or
+ * scheme never has to be guessed.
+ */
+export function paginationLinks(url: URL, body: unknown): string | undefined {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) return undefined;
+  const { nextCursor, prevCursor } = body as { nextCursor?: unknown; prevCursor?: unknown };
+  const link = (cursor: string, backward: boolean, rel: string): string => {
+    const params = new URLSearchParams(url.searchParams);
+    params.set('cursor', cursor);
+    if (backward) params.set('direction', 'backward');
+    else params.delete('direction');
+    return `<${url.pathname}?${params.toString()}>; rel="${rel}"`;
+  };
+  const links: string[] = [];
+  if (typeof nextCursor === 'string' && nextCursor !== '') links.push(link(nextCursor, false, 'next'));
+  if (typeof prevCursor === 'string' && prevCursor !== '') links.push(link(prevCursor, true, 'prev'));
+  return links.length > 0 ? links.join(', ') : undefined;
+}
+
+function setPaginationLinks(res: ServerResponse, url: URL, body: unknown): void {
+  const value = paginationLinks(url, body);
+  if (value) res.setHeader('Link', value);
+}
+
 async function send(
   res: ServerResponse,
   status: number,
@@ -1492,10 +1549,12 @@ async function send(
   acceptEncoding?: string | string[],
   validator?: { etag: string },
   cacheControl?: string,
+  pretty = false,
 ): Promise<void> {
   // A handler that already produced a JSON string (the OpenAPI document) passes
-  // it through untouched rather than being re-serialised.
-  const payload = typeof body === 'string' ? body : JSON.stringify(body, null, 2);
+  // it through untouched rather than being re-serialised. Everything else is
+  // compact unless the client asked for `?pretty=1` (#448).
+  const payload = typeof body === 'string' ? body : pretty ? `${JSON.stringify(body, null, 2)}\n` : JSON.stringify(body);
   const rawBytes = Buffer.byteLength(payload);
 
   const encoding = rawBytes >= COMPRESSION_THRESHOLD_BYTES ? pickEncoding(acceptEncoding) : undefined;

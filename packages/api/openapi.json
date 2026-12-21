@@ -54,9 +54,28 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Health"
+                },
+                "example": {
+                  "status": "ok",
+                  "detail": "schema v14, 60 event(s)",
+                  "version": "0.1.0",
+                  "network": "unknown",
+                  "uptimeSeconds": 2,
+                  "events": 60,
+                  "contracts": 20,
+                  "schemaVersion": 14
                 }
               }
             }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
           },
           "503": {
             "description": "Degraded \u2014 store unwritable or schema out of date",
@@ -69,7 +88,12 @@
             }
           }
         },
-        "security": []
+        "security": [],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ]
       }
     },
     "/stats": {
@@ -86,15 +110,44 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Stats"
+                },
+                "example": {
+                  "eventCount": 60,
+                  "contractCount": 20,
+                  "minLedger": 4695317,
+                  "maxLedger": 4695324,
+                  "schemaVersion": 14,
+                  "decodeErrorCount": 0,
+                  "sizeBytes": null,
+                  "walSizeBytes": null,
+                  "topTopics": [
+                    {
+                      "topic": "fee",
+                      "count": 34
+                    },
+                    {
+                      "topic": "transfer",
+                      "count": 6
+                    }
+                  ]
                 }
               }
             }
           },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
@@ -102,7 +155,12 @@
           "504": {
             "$ref": "#/components/responses/GatewayTimeout"
           }
-        }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ]
       }
     },
     "/status": {
@@ -120,15 +178,46 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Status"
+                },
+                "example": {
+                  "eventCount": 60,
+                  "contractCount": 20,
+                  "minLedger": 4695317,
+                  "maxLedger": 4695324,
+                  "schemaVersion": 14,
+                  "decodeErrorCount": 0,
+                  "sizeBytes": null,
+                  "walSizeBytes": null,
+                  "streams": [
+                    {
+                      "key": "testnet",
+                      "cursor": "c1",
+                      "ledger": 4695324,
+                      "updatedAt": "2026-12-20T22:45:44.840Z",
+                      "latestLedger": 4695327,
+                      "latestLedgerSeenAt": "2026-12-20T22:45:44.840Z",
+                      "lagLedgers": 3,
+                      "sampleAgeSeconds": 0
+                    }
+                  ]
                 }
               }
             }
           },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
@@ -136,7 +225,12 @@
           "504": {
             "$ref": "#/components/responses/GatewayTimeout"
           }
-        }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ]
       }
     },
     "/contracts": {
@@ -152,6 +246,9 @@
           },
           {
             "$ref": "#/components/parameters/Cursor"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
           }
         ],
         "responses": {
@@ -180,15 +277,48 @@
                       "description": "Pass back as `cursor` for the next page; null on the last page. The cursor pins a ledger snapshot, so a walk returns each contract exactly once even while new events arrive."
                     }
                   }
+                },
+                "example": {
+                  "contracts": [
+                    {
+                      "contractId": "CA6F5E42TCRGPMDXU33WGMXAADPNEKOIZETAWSKYKAWNHESQQ2MTLSCC",
+                      "eventCount": 1,
+                      "firstLedger": 4695324,
+                      "lastLedger": 4695324,
+                      "lastSeenAt": "2026-09-15T19:23:27Z"
+                    },
+                    {
+                      "contractId": "CD4MP2QV4LABFU5OL6Y5RICCLQIX7TWT6T6J546EDYVUXHH6RS2V5S2O",
+                      "eventCount": 2,
+                      "firstLedger": 4695317,
+                      "lastLedger": 4695324,
+                      "lastSeenAt": "2026-09-15T19:23:27Z"
+                    }
+                  ],
+                  "nextCursor": "NDY5NTMyNDo0Njk1MzI0OkNENE1QMlFWNExBQkZVNU9MNlk1UklDQ0xRSVg3VFdUNlQ2SjU0NkVEWVZVWEhINlJTMlY1UzJP"
                 }
               }
+            },
+            "headers": {
+              "Link": {
+                "$ref": "#/components/headers/Link"
+              }
             }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
@@ -290,6 +420,9 @@
           },
           {
             "$ref": "#/components/parameters/IfNoneMatch"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
           }
         ],
         "responses": {
@@ -299,19 +432,80 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/EventPage"
+                },
+                "example": {
+                  "events": [
+                    {
+                      "id": "0020166263024140288-0000000002",
+                      "contractId": "CA6F5E42TCRGPMDXU33WGMXAADPNEKOIZETAWSKYKAWNHESQQ2MTLSCC",
+                      "type": "contract",
+                      "ledger": 4695324,
+                      "ledgerClosedAt": "2026-09-15T19:23:27Z",
+                      "txHash": "2df3a2828a480f9b2a443a148c93c392337bc1af1d48801977809143fd6b964f",
+                      "transactionIndex": 4,
+                      "operationIndex": 0,
+                      "inSuccessfulContractCall": true,
+                      "topics": [
+                        {
+                          "type": "symbol",
+                          "value": "fee_collected"
+                        },
+                        {
+                          "type": "address",
+                          "value": "CBI4UVTJPR2ENW5VTJPF45DN5EPCJC56QUXWUAPLQ2UFEUH4A5DKRAFO"
+                        }
+                      ],
+                      "topicsXdr": [
+                        "AAAADwAAAA1mZWVfY29sbGVjdGVkAAAA",
+                        "AAAAEgAAAAFRylZpfHRG27WaXl50bekeJIu+hS9qAeuGqFJQ/AdGqA=="
+                      ],
+                      "value": {
+                        "type": "map",
+                        "value": {
+                          "amount": "1018",
+                          "token": "CD4MP2QV4LABFU5OL6Y5RICCLQIX7TWT6T6J546EDYVUXHH6RS2V5S2O"
+                        }
+                      },
+                      "valueXdr": "AAAAEQAAAAEAAAACAAAADwAAAAZhbW91bnQAAAAAAAoAAAAAAAAAAAAAAAAAAAP6AAAADwAAAAV0b2tlbgAAAAAAABIAAAAB+MfqFeLAEtOuX7HYoEJcEX/O0/T8nvPEHitLnP6MtV4=",
+                      "indexedAt": "2026-12-20T22:45:44.812Z",
+                      "typed": {
+                        "name": "FeeCollected",
+                        "source": "wasm",
+                        "fields": [
+                          {
+                            "name": "user",
+                            "type": "Address",
+                            "location": "topic",
+                            "value": "CBI4UVTJPR2ENW5VTJPF45DN5EPCJC56QUXWUAPLQ2UFEUH4A5DKRAFO"
+                          },
+                          {
+                            "name": "recipient",
+                            "type": "Address",
+                            "location": "topic",
+                            "value": "GBIBH5UV4Q5L7VVJIHWYBTCSUDHJQXQC2V6Y5LOW4D26XNU5NREMIKE4"
+                          }
+                        ]
+                      }
+                    }
+                  ],
+                  "nextCursor": null,
+                  "prevCursor": null,
+                  "total": 1
                 }
               },
               "text/csv": {
                 "schema": {
                   "type": "string",
                   "description": "RFC 4180 CSV, streamed (chunked transfer, no Content-Length). Header row: id, contractId, type, ledger, ledgerClosedAt, txHash, transactionIndex, operationIndex, inSuccessfulContractCall, topic0..topicN, valueType, value, decodeError."
-                }
+                },
+                "example": "id,contractId,type,ledger,ledgerClosedAt,txHash,transactionIndex,operationIndex,inSuccessfulContractCall,topic0,topic1,topic2,topic3,valueType,value,decodeError\r\n0020166263024140288-0000000002,CA6F5E42TCRGPMDXU33WGMXAADPNEKOIZETAWSKYKAWNHESQQ2MTLSCC,contract,4695324,2026-09-15T19:23:27Z,2df3a2828a480f9b2a443a148c93c392337bc1af1d48801977809143fd6b964f,4,0,true,fee_collected,CBI4UVTJPR2ENW5VTJPF45DN5EPCJC56QUXWUAPLQ2UFEUH4A5DKRAFO,GBIBH5UV4Q5L7VVJIHWYBTCSUDHJQXQC2V6Y5LOW4D26XNU5NREMIKE4,,map,\"{\"\"amount\"\":\"\"1018\"\",\"\"token\"\":\"\"CD4MP2QV4LABFU5OL6Y5RICCLQIX7TWT6T6J546EDYVUXHH6RS2V5S2O\"\"}\",\r\n\n"
               },
               "application/x-ndjson": {
                 "schema": {
                   "type": "string",
                   "description": "One event per line, then a final {\"trailer\":{rows,capped,cap}} line. See NdjsonTrailer."
-                }
+                },
+                "example": "{\"id\":\"0020166263024140288-0000000002\",\"contractId\":\"CA6F5E42TCRGPMDXU33WGMXAADPNEKOIZETAWSKYKAWNHESQQ2MTLSCC\",\"type\":\"contract\",\"ledger\":4695324,\"ledgerClosedAt\":\"2026-09-15T19:23:27Z\",\"txHash\":\"2df3a2828a480f9b2a443a148c93c392337bc1af1d48801977809143fd6b964f\",\"transactionIndex\":4,\"operationIndex\":0,\"inSuccessfulContractCall\":true,\"topics\":[{\"type\":\"symbol\",\"value\":\"fee_collected\"},{\"type\":\"address\",\"value\":\"CBI4UVTJPR2ENW5VTJPF45DN5EPCJC56QUXWUAPLQ2UFEUH4A5DKRAFO\"},{\"type\":\"address\",\"value\":\"GBIBH5UV4Q5L7VVJIHWYBTCSUDHJQXQC2V6Y5LOW4D26XNU5NREMIKE4\"}],\"topicsXdr\":[\"AAAADwAAAA1mZWVfY29sbGVjdGVkAAAA\",\"AAAAEgAAAAFRylZpfHRG27WaXl50bekeJIu+hS9qAeuGqFJQ/AdGqA==\",\"AAAAEgAAAAAAAAAAUBP2leQ6v9apQe2AzFKgzpheAtV9jq3W4PXrtp1sSMQ=\"],\"value\":{\"type\":\"map\",\"value\":{\"amount\":\"1018\",\"token\":\"CD4MP2QV4LABFU5OL6Y5RICCLQIX7TWT6T6J546EDYVUXHH6RS2V5S2O\"}},\"valueXdr\":\"AAAAEQAAAAEAAAACAAAADwAAAAZhbW91bnQAAAAAAAoAAAAAAAAAAAAAAAAAAAP6AAAADwAAAAV0b2tlbgAAAAAAABIAAAAB+MfqFeLAEtOuX7HYoEJcEX/O0/T8nvPEHitLnP6MtV4=\",\"indexedAt\":\"2026-12-20T22:45:44.812Z\",\"typed\":{\"name\":\"FeeCollected\",\"source\":\"wasm\",\"fields\":[{\"name\":\"user\",\"type\":\"Address\",\"location\":\"topic\",\"value\":\"CBI4UVTJPR2ENW5VTJPF45DN5EPCJC56QUXWUAPLQ2UFEUH4A5DKRAFO\"},{\"name\":\"recipient\",\"type\":\"Address\",\"location\":\"topic\",\"value\":\"GBIBH5UV4Q5L7VVJIHWYBTCSUDHJQXQC2V6Y5LOW4D26XNU5NREMIKE4\"},{\"name\":\"token\",\"type\":\"Address\",\"location\":\"data\",\"value\":\"CD4MP2QV4LABFU5OL6Y5RICCLQIX7TWT6T6J546EDYVUXHH6RS2V5S2O\"},{\"name\":\"amount\",\"type\":\"i128\",\"location\":\"data\",\"value\":\"1018\"}]}}\n{\"trailer\":{\"rows\":1,\"capped\":false,\"cap\":1000000}}\n"
               }
             },
             "headers": {
@@ -320,6 +514,9 @@
                 "schema": {
                   "type": "string"
                 }
+              },
+              "Link": {
+                "$ref": "#/components/headers/Link"
               }
             }
           },
@@ -328,6 +525,9 @@
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
             "description": "No event has ever been indexed for this contract id: it may not exist, or this instance may not index it.",
@@ -344,11 +544,14 @@
               }
             }
           },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
@@ -386,6 +589,9 @@
           },
           {
             "$ref": "#/components/parameters/SuccessfulOnly"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
           }
         ],
         "responses": {
@@ -395,12 +601,36 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Activity"
+                },
+                "example": {
+                  "contractId": "CA6F5E42TCRGPMDXU33WGMXAADPNEKOIZETAWSKYKAWNHESQQ2MTLSCC",
+                  "bucket": "hour",
+                  "buckets": [
+                    {
+                      "start": "2026-09-15T19:00:00.000Z",
+                      "count": 1,
+                      "firstLedger": 4695324,
+                      "lastLedger": 4695324
+                    }
+                  ]
                 }
               }
             }
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
@@ -422,6 +652,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ContractId"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
           }
         ],
         "responses": {
@@ -431,12 +664,22 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ContractSummary"
+                },
+                "example": {
+                  "contractId": "CA6F5E42TCRGPMDXU33WGMXAADPNEKOIZETAWSKYKAWNHESQQ2MTLSCC",
+                  "eventCount": 1,
+                  "firstLedger": 4695324,
+                  "lastLedger": 4695324,
+                  "lastSeenAt": "2026-09-15T19:23:27Z"
                 }
               }
             }
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
             "description": "No indexed events for this contract",
@@ -453,11 +696,14 @@
               }
             }
           },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
@@ -479,6 +725,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ContractId"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
           }
         ],
         "responses": {
@@ -488,12 +737,25 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ContractSpec"
+                },
+                "example": {
+                  "contractId": "CA6F5E42TCRGPMDXU33WGMXAADPNEKOIZETAWSKYKAWNHESQQ2MTLSCC",
+                  "source": "wasm",
+                  "wasmHash": "e9c23bc4d31d39b091cc11f1c635a0f9f6cc0b112806e68951fd22b227562305",
+                  "eventCount": 1,
+                  "fetchedAt": "2026-10-09T21:21:00.435Z",
+                  "events": [
+                    "FeeCollected"
+                  ]
                 }
               }
             }
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
             "description": "No spec lookup has been made for this contract",
@@ -510,11 +772,14 @@
               }
             }
           },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
@@ -539,6 +804,9 @@
           },
           {
             "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
           }
         ],
         "responses": {
@@ -581,6 +849,15 @@
                       }
                     }
                   }
+                },
+                "example": {
+                  "contractId": "CA6F5E42TCRGPMDXU33WGMXAADPNEKOIZETAWSKYKAWNHESQQ2MTLSCC",
+                  "topics": [
+                    {
+                      "topic": "fee_collected",
+                      "count": 1
+                    }
+                  ]
                 }
               }
             }
@@ -591,8 +868,14 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
@@ -700,6 +983,9 @@
           },
           {
             "$ref": "#/components/parameters/IfNoneMatch"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
           }
         ],
         "responses": {
@@ -716,19 +1002,133 @@
                       "$ref": "#/components/schemas/EventBatch"
                     }
                   ]
+                },
+                "example": {
+                  "events": [
+                    {
+                      "id": "0020166263024140288-0000000002",
+                      "contractId": "CA6F5E42TCRGPMDXU33WGMXAADPNEKOIZETAWSKYKAWNHESQQ2MTLSCC",
+                      "type": "contract",
+                      "ledger": 4695324,
+                      "ledgerClosedAt": "2026-09-15T19:23:27Z",
+                      "txHash": "2df3a2828a480f9b2a443a148c93c392337bc1af1d48801977809143fd6b964f",
+                      "transactionIndex": 4,
+                      "operationIndex": 0,
+                      "inSuccessfulContractCall": true,
+                      "topics": [
+                        {
+                          "type": "symbol",
+                          "value": "fee_collected"
+                        },
+                        {
+                          "type": "address",
+                          "value": "CBI4UVTJPR2ENW5VTJPF45DN5EPCJC56QUXWUAPLQ2UFEUH4A5DKRAFO"
+                        }
+                      ],
+                      "topicsXdr": [
+                        "AAAADwAAAA1mZWVfY29sbGVjdGVkAAAA",
+                        "AAAAEgAAAAFRylZpfHRG27WaXl50bekeJIu+hS9qAeuGqFJQ/AdGqA=="
+                      ],
+                      "value": {
+                        "type": "map",
+                        "value": {
+                          "amount": "1018",
+                          "token": "CD4MP2QV4LABFU5OL6Y5RICCLQIX7TWT6T6J546EDYVUXHH6RS2V5S2O"
+                        }
+                      },
+                      "valueXdr": "AAAAEQAAAAEAAAACAAAADwAAAAZhbW91bnQAAAAAAAoAAAAAAAAAAAAAAAAAAAP6AAAADwAAAAV0b2tlbgAAAAAAABIAAAAB+MfqFeLAEtOuX7HYoEJcEX/O0/T8nvPEHitLnP6MtV4=",
+                      "indexedAt": "2026-12-20T22:45:44.812Z",
+                      "typed": {
+                        "name": "FeeCollected",
+                        "source": "wasm",
+                        "fields": [
+                          {
+                            "name": "user",
+                            "type": "Address",
+                            "location": "topic",
+                            "value": "CBI4UVTJPR2ENW5VTJPF45DN5EPCJC56QUXWUAPLQ2UFEUH4A5DKRAFO"
+                          },
+                          {
+                            "name": "recipient",
+                            "type": "Address",
+                            "location": "topic",
+                            "value": "GBIBH5UV4Q5L7VVJIHWYBTCSUDHJQXQC2V6Y5LOW4D26XNU5NREMIKE4"
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "id": "0020166263024140288-0000000000",
+                      "contractId": "CD4MP2QV4LABFU5OL6Y5RICCLQIX7TWT6T6J546EDYVUXHH6RS2V5S2O",
+                      "type": "contract",
+                      "ledger": 4695324,
+                      "ledgerClosedAt": "2026-09-15T19:23:27Z",
+                      "txHash": "2df3a2828a480f9b2a443a148c93c392337bc1af1d48801977809143fd6b964f",
+                      "transactionIndex": 4,
+                      "operationIndex": 0,
+                      "inSuccessfulContractCall": true,
+                      "topics": [
+                        {
+                          "type": "symbol",
+                          "value": "approve"
+                        },
+                        {
+                          "type": "address",
+                          "value": "CBI4UVTJPR2ENW5VTJPF45DN5EPCJC56QUXWUAPLQ2UFEUH4A5DKRAFO"
+                        }
+                      ],
+                      "topicsXdr": [
+                        "AAAADwAAAAdhcHByb3ZlAA==",
+                        "AAAAEgAAAAFRylZpfHRG27WaXl50bekeJIu+hS9qAeuGqFJQ/AdGqA=="
+                      ],
+                      "value": {
+                        "type": "vec",
+                        "value": [
+                          "20000000",
+                          4695422
+                        ]
+                      },
+                      "valueXdr": "AAAAEAAAAAEAAAACAAAACgAAAAAAAAAAAAAAAAExLQAAAAADAEelfg==",
+                      "indexedAt": "2026-12-20T22:45:44.811Z",
+                      "typed": {
+                        "name": "approve",
+                        "source": "stellar-asset",
+                        "fields": [
+                          {
+                            "name": "from",
+                            "type": "Address",
+                            "location": "topic",
+                            "value": "CBI4UVTJPR2ENW5VTJPF45DN5EPCJC56QUXWUAPLQ2UFEUH4A5DKRAFO"
+                          },
+                          {
+                            "name": "spender",
+                            "type": "Address",
+                            "location": "topic",
+                            "value": "CA6F5E42TCRGPMDXU33WGMXAADPNEKOIZETAWSKYKAWNHESQQ2MTLSCC"
+                          }
+                        ]
+                      }
+                    }
+                  ],
+                  "nextCursor": "0020166263024140288-0000000000",
+                  "prevCursor": null,
+                  "total": 60,
+                  "totalIsEstimate": true
                 }
               },
               "text/csv": {
                 "schema": {
                   "type": "string",
                   "description": "RFC 4180 CSV, streamed (chunked transfer, no Content-Length). Header row: id, contractId, type, ledger, ledgerClosedAt, txHash, transactionIndex, operationIndex, inSuccessfulContractCall, topic0..topicN, valueType, value, decodeError."
-                }
+                },
+                "example": "id,contractId,type,ledger,ledgerClosedAt,txHash,transactionIndex,operationIndex,inSuccessfulContractCall,topic0,topic1,topic2,topic3,valueType,value,decodeError\r\n0020166263024140288-0000000002,CA6F5E42TCRGPMDXU33WGMXAADPNEKOIZETAWSKYKAWNHESQQ2MTLSCC,contract,4695324,2026-09-15T19:23:27Z,2df3a2828a480f9b2a443a148c93c392337bc1af1d48801977809143fd6b964f,4,0,true,fee_collected,CBI4UVTJPR2ENW5VTJPF45DN5EPCJC56QUXWUAPLQ2UFEUH4A5DKRAFO,GBIBH5UV4Q5L7VVJIHWYBTCSUDHJQXQC2V6Y5LOW4D26XNU5NREMIKE4,,map,\"{\"\"amount\"\":\"\"1018\"\",\"\"token\"\":\"\"CD4MP2QV4LABFU5OL6Y5RICCLQIX7TWT6T6J546EDYVUXHH6RS2V5S2O\"\"}\",\r\n0020166263024140288-0000000000,CD4MP2QV4LABFU5OL6Y5RICCLQIX7TWT6T6J546EDYVUXHH6RS2V5S2O,contract,4695324,2026-09-15T19:23:27Z,2df3a2828a480f9b2a443a148c93c392337bc1af1d48801977809143fd6b964f,4,0,true,approve,CBI4UVTJPR2ENW5VTJPF45DN5EPCJC56QUXWUAPLQ2UFEUH4A5DKRAFO,CA6F5E42TCRGPMDXU33WGMXAADPNEKOIZETAWSKYKAWNHESQQ2MTLSCC,USDC:GCLSQU55UGBZQITOD4JFGEMIFAAUZSHZ6V2BK7BQNZ2F76V5KNXLOUGC,vec,\"[\"\"20000000\"\",4695422]\",\r\n"
               },
               "application/x-ndjson": {
                 "schema": {
                   "type": "string",
                   "description": "One event per line, then a final {\"trailer\":{rows,capped,cap}} line. See NdjsonTrailer."
-                }
+                },
+                "example": "{\"id\":\"0020166263024140288-0000000002\",\"contractId\":\"CA6F5E42TCRGPMDXU33WGMXAADPNEKOIZETAWSKYKAWNHESQQ2MTLSCC\",\"type\":\"contract\",\"ledger\":4695324,\"ledgerClosedAt\":\"2026-09-15T19:23:27Z\",\"txHash\":\"2df3a2828a480f9b2a443a148c93c392337bc1af1d48801977809143fd6b964f\",\"transactionIndex\":4,\"operationIndex\":0,\"inSuccessfulContractCall\":true,\"topics\":[{\"type\":\"symbol\",\"value\":\"fee_collected\"},{\"type\":\"address\",\"value\":\"CBI4UVTJPR2ENW5VTJPF45DN5EPCJC56QUXWUAPLQ2UFEUH4A5DKRAFO\"},{\"type\":\"address\",\"value\":\"GBIBH5UV4Q5L7VVJIHWYBTCSUDHJQXQC2V6Y5LOW4D26XNU5NREMIKE4\"}],\"topicsXdr\":[\"AAAADwAAAA1mZWVfY29sbGVjdGVkAAAA\",\"AAAAEgAAAAFRylZpfHRG27WaXl50bekeJIu+hS9qAeuGqFJQ/AdGqA==\",\"AAAAEgAAAAAAAAAAUBP2leQ6v9apQe2AzFKgzpheAtV9jq3W4PXrtp1sSMQ=\"],\"value\":{\"type\":\"map\",\"value\":{\"amount\":\"1018\",\"token\":\"CD4MP2QV4LABFU5OL6Y5RICCLQIX7TWT6T6J546EDYVUXHH6RS2V5S2O\"}},\"valueXdr\":\"AAAAEQAAAAEAAAACAAAADwAAAAZhbW91bnQAAAAAAAoAAAAAAAAAAAAAAAAAAAP6AAAADwAAAAV0b2tlbgAAAAAAABIAAAAB+MfqFeLAEtOuX7HYoEJcEX/O0/T8nvPEHitLnP6MtV4=\",\"indexedAt\":\"2026-12-20T22:45:44.812Z\",\"typed\":{\"name\":\"FeeCollected\",\"source\":\"wasm\",\"fields\":[{\"name\":\"user\",\"type\":\"Address\",\"location\":\"topic\",\"value\":\"CBI4UVTJPR2ENW5VTJPF45DN5EPCJC56QUXWUAPLQ2UFEUH4A5DKRAFO\"},{\"name\":\"recipient\",\"type\":\"Address\",\"location\":\"topic\",\"value\":\"GBIBH5UV4Q5L7VVJIHWYBTCSUDHJQXQC2V6Y5LOW4D26XNU5NREMIKE4\"},{\"name\":\"token\",\"type\":\"Address\",\"location\":\"data\",\"value\":\"CD4MP2QV4LABFU5OL6Y5RICCLQIX7TWT6T6J546EDYVUXHH6RS2V5S2O\"},{\"name\":\"amount\",\"type\":\"i128\",\"location\":\"data\",\"value\":\"1018\"}]}}\n{\"id\":\"0020166263024140288-0000000000\",\"contractId\":\"CD4MP2QV4LABFU5OL6Y5RICCLQIX7TWT6T6J546EDYVUXHH6RS2V5S2O\",\"type\":\"contract\",\"ledger\":4695324,\"ledgerClosedAt\":\"2026-09-15T19:23:27Z\",\"txHash\":\"2df3a2828a480f9b2a443a148c93c392337bc1af1d48801977809143fd6b964f\",\"transactionIndex\":4,\"operationIndex\":0,\"inSuccessfulContractCall\":true,\"topics\":[{\"type\":\"symbol\",\"value\":\"approve\"},{\"type\":\"address\",\"value\":\"CBI4UVTJPR2ENW5VTJPF45DN5EPCJC56QUXWUAPLQ2UFEUH4A5DKRAFO\"},{\"type\":\"address\",\"value\":\"CA6F5E42TCRGPMDXU33WGMXAADPNEKOIZETAWSKYKAWNHESQQ2MTLSCC\"},{\"type\":\"string\",\"value\":\"USDC:GCLSQU55UGBZQITOD4JFGEMIFAAUZSHZ6V2BK7BQNZ2F76V5KNXLOUGC\"}],\"topicsXdr\":[\"AAAADwAAAAdhcHByb3ZlAA==\",\"AAAAEgAAAAFRylZpfHRG27WaXl50bekeJIu+hS9qAeuGqFJQ/AdGqA==\",\"AAAAEgAAAAE8XpOamKJnsHem92My4ADe0inIySYLSVhQLNOSUIaZNQ==\",\"AAAADgAAAD1VU0RDOkdDTFNRVTU1VUdCWlFJVE9ENEpGR0VNSUZBQVVaU0haNlYyQks3QlFOWjJGNzZWNUtOWExPVUdDAAAA\"],\"value\":{\"type\":\"vec\",\"value\":[\"20000000\",4695422]},\"valueXdr\":\"AAAAEAAAAAEAAAACAAAACgAAAAAAAAAAAAAAAAExLQAAAAADAEelfg==\",\"indexedAt\":\"2026-12-20T22:45:44.811Z\",\"typed\":{\"name\":\"approve\",\"source\":\"stellar-asset\",\"fields\":[{\"name\":\"from\",\"type\":\"Address\",\"location\":\"topic\",\"value\":\"CBI4UVTJPR2ENW5VTJPF45DN5EPCJC56QUXWUAPLQ2UFEUH4A5DKRAFO\"},{\"name\":\"spender\",\"type\":\"Address\",\"location\":\"topic\",\"value\":\"CA6F5E42TCRGPMDXU33WGMXAADPNEKOIZETAWSKYKAWNHESQQ2MTLSCC\"},{\"name\":\"sep0011_asset\",\"type\":\"String\",\"location\":\"topic\",\"value\":\"USDC:GCLSQU55UGBZQITOD4JFGEMIFAAUZSHZ6V2BK7BQNZ2F76V5KNXLOUGC\"},{\"name\":\"amount\",\"type\":\"i128\",\"location\":\"data\",\"value\":\"20000000\"},{\"name\":\"expiration_ledger\",\"type\":\"u32\",\"location\":\"data\",\"value\":4695422}]}}\n"
               }
             },
             "headers": {
@@ -737,6 +1137,9 @@
                 "schema": {
                   "type": "string"
                 }
+              },
+              "Link": {
+                "$ref": "#/components/headers/Link"
               }
             }
           },
@@ -749,8 +1152,14 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
@@ -826,6 +1235,9 @@
           },
           {
             "$ref": "#/components/parameters/Fields"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
           }
         ],
         "responses": {
@@ -835,18 +1247,79 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Event"
+                },
+                "example": {
+                  "id": "0020166263024140288-0000000002",
+                  "contractId": "CA6F5E42TCRGPMDXU33WGMXAADPNEKOIZETAWSKYKAWNHESQQ2MTLSCC",
+                  "type": "contract",
+                  "ledger": 4695324,
+                  "ledgerClosedAt": "2026-09-15T19:23:27Z",
+                  "txHash": "2df3a2828a480f9b2a443a148c93c392337bc1af1d48801977809143fd6b964f",
+                  "transactionIndex": 4,
+                  "operationIndex": 0,
+                  "inSuccessfulContractCall": true,
+                  "topics": [
+                    {
+                      "type": "symbol",
+                      "value": "fee_collected"
+                    },
+                    {
+                      "type": "address",
+                      "value": "CBI4UVTJPR2ENW5VTJPF45DN5EPCJC56QUXWUAPLQ2UFEUH4A5DKRAFO"
+                    }
+                  ],
+                  "topicsXdr": [
+                    "AAAADwAAAA1mZWVfY29sbGVjdGVkAAAA",
+                    "AAAAEgAAAAFRylZpfHRG27WaXl50bekeJIu+hS9qAeuGqFJQ/AdGqA=="
+                  ],
+                  "value": {
+                    "type": "map",
+                    "value": {
+                      "amount": "1018",
+                      "token": "CD4MP2QV4LABFU5OL6Y5RICCLQIX7TWT6T6J546EDYVUXHH6RS2V5S2O"
+                    }
+                  },
+                  "valueXdr": "AAAAEQAAAAEAAAACAAAADwAAAAZhbW91bnQAAAAAAAoAAAAAAAAAAAAAAAAAAAP6AAAADwAAAAV0b2tlbgAAAAAAABIAAAAB+MfqFeLAEtOuX7HYoEJcEX/O0/T8nvPEHitLnP6MtV4=",
+                  "indexedAt": "2026-12-20T22:45:44.812Z",
+                  "typed": {
+                    "name": "FeeCollected",
+                    "source": "wasm",
+                    "fields": [
+                      {
+                        "name": "user",
+                        "type": "Address",
+                        "location": "topic",
+                        "value": "CBI4UVTJPR2ENW5VTJPF45DN5EPCJC56QUXWUAPLQ2UFEUH4A5DKRAFO"
+                      },
+                      {
+                        "name": "recipient",
+                        "type": "Address",
+                        "location": "topic",
+                        "value": "GBIBH5UV4Q5L7VVJIHWYBTCSUDHJQXQC2V6Y5LOW4D26XNU5NREMIKE4"
+                      }
+                    ]
+                  }
                 }
               }
             }
           },
-          "404": {
-            "$ref": "#/components/responses/NotFound"
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
@@ -913,6 +1386,9 @@
           },
           {
             "$ref": "#/components/parameters/SuccessfulOnly"
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
           }
         ],
         "responses": {
@@ -923,7 +1399,8 @@
                 "schema": {
                   "type": "string",
                   "description": "Server-Sent Events. Each message is `id: <event id>` and `data: <event JSON>`, separated by a blank line."
-                }
+                },
+                "example": "id: 0020166263024140288-0000000002\ndata: {\"id\":\"0020166263024140288-0000000002\",\"contractId\":\"CA6F5E42TCRGPMDXU33WGMXAADPNEKOIZETAWSKYKAWNHESQQ2MTLSCC\",\"type\":\"contract\",\"ledger\":4695324,\"ledgerClosedAt\":\"2026-09-15T19:23:27Z\",\"txHash\":\"2df3a2828a480f9b2a443a148c93c392337bc1af1d48801977809143fd6b964f\",\"transactionIndex\":4,\"operationIndex\":0,\"inSuccessfulContractCall\":true,\"topics\":[{\"type\":\"symbol\",\"value\":\"fee_collected\"},{\"type\":\"address\",\"value\":\"CBI4UVTJPR2ENW5VTJPF45DN5EPCJC56QUXWUAPLQ2UFEUH4A5DKRAFO\"}],\"topicsXdr\":[\"AAAADwAAAA1mZWVfY29sbGVjdGVkAAAA\",\"AAAAEgAAAAFRylZpfHRG27WaXl50bekeJIu+hS9qAeuGqFJQ/AdGqA==\"],\"value\":{\"type\":\"map\",\"value\":{\"amount\":\"1018\",\"token\":\"CD4MP2QV4LABFU5OL6Y5RICCLQIX7TWT6T6J546EDYVUXHH6RS2V5S2O\"}},\"valueXdr\":\"AAAAEQAAAAEAAAACAAAADwAAAAZhbW91bnQAAAAAAAoAAAAAAAAAAAAAAAAAAAP6AAAADwAAAAV0b2tlbgAAAAAAABIAAAAB+MfqFeLAEtOuX7HYoEJcEX/O0/T8nvPEHitLnP6MtV4=\",\"indexedAt\":\"2026-12-20T22:45:44.812Z\",\"typed\":{\"name\":\"FeeCollected\",\"source\":\"wasm\",\"fields\":[{\"name\":\"user\",\"type\":\"Address\",\"location\":\"topic\",\"value\":\"CBI4UVTJPR2ENW5VTJPF45DN5EPCJC56QUXWUAPLQ2UFEUH4A5DKRAFO\"},{\"name\":\"recipient\",\"type\":\"Address\",\"location\":\"topic\",\"value\":\"GBIBH5UV4Q5L7VVJIHWYBTCSUDHJQXQC2V6Y5LOW4D26XNU5NREMIKE4\"}]}}\n\n"
               }
             }
           },
@@ -933,8 +1410,14 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
@@ -956,11 +1439,40 @@
           "200": {
             "description": "The OpenAPI document",
             "content": {
-              "application/json": {}
+              "application/json": {
+                "example": {
+                  "openapi": "3.1.0",
+                  "info": {
+                    "title": "soroban-lens Query API",
+                    "version": "0.1.0"
+                  },
+                  "paths": {
+                    "/health": {
+                      "get": {
+                        "summary": "Liveness and storage health"
+                      }
+                    }
+                  }
+                }
+              }
             }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
           }
         },
-        "security": []
+        "security": [],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ]
       }
     },
     "/graphql": {
@@ -994,6 +1506,9 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
           }
         ],
         "responses": {
@@ -1003,6 +1518,14 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/GraphQLResponse"
+                },
+                "example": {
+                  "data": {
+                    "contract": {
+                      "contractId": "CA6F5E42TCRGPMDXU33WGMXAADPNEKOIZETAWSKYKAWNHESQQ2MTLSCC",
+                      "eventCount": 1
+                    }
+                  }
                 }
               }
             }
@@ -1017,8 +1540,20 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
@@ -1051,6 +1586,14 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/GraphQLResponse"
+                },
+                "example": {
+                  "data": {
+                    "contract": {
+                      "contractId": "CA6F5E42TCRGPMDXU33WGMXAADPNEKOIZETAWSKYKAWNHESQQ2MTLSCC",
+                      "eventCount": 1
+                    }
+                  }
                 }
               }
             }
@@ -1065,8 +1608,14 @@
               }
             }
           },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
           },
           "413": {
             "description": "Body larger than 100 KiB",
@@ -1083,13 +1632,24 @@
               }
             }
           },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
           "503": {
             "$ref": "#/components/responses/Unavailable"
           },
           "504": {
             "$ref": "#/components/responses/GatewayTimeout"
           }
-        }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ]
       }
     },
     "/webhooks": {
@@ -1118,17 +1678,51 @@
                       }
                     }
                   }
+                },
+                "example": {
+                  "webhooks": [
+                    {
+                      "id": "bfb52caa-3f91-42b4-83ca-fdfb7a3866df",
+                      "url": "https://hooks.example.org/lens",
+                      "filter": {
+                        "contractId": "CA6F5E42TCRGPMDXU33WGMXAADPNEKOIZETAWSKYKAWNHESQQ2MTLSCC"
+                      },
+                      "createdAt": "2026-12-20T22:45:45.029Z",
+                      "delivered": 0,
+                      "deadLettered": 0
+                    }
+                  ]
                 }
               }
             }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
-        }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ]
       },
       "post": {
         "tags": [
@@ -1143,6 +1737,12 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/WebhookRequest"
+              },
+              "example": {
+                "url": "https://hooks.example.org/lens",
+                "filter": {
+                  "contractId": "CA6F5E42TCRGPMDXU33WGMXAADPNEKOIZETAWSKYKAWNHESQQ2MTLSCC"
+                }
               }
             }
           }
@@ -1154,6 +1754,17 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/RegisteredWebhook"
+                },
+                "example": {
+                  "id": "bfb52caa-3f91-42b4-83ca-fdfb7a3866df",
+                  "url": "https://hooks.example.org/lens",
+                  "filter": {
+                    "contractId": "CA6F5E42TCRGPMDXU33WGMXAADPNEKOIZETAWSKYKAWNHESQQ2MTLSCC"
+                  },
+                  "createdAt": "2026-12-20T22:45:45.029Z",
+                  "delivered": 0,
+                  "deadLettered": 0,
+                  "secret": "whsec_example_shown_once_store_it_now"
                 }
               }
             }
@@ -1167,10 +1778,27 @@
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
           "429": {
             "$ref": "#/components/responses/TooManyWebhooks"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
-        }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Pretty"
+          }
+        ]
       }
     },
     "/webhooks/{webhookId}": {
@@ -1189,6 +1817,9 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
           }
         ],
         "responses": {
@@ -1198,15 +1829,40 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Webhook"
+                },
+                "example": {
+                  "id": "bfb52caa-3f91-42b4-83ca-fdfb7a3866df",
+                  "url": "https://hooks.example.org/lens",
+                  "filter": {
+                    "contractId": "CA6F5E42TCRGPMDXU33WGMXAADPNEKOIZETAWSKYKAWNHESQQ2MTLSCC"
+                  },
+                  "createdAt": "2026-12-20T22:45:45.029Z",
+                  "delivered": 0,
+                  "deadLettered": 0
                 }
               }
             }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       },
@@ -1225,6 +1881,9 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
           }
         ],
         "responses": {
@@ -1242,15 +1901,34 @@
                       "type": "string"
                     }
                   }
+                },
+                "example": {
+                  "deleted": true,
+                  "id": "bfb52caa-3f91-42b4-83ca-fdfb7a3866df"
                 }
               }
             }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -1272,6 +1950,9 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
           }
         ],
         "responses": {
@@ -1292,15 +1973,33 @@
                       }
                     }
                   }
+                },
+                "example": {
+                  "deadLetters": []
                 }
               }
             }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -1323,6 +2022,9 @@
               "type": "string",
               "pattern": "^[0-9a-fA-F]{64}$"
             }
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
           }
         ],
         "responses": {
@@ -1379,6 +2081,125 @@
                       }
                     }
                   }
+                },
+                "example": {
+                  "txHash": "2df3a2828a480f9b2a443a148c93c392337bc1af1d48801977809143fd6b964f",
+                  "summary": {
+                    "ledger": 4695324,
+                    "closedAt": "2026-09-15T19:23:27Z",
+                    "contracts": [
+                      "CD4MP2QV4LABFU5OL6Y5RICCLQIX7TWT6T6J546EDYVUXHH6RS2V5S2O",
+                      "CA6F5E42TCRGPMDXU33WGMXAADPNEKOIZETAWSKYKAWNHESQQ2MTLSCC"
+                    ],
+                    "eventCount": 2,
+                    "succeeded": true
+                  },
+                  "events": [
+                    {
+                      "id": "0020166263024140288-0000000000",
+                      "contractId": "CD4MP2QV4LABFU5OL6Y5RICCLQIX7TWT6T6J546EDYVUXHH6RS2V5S2O",
+                      "type": "contract",
+                      "ledger": 4695324,
+                      "ledgerClosedAt": "2026-09-15T19:23:27Z",
+                      "txHash": "2df3a2828a480f9b2a443a148c93c392337bc1af1d48801977809143fd6b964f",
+                      "transactionIndex": 4,
+                      "operationIndex": 0,
+                      "inSuccessfulContractCall": true,
+                      "topics": [
+                        {
+                          "type": "symbol",
+                          "value": "approve"
+                        },
+                        {
+                          "type": "address",
+                          "value": "CBI4UVTJPR2ENW5VTJPF45DN5EPCJC56QUXWUAPLQ2UFEUH4A5DKRAFO"
+                        }
+                      ],
+                      "topicsXdr": [
+                        "AAAADwAAAAdhcHByb3ZlAA==",
+                        "AAAAEgAAAAFRylZpfHRG27WaXl50bekeJIu+hS9qAeuGqFJQ/AdGqA=="
+                      ],
+                      "value": {
+                        "type": "vec",
+                        "value": [
+                          "20000000",
+                          4695422
+                        ]
+                      },
+                      "valueXdr": "AAAAEAAAAAEAAAACAAAACgAAAAAAAAAAAAAAAAExLQAAAAADAEelfg==",
+                      "indexedAt": "2026-12-20T22:45:44.811Z",
+                      "typed": {
+                        "name": "approve",
+                        "source": "stellar-asset",
+                        "fields": [
+                          {
+                            "name": "from",
+                            "type": "Address",
+                            "location": "topic",
+                            "value": "CBI4UVTJPR2ENW5VTJPF45DN5EPCJC56QUXWUAPLQ2UFEUH4A5DKRAFO"
+                          },
+                          {
+                            "name": "spender",
+                            "type": "Address",
+                            "location": "topic",
+                            "value": "CA6F5E42TCRGPMDXU33WGMXAADPNEKOIZETAWSKYKAWNHESQQ2MTLSCC"
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "id": "0020166263024140288-0000000002",
+                      "contractId": "CA6F5E42TCRGPMDXU33WGMXAADPNEKOIZETAWSKYKAWNHESQQ2MTLSCC",
+                      "type": "contract",
+                      "ledger": 4695324,
+                      "ledgerClosedAt": "2026-09-15T19:23:27Z",
+                      "txHash": "2df3a2828a480f9b2a443a148c93c392337bc1af1d48801977809143fd6b964f",
+                      "transactionIndex": 4,
+                      "operationIndex": 0,
+                      "inSuccessfulContractCall": true,
+                      "topics": [
+                        {
+                          "type": "symbol",
+                          "value": "fee_collected"
+                        },
+                        {
+                          "type": "address",
+                          "value": "CBI4UVTJPR2ENW5VTJPF45DN5EPCJC56QUXWUAPLQ2UFEUH4A5DKRAFO"
+                        }
+                      ],
+                      "topicsXdr": [
+                        "AAAADwAAAA1mZWVfY29sbGVjdGVkAAAA",
+                        "AAAAEgAAAAFRylZpfHRG27WaXl50bekeJIu+hS9qAeuGqFJQ/AdGqA=="
+                      ],
+                      "value": {
+                        "type": "map",
+                        "value": {
+                          "amount": "1018",
+                          "token": "CD4MP2QV4LABFU5OL6Y5RICCLQIX7TWT6T6J546EDYVUXHH6RS2V5S2O"
+                        }
+                      },
+                      "valueXdr": "AAAAEQAAAAEAAAACAAAADwAAAAZhbW91bnQAAAAAAAoAAAAAAAAAAAAAAAAAAAP6AAAADwAAAAV0b2tlbgAAAAAAABIAAAAB+MfqFeLAEtOuX7HYoEJcEX/O0/T8nvPEHitLnP6MtV4=",
+                      "indexedAt": "2026-12-20T22:45:44.812Z",
+                      "typed": {
+                        "name": "FeeCollected",
+                        "source": "wasm",
+                        "fields": [
+                          {
+                            "name": "user",
+                            "type": "Address",
+                            "location": "topic",
+                            "value": "CBI4UVTJPR2ENW5VTJPF45DN5EPCJC56QUXWUAPLQ2UFEUH4A5DKRAFO"
+                          },
+                          {
+                            "name": "recipient",
+                            "type": "Address",
+                            "location": "topic",
+                            "value": "GBIBH5UV4Q5L7VVJIHWYBTCSUDHJQXQC2V6Y5LOW4D26XNU5NREMIKE4"
+                          }
+                        ]
+                      }
+                    }
+                  ]
                 }
               }
             }
@@ -1386,14 +2207,20 @@
           "400": {
             "$ref": "#/components/responses/BadRequest"
           },
-          "404": {
-            "$ref": "#/components/responses/NotFound"
-          },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
@@ -1422,6 +2249,9 @@
               "type": "string",
               "pattern": "^(?:[GC][A-Z2-7]{55}|M[A-Z2-7]{68})$"
             }
+          },
+          {
+            "$ref": "#/components/parameters/Pretty"
           }
         ],
         "responses": {
@@ -1484,6 +2314,20 @@
                       }
                     }
                   }
+                },
+                "example": {
+                  "address": "GBIBH5UV4Q5L7VVJIHWYBTCSUDHJQXQC2V6Y5LOW4D26XNU5NREMIKE4",
+                  "eventCount": 1,
+                  "firstLedger": 4695324,
+                  "lastLedger": 4695324,
+                  "contracts": [
+                    {
+                      "contractId": "CA6F5E42TCRGPMDXU33WGMXAADPNEKOIZETAWSKYKAWNHESQQ2MTLSCC",
+                      "eventCount": 1,
+                      "firstLedger": 4695324,
+                      "lastLedger": 4695324
+                    }
+                  ]
                 }
               }
             }
@@ -1494,8 +2338,14 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
@@ -1906,6 +2756,22 @@
         "schema": {
           "$ref": "#/components/schemas/ContractIdString"
         }
+      },
+      "Pretty": {
+        "name": "pretty",
+        "in": "query",
+        "required": false,
+        "description": "`1` or `true` indents the JSON body (two spaces) for reading in a browser or with curl; `0`, `false` or absent sends it compact. Anything else is a 400. Does not change `/openapi.json`, which is served as committed.",
+        "schema": {
+          "type": "string",
+          "enum": [
+            "1",
+            "true",
+            "0",
+            "false"
+          ]
+        },
+        "example": "1"
       }
     },
     "responses": {
@@ -2045,6 +2911,59 @@
             "description": "The current validator.",
             "schema": {
               "type": "string"
+            }
+          }
+        }
+      },
+      "MethodNotAllowed": {
+        "description": "The path exists but does not accept this method. The `Allow` header lists the ones it does.",
+        "headers": {
+          "Allow": {
+            "description": "Methods this path accepts.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          },
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        }
+      },
+      "InternalError": {
+        "description": "An unexpected server error. The body carries the request id to quote when reporting it; details are in the server log.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          },
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        }
+      },
+      "PayloadTooLarge": {
+        "description": "The request body is larger than the server accepts.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          },
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
             }
           }
         }
@@ -2452,6 +3371,43 @@
           },
           "schemaVersion": {
             "type": "integer"
+          },
+          "decodeErrorCount": {
+            "type": "integer",
+            "description": "Events whose decode failed; still queryable by metadata, retried by `lens redecode`."
+          },
+          "sizeBytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Database file size in bytes; null for a backend with no file (`:memory:`)."
+          },
+          "walSizeBytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Write-ahead log size in bytes; null when there is no WAL."
+          },
+          "topTopics": {
+            "type": "array",
+            "description": "Most frequent first topics across all events, most common first.",
+            "items": {
+              "type": "object",
+              "required": [
+                "topic",
+                "count"
+              ],
+              "properties": {
+                "topic": {
+                  "type": "string"
+                },
+                "count": {
+                  "type": "integer"
+                }
+              }
+            }
           }
         }
       },
@@ -2621,7 +3577,11 @@
                   "not_found",
                   "method_not_allowed",
                   "internal_error",
-                  "unavailable"
+                  "unavailable",
+                  "unauthorized",
+                  "payload_too_large",
+                  "rate_limited",
+                  "too_many_webhooks"
                 ]
               },
               "message": {
@@ -3185,6 +4145,15 @@
         "type": "http",
         "scheme": "bearer",
         "description": "The same API key, sent as `Authorization: Bearer <key>`."
+      }
+    },
+    "headers": {
+      "Link": {
+        "description": "RFC 8288 pagination links: `<\u2026>; rel=\"next\"` when `nextCursor` is set, and `<\u2026>; rel=\"prev\"` when `prevCursor` is set (it pages with `direction=backward`). Each target is this request's URL, as a relative reference, with only `cursor` and `direction` changed. Exposed to browsers through `Access-Control-Expose-Headers`.",
+        "schema": {
+          "type": "string"
+        },
+        "example": "</events?limit=50&cursor=0020166258729164800-0000000003>; rel=\"next\""
       }
     }
   },
