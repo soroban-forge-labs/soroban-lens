@@ -10,7 +10,14 @@
  */
 import { parseArgs } from 'node:util';
 import { access, readFile } from 'node:fs/promises';
-import { SqliteEventStore, PostgresEventStore, copyStore } from '@soroban-lens/store';
+import {
+  SqliteEventStore,
+  PostgresEventStore,
+  copyStore,
+  archiveAndPrune,
+  importArchive,
+  exportParquet,
+} from '@soroban-lens/store';
 import type { EventStore } from '@soroban-lens/store';
 import type { ContractSpecRecord, EventQuery, RawEventInput } from '@soroban-lens/store';
 import { resolveConfig, describeConfig } from './config.js';
@@ -38,14 +45,20 @@ Usage:
                                      contracts' specs) into the database.
   lens stats  [options]              Print database statistics.
   lens tail   [filters] [--json]     Follow events as they are indexed, colourised or as NDJSON.
-  lens prune [bounds]                Delete events by ledger, age or contract, and reclaim disk.
+  lens prune [bounds] [--archive <dir>]
+                                     Delete events by ledger, age or contract, and reclaim disk.
+                                     --archive writes them to <dir>/<contract>/<YYYY-MM>.ndjson.gz first.
+  lens archive import <path>         Load archived .ndjson.gz files (a file or a directory) back in.
+  lens contract hide|unhide <id>     Hide a contract from lists and default queries; rows are kept.
+  lens contract hidden               List hidden contracts.
   lens redecode [--all]              Re-run the decoder over previously-failed rows.
   lens verify [--repair]             Check event rows, contract summaries and batch checksums.
   lens rollup rebuild                Recompute the daily (contract, topic, day) rollup table.
   lens store copy --from sqlite:<path> --to postgres:<url> [--batch-size <n>] [--skip-verify]
                                      Copy events, specs and cursors between stores, resumably.
   lens migrate --down --to <n>       Roll back migrations above version <n>.
-  lens export <path> [filters]       Write events as NDJSON, backend-portable. Filters:
+  lens export <path> [filters]       Write events as NDJSON (or Parquet with --format parquet
+                                     or a .parquet path), backend-portable. Filters:
                                     -c <id>, --from-ledger/--to-ledger <n>,
                                     --from-time/--to-time <t>.
   lens backup <path>                 Consistent copy of the whole database, safe while indexing.
@@ -170,6 +183,8 @@ async function main(argv: string[]): Promise<number> {
       from: { type: 'string' },
       'batch-size': { type: 'string' },
       'skip-verify': { type: 'boolean' },
+      archive: { type: 'string' },
+      format: { type: 'string' },
       'max-events': { type: 'string' },
       fixture: { type: 'string' },
       'before-ledger': { type: 'string' },
@@ -488,6 +503,19 @@ async function main(argv: string[]): Promise<number> {
 
       const store = new SqliteEventStore({ path: config.dbPath });
       try {
+        if (values.archive !== undefined) {
+          // #390: write the rows to compressed NDJSON, then delete them.
+          const result = await archiveAndPrune(store, values.archive, {
+            ...(contractId !== undefined ? { contractId } : {}),
+            ...(beforeLedger !== undefined ? { beforeLedger } : {}),
+            ...(olderThanDays !== undefined ? { olderThanDays } : {}),
+          });
+          process.stderr.write(
+            `[lens] archived ${result.archived} event(s) matching ${describe} into ${result.files.length} file(s) ` +
+              `under ${values.archive}, then deleted ${result.deleted}\n`,
+          );
+          return 0;
+        }
         const before = await store.getStats();
         const removed = await store.prune({
           ...(contractId !== undefined ? { contractId } : {}),
@@ -563,6 +591,54 @@ async function main(argv: string[]): Promise<number> {
       try {
         const rows = await store.rebuildDailyRollup();
         process.stderr.write(`[lens] rollup: rebuilt ${rows} (contract, topic, day) row(s)\n`);
+        return 0;
+      } finally {
+        await store.close();
+      }
+    }
+
+    case 'archive': {
+      const path = positionals[1];
+      if (positionals[0] !== 'import' || !path) {
+        process.stderr.write('[lens] usage: lens archive import <file-or-directory>\n');
+        return 2;
+      }
+      const store = new SqliteEventStore({ path: config.dbPath, typedFieldIndex: config.typedFieldIndex });
+      try {
+        const result = await importArchive(store, path);
+        process.stderr.write(
+          `[lens] archive import: ${result.read} event(s) read from ${result.files} file(s), ${result.inserted} new\n`,
+        );
+        return 0;
+      } finally {
+        await store.close();
+      }
+    }
+
+    case 'contract': {
+      const sub = positionals[0];
+      const id = positionals[1];
+      if (sub !== 'hidden' && ((sub !== 'hide' && sub !== 'unhide') || !id)) {
+        process.stderr.write('[lens] usage: lens contract hide <id> | lens contract unhide <id> | lens contract hidden\n');
+        return 2;
+      }
+      if (id !== undefined && !isContractId(id)) {
+        process.stderr.write(`error: "${id}" is not a contract id. ${CONTRACT_ID_HINT}\n`);
+        return 2;
+      }
+      const store = new SqliteEventStore({ path: config.dbPath });
+      try {
+        if (sub === 'hidden') {
+          const hidden = await store.listHiddenContracts();
+          if (hidden.length === 0) process.stdout.write('no hidden contracts\n');
+          for (const h of hidden) process.stdout.write(`${h.contractId}  hidden ${h.hiddenAt}\n`);
+          return 0;
+        }
+        const changed = sub === 'hide' ? await store.hideContract(id!) : await store.unhideContract(id!);
+        process.stderr.write(
+          `[lens] ${id} ${sub === 'hide' ? (changed ? 'hidden' : 'was already hidden') : changed ? 'unhidden' : 'was not hidden'}` +
+            (sub === 'hide' ? '; its events are kept (lens contract unhide to undo)\n' : '\n'),
+        );
         return 0;
       } finally {
         await store.close();
@@ -733,8 +809,21 @@ async function main(argv: string[]): Promise<number> {
         }
         throw error;
       }
+      const format = values.format ?? (path.endsWith('.parquet') ? 'parquet' : 'ndjson');
+      if (format !== 'parquet' && format !== 'ndjson') {
+        process.stderr.write(`error: --format must be ndjson or parquet, got "${format}"\n`);
+        return 2;
+      }
       const store = new SqliteEventStore({ path: config.dbPath });
       try {
+        if (format === 'parquet') {
+          // #391: decoded fields become f_<name> columns where a spec exists.
+          const result = await exportParquet(store, path, { ...filter, includeHidden: true });
+          process.stderr.write(
+            `[lens] exported ${result.rows} event(s) to ${path} (Parquet, ${result.columns.length} columns)\n`,
+          );
+          return 0;
+        }
         const count = await store.exportSnapshot(path, Object.keys(filter).length ? filter : undefined);
         process.stderr.write(`[lens] exported ${count} event(s) to ${path}\n`);
       } finally {
@@ -886,7 +975,7 @@ function generateCompletion(shell: string): string {
   local cur prev commands options
   cur="\${COMP_WORDS[COMP_CWORD]}"
   prev="\${COMP_WORDS[COMP_CWORD-1]}"
-  commands="doctor index seed stats tail prune redecode verify rollup store migrate export import backup restore spec completion config"
+  commands="doctor index seed stats tail prune redecode verify rollup store archive contract migrate export import backup restore spec completion config"
   options="-c --contract -n --network -r --rpc-url -d --db --data-dir --start-ledger --page-size --page-size-min --page-size-max --reorg-depth --poll-interval --once --max-events --fixture --before-ledger --force --fix --topic --address --tx-hash --search --successful-only --from-ledger --to-ledger --from-time --to-time --json --only-missing --concurrency --end-ledger --type -h --help"
   commands="doctor index seed stats tail prune redecode verify migrate export import backup restore spec completion config"
   options="-c --contract -n --network -r --rpc-url -d --db --data-dir --start-ledger --page-size --page-size-min --page-size-max --reorg-depth --poll-interval --once --max-events --shard --fixture --before-ledger --force --fix --topic --address --tx-hash --search --successful-only --from-ledger --to-ledger --from-time --to-time --json --only-missing --concurrency --end-ledger --type -h --help"

@@ -689,6 +689,8 @@ export class PostgresEventStore implements EventStore {
       if (filter.contractIds.length === 0) return [];
       values.push(filter.contractIds);
       conditions.push(`contract_id = ANY($${values.length}::text[])`);
+    } else {
+      conditions.push('contract_id NOT IN (SELECT contract_id FROM hidden_contracts)');
     }
     if (filter.topic !== null) {
       values.push(filter.topic);
@@ -740,6 +742,30 @@ export class PostgresEventStore implements EventStore {
     }));
     const last = page.at(-1);
     return { values: page, nextCursor: hasMore && last ? encodeValuesCursor(last.count, last.value) : null };
+  }
+
+  /** #389: mirrors `SqliteEventStore.hideContract`. */
+  async hideContract(contractId: string): Promise<boolean> {
+    if (!contractId) throw new RangeError('contractId is required');
+    const result = await this.#pool.query(
+      'INSERT INTO hidden_contracts (contract_id, hidden_at) VALUES ($1, $2) ON CONFLICT DO NOTHING',
+      [contractId, new Date(this.#now()).toISOString()],
+    );
+    this.#countCache.clear();
+    return (result.rowCount ?? 0) > 0;
+  }
+
+  async unhideContract(contractId: string): Promise<boolean> {
+    const result = await this.#pool.query('DELETE FROM hidden_contracts WHERE contract_id = $1', [contractId]);
+    this.#countCache.clear();
+    return (result.rowCount ?? 0) > 0;
+  }
+
+  async listHiddenContracts(): Promise<{ contractId: string; hiddenAt: string }[]> {
+    const { rows } = await this.#pool.query(
+      'SELECT contract_id, hidden_at FROM hidden_contracts ORDER BY contract_id COLLATE "C"',
+    );
+    return rows.map((r) => ({ contractId: String(r['contract_id']), hiddenAt: String(r['hidden_at']) }));
   }
 
   /** #400: the rollup rows, optionally for one contract. */
@@ -805,6 +831,7 @@ export class PostgresEventStore implements EventStore {
               last_ledger,
               last_seen_at
        FROM contract_summaries
+       WHERE contract_id NOT IN (SELECT contract_id FROM hidden_contracts)
        ORDER BY last_ledger DESC, contract_id ASC
        LIMIT $1`,
       [normaliseLimit(limit)],
@@ -843,7 +870,8 @@ export class PostgresEventStore implements EventStore {
        )
        SELECT contract_id, event_count, first_ledger, last_ledger, last_seen_at
          FROM snapshot_summaries
-       ${c ? 'WHERE last_ledger < $3 OR (last_ledger = $3 AND contract_id COLLATE "C" > $4)' : ''}
+        WHERE contract_id NOT IN (SELECT contract_id FROM hidden_contracts)
+       ${c ? 'AND (last_ledger < $3 OR (last_ledger = $3 AND contract_id COLLATE "C" > $4))' : ''}
        ORDER BY last_ledger DESC, contract_id COLLATE "C" ASC
        LIMIT $2`,
       c ? [snapshot, size + 1, c.lastLedger, c.contractId] : [snapshot, size + 1],
@@ -1544,7 +1572,7 @@ export class PostgresEventStore implements EventStore {
       // #155: a subset export reuses the queryEvents WHERE builder; the
       // keyset `id >` bound and the batch LIMIT take the trailing params, so
       // filter placeholders keep $1..$k.
-      const where = filter ? buildWhere(filter) : { clause: '', values: [] as unknown[] };
+      const where = filter ? buildWhere({ ...filter, includeHidden: true }) : { clause: '', values: [] as unknown[] };
       const conditions = where.clause ? `${where.clause.slice('WHERE '.length)} AND ` : '';
       const afterParam = where.values.length + 1;
       const sql =
@@ -1786,6 +1814,10 @@ function buildWhere(query: EventQuery): { clause: string; values: unknown[] } {
     } else {
       conditions.push(`contract_id IN (${query.contractIds.map((id) => param(id)).join(', ')})`);
     }
+  }
+  // #389: hidden contracts drop out of every query that does not name them.
+  if (query.contractId === undefined && query.contractIds === undefined && query.includeHidden !== true) {
+    conditions.push('contract_id NOT IN (SELECT contract_id FROM hidden_contracts)');
   }
   if (query.type !== undefined) conditions.push(`type = ${param(query.type)}`);
   if (query.txHash) conditions.push(`tx_hash = ${param(query.txHash)}`);

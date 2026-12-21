@@ -23,6 +23,11 @@ import type { ContractSpecRecord, RawEventInput } from './types.js';
 import { decodeEvent, topicKey } from './decode.js';
 import { decodeTypedFields, decoderFromRecord } from './typed-fields.js';
 import { nativeToScVal } from '@stellar/stellar-sdk';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { archiveAndPrune, importArchive, listArchiveFiles } from './archive.js';
+import { digestStore } from './copy.js';
 
 export interface EventStoreSuiteOptions {
   /** Human-readable name, used as the test suite's label. */
@@ -883,6 +888,74 @@ export function runEventStoreSuite(options: EventStoreSuiteOptions): void {
     const batchProblems = (await store.checkIntegrity()).filter((p) => p.kind === 'batch');
     assert.deepEqual(batchProblems, []);
     await store.close();
+  });
+
+  test(`[${name}] a hidden contract leaves lists and default queries, but keeps its rows (#389)`, async () => {
+    const store = await seeded();
+    const hidden = someContract;
+    const ownRows = fixtureEvents.filter((e) => e.contractId === hidden).length;
+    const before = await store.queryEvents({ limit: 1000 });
+
+    assert.equal(await store.hideContract(hidden), true);
+    assert.equal(await store.hideContract(hidden), false, 'hiding twice is a no-op');
+    assert.deepEqual((await store.listHiddenContracts()).map((h) => h.contractId), [hidden]);
+
+    assert.ok(!(await store.listContracts(1000)).some((c) => c.contractId === hidden));
+    assert.ok(!(await store.listContractsPage(1000)).contracts.some((c) => c.contractId === hidden));
+    const page = await store.queryEvents({ limit: 1000 });
+    assert.ok(page.events.every((e) => e.contractId !== hidden));
+    // Row counts, not `total`: a pooled store's workers cache totals briefly.
+    assert.equal(page.events.length, before.events.length - ownRows);
+    assert.equal(
+      (await store.countByTimeBucket({}, 'day')).reduce((sum, b) => sum + b.count, 0),
+      before.events.length - ownRows,
+      'day buckets leave it out too',
+    );
+
+    // Naming it, or asking for hidden contracts, still finds every row.
+    assert.equal((await store.queryEvents({ contractId: hidden, limit: 1000 })).events.length, ownRows);
+    assert.equal((await store.queryEvents({ includeHidden: true, limit: 1000 })).events.length, before.events.length);
+    assert.equal((await store.getStats()).eventCount, fixtureEvents.length, 'no rows were deleted');
+
+    assert.equal(await store.unhideContract(hidden), true);
+    assert.equal(await store.unhideContract(hidden), false);
+    assert.equal((await store.queryEvents({ limit: 1000 })).events.length, before.events.length);
+    assert.ok((await store.listContracts(1000)).some((c) => c.contractId === hidden));
+    await store.close();
+  });
+
+  test(`[${name}] archive, delete, import gives back exactly the same rows (#390)`, async () => {
+    const store = await seeded();
+    const original = await digestStore(store);
+    const ledgers = [...new Set(fixtureEvents.map((e) => e.ledger))].sort((a, b) => a - b);
+    const cutoff = ledgers[Math.floor(ledgers.length / 2)]!;
+    const older = fixtureEvents.filter((e) => e.ledger < cutoff);
+    assert.ok(older.length > 0);
+    await store.hideContract(older[0]!.contractId); // hidden rows are archived too
+
+    const dir = await mkdtemp(join(tmpdir(), 'lens-archive-'));
+    try {
+      const result = await archiveAndPrune(store, dir, { beforeLedger: cutoff }, { batchSize: 7 });
+      assert.equal(result.archived, older.length);
+      assert.equal(result.deleted, older.length);
+      assert.equal((await store.getStats()).eventCount, fixtureEvents.length - older.length);
+      const files = await listArchiveFiles(dir);
+      assert.deepEqual(files, result.files);
+      for (const contractId of new Set(older.map((e) => e.contractId))) {
+        const months = await readdir(join(dir, contractId));
+        assert.ok(months.every((m) => /^\d{4}-\d{2}\.ndjson\.gz$/.test(m)), 'one file per contract and month');
+      }
+
+      const imported = await importArchive(store, dir);
+      assert.equal(imported.read, older.length);
+      assert.equal(imported.inserted, older.length);
+      assert.deepEqual(await digestStore(store), original, 'row count and raw-XDR checksum match the original');
+      const again = await importArchive(store, dir);
+      assert.equal(again.inserted, 0, 'importing twice is harmless');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+      await store.close();
+    }
   });
 
   const typed = options.typed;

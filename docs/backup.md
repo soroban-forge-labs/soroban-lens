@@ -78,3 +78,10 @@ A backup you have never restored is a hope. Once, on a spare path:
 npm run lens -- restore backups/lens-Mon.db --db /tmp/restore-test.db
 npm run lens -- stats --db /tmp/restore-test.db
 ```
+
+## Archives
+
+Keeping old rows outside the live database is a different job from backing it up.
+`lens prune --archive <dir>` writes rows to compressed NDJSON per contract and
+month before deleting them, and `lens archive import` loads them back. See
+[operations/retention-and-archives.md](operations/retention-and-archives.md).

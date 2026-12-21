@@ -155,6 +155,18 @@ export interface EventStore {
   /** Recompute the daily rollup from the events table (#400). Returns its row count. */
   rebuildDailyRollup(): Promise<number>;
 
+  /**
+   * Hide a contract (#389): it is left out of contract lists and of every
+   * query that does not name it (`contractId` / `contractIds`), unless
+   * `includeHidden` is set. Its rows stay. Returns false if already hidden.
+   */
+  hideContract(contractId: string): Promise<boolean>;
+
+  /** Undo hideContract. Returns false if the contract was not hidden. */
+  unhideContract(contractId: string): Promise<boolean>;
+
+  listHiddenContracts(): Promise<{ contractId: string; hiddenAt: string }[]>;
+
   getStats(): Promise<StoreStats>;
 
   /**

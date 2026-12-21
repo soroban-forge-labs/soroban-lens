@@ -502,6 +502,20 @@ export const MIGRATIONS: Migration[] = [
       ALTER TABLE typed_event_fields DROP COLUMN decimal_value;
     `,
   },
+  {
+    version: 16,
+    name: 'hidden-contracts',
+    up: `
+      -- #389: contracts hidden from lists and default queries; their rows stay.
+      CREATE TABLE hidden_contracts (
+        contract_id TEXT PRIMARY KEY,
+        hidden_at   TEXT NOT NULL
+      );
+    `,
+    down: `
+      DROP TABLE IF EXISTS hidden_contracts;
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION: number = MIGRATIONS.reduce(

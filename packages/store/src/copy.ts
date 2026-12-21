@@ -74,7 +74,7 @@ export async function copyStore(
   let events = 0;
   let inserted = 0;
   for (;;) {
-    const page = await source.queryEvents({ order: 'asc', limit: batchSize, cursor, skipTotal: true });
+    const page = await source.queryEvents({ order: 'asc', limit: batchSize, cursor, skipTotal: true, includeHidden: true });
     if (page.events.length === 0) break;
     inserted += await target.insertDecoded(page.events);
     events += page.events.length;
@@ -119,7 +119,7 @@ export async function digestStore(store: EventStore, batchSize = DEFAULT_COPY_BA
   let count = 0;
   let cursor: string | undefined;
   for (;;) {
-    const page = await store.queryEvents({ order: 'asc', limit: batchSize, cursor, skipTotal: true });
+    const page = await store.queryEvents({ order: 'asc', limit: batchSize, cursor, skipTotal: true, includeHidden: true });
     for (const event of page.events as LensEvent[]) hash.update(batchChecksum([event]));
     count += page.events.length;
     if (!page.nextCursor || page.events.length === 0) break;
