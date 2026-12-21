@@ -70,6 +70,14 @@ export interface WebhookOptions {
   batchSize?: number;
   /** Dead letters kept per subscription (oldest dropped). Default 100. */
   deadLetterLimit?: number;
+  /** Max batch size a subscription may request. Default 100. */
+  maxBatchSize?: number;
+  /** Max batch window a subscription may request, ms. Default 60000. */
+  maxBatchWindowMs?: number;
+  /** Upper bound for per-subscription maxAttempts. Default 20. */
+  maxAllowedAttempts?: number;
+  /** Upper bound for per-subscription retry base delay, ms. Default 300000. */
+  maxAllowedRetryBaseMs?: number;
 }
 
 const DEFAULTS = {
@@ -83,6 +91,10 @@ const DEFAULTS = {
   pollIntervalMs: 2000,
   batchSize: 50,
   deadLetterLimit: 100,
+  maxBatchSize: 100,
+  maxBatchWindowMs: 60_000,
+  maxAllowedAttempts: 20,
+  maxAllowedRetryBaseMs: 300_000,
 } as const;
 
 const MAX_RETRY_DELAY_MS = 5 * 60_000;
@@ -114,6 +126,10 @@ export interface WebhookSubscription {
   createdAt: string;
   delivered: number;
   deadLettered: number;
+  maxAttempts: number;
+  retryBaseMs: number;
+  batchSize: number;
+  batchWindowMs: number;
 }
 
 /** Returned once, at registration: the only time the signing secret is shown. */
@@ -388,9 +404,29 @@ interface Subscription {
   delivered: number;
   deadLettered: number;
   deadLetters: DeadLetter[];
+  maxAttempts: number;
+  retryBaseMs: number;
+  batchSize: number;
+  batchWindowMs: number;
 }
 
 const FILTER_KEYS = new Set(['contractId', 'topics', 'address']);
+
+function parsePositiveIntOpt(
+  value: unknown,
+  name: string,
+  min: number,
+  max: number,
+  fallback: number,
+): number {
+  if (value === undefined) return fallback;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) {
+    throw ApiError.badRequest(`"${name}" must be an integer between ${min} and ${max}.`, name);
+  }
+  return value;
+}
+const MAX_URL_LENGTH = 2048;
+const MIN_SECRET_LENGTH = 16;
 
 export class WebhookManager {
   private readonly subs = new Map<string, Subscription>();
@@ -419,6 +455,10 @@ export class WebhookManager {
       pollIntervalMs: options.pollIntervalMs ?? DEFAULTS.pollIntervalMs,
       batchSize: options.batchSize ?? DEFAULTS.batchSize,
       deadLetterLimit: options.deadLetterLimit ?? DEFAULTS.deadLetterLimit,
+      maxBatchSize: options.maxBatchSize ?? DEFAULTS.maxBatchSize,
+      maxBatchWindowMs: options.maxBatchWindowMs ?? DEFAULTS.maxBatchWindowMs,
+      maxAllowedAttempts: options.maxAllowedAttempts ?? DEFAULTS.maxAllowedAttempts,
+      maxAllowedRetryBaseMs: options.maxAllowedRetryBaseMs ?? DEFAULTS.maxAllowedRetryBaseMs,
     };
     this.authToken = options.authToken;
   }
@@ -474,6 +514,11 @@ export class WebhookManager {
       throw ApiError.badRequest(`"secret" must be a string of at least ${MIN_SECRET_LENGTH} characters.`, 'secret');
     }
 
+    const maxAttempts = parsePositiveIntOpt(body['maxAttempts'], 'maxAttempts', 1, this.o.maxAllowedAttempts, this.o.maxAttempts);
+    const retryBaseMs = parsePositiveIntOpt(body['retryBaseMs'], 'retryBaseMs', 1, this.o.maxAllowedRetryBaseMs, this.o.retryBaseMs);
+    const batchSize = parsePositiveIntOpt(body['batchSize'], 'batchSize', 1, this.o.maxBatchSize, 1);
+    const batchWindowMs = parsePositiveIntOpt(body['batchWindowMs'], 'batchWindowMs', 0, this.o.maxBatchWindowMs, 0);
+
     if (this.subs.size >= this.o.maxSubscriptions) {
       throw new ApiError(429, 'too_many_webhooks', `At most ${this.o.maxSubscriptions} webhooks can be registered.`);
     }
@@ -504,6 +549,10 @@ export class WebhookManager {
       delivered: 0,
       deadLettered: 0,
       deadLetters: [],
+      maxAttempts,
+      retryBaseMs,
+      batchSize,
+      batchWindowMs,
     };
     this.subs.set(sub.id, sub);
     this.log.info('webhook_registered', `webhook ${sub.id} registered for ${host}`, { id: sub.id, host });
@@ -550,6 +599,10 @@ export class WebhookManager {
       createdAt: sub.createdAt,
       delivered: sub.delivered,
       deadLettered: sub.deadLettered,
+      maxAttempts: sub.maxAttempts,
+      retryBaseMs: sub.retryBaseMs,
+      batchSize: sub.batchSize,
+      batchWindowMs: sub.batchWindowMs,
     };
   }
 
@@ -643,17 +696,28 @@ export class WebhookManager {
         const page = await this.store.queryEvents({
           ...sub.filter,
           order: 'asc',
-          limit: this.o.batchSize,
+          limit: Math.max(1, sub.batchSize),
           ...(sub.cursor ? { cursor: sub.cursor } : {}),
         });
+        if (page.events.length === 0) break;
+
+        let batch: LensEvent[] = [];
+        const flush = async (): Promise<void> => {
+          if (batch.length === 0 || this.stopped || sub.removed) return;
+          const delivered = await this.deliverBatch(sub, batch);
+          if (delivered) sub.cursor = batch[batch.length - 1]!.id;
+          batch = [];
+        };
+
+        const deadline = sub.batchWindowMs > 0 ? Date.now() + sub.batchWindowMs : 0;
         for (const event of page.events) {
           if (this.stopped || sub.removed) return;
-          await this.deliver(sub, event);
-          // Only after delivery or dead-lettering: a crash mid-delivery replays
-          // the event rather than losing it.
-          sub.cursor = event.id;
+          batch.push(event);
+          const windowHit = deadline > 0 && Date.now() >= deadline;
+          if (batch.length >= sub.batchSize || windowHit) await flush();
         }
-        if (!page.nextCursor || page.events.length === 0) break;
+        await flush();
+        if (!page.nextCursor) break;
       }
     } catch (error) {
       this.log.error('webhook_dispatch_failed', `dispatch for ${sub.id} failed: ${error instanceof Error ? error.message : String(error)}`, { id: sub.id });
@@ -662,16 +726,16 @@ export class WebhookManager {
     }
   }
 
-  private async deliver(sub: Subscription, event: LensEvent): Promise<void> {
+  private async deliverBatch(sub: Subscription, events: LensEvent[]): Promise<boolean> {
     // One id for every attempt, so a receiver can de-duplicate retries.
     const deliveryId = randomUUID();
-    const body = JSON.stringify({ deliveryId, subscriptionId: sub.id, event });
+    const body = JSON.stringify({ deliveryId, subscriptionId: sub.id, events, event: events[0] });
     let lastError = 'unknown error';
     let attempts = 0;
 
-    for (let attempt = 1; attempt <= this.o.maxAttempts; attempt++) {
+    for (let attempt = 1; attempt <= sub.maxAttempts; attempt++) {
       await this.throttle(sub);
-      if (this.stopped || sub.removed) return;
+      if (this.stopped || sub.removed) return false;
       attempts = attempt;
 
       const timestamp = Math.floor(Date.now() / 1000);
@@ -682,15 +746,16 @@ export class WebhookManager {
           {
             'X-Lens-Signature': `t=${timestamp},v1=${sign(sub.secret, timestamp, body)}`,
             'X-Lens-Delivery': deliveryId,
-            'X-Lens-Event-Id': event.id,
+            'X-Lens-Event-Id': events[0]!.id,
+            'X-Lens-Event-Count': String(events.length),
             'X-Lens-Attempt': String(attempt),
           },
           this.o.requestTimeoutMs,
           this.o.allowPrivateNetworks,
         );
         if (status >= 200 && status < 300) {
-          sub.delivered += 1;
-          return;
+          sub.delivered += events.length;
+          return true;
         }
         lastError = `HTTP ${status}`;
         if (!retryable(status)) break;
@@ -698,26 +763,29 @@ export class WebhookManager {
         lastError = error instanceof Error ? error.message : String(error);
       }
 
-      if (attempt < this.o.maxAttempts) {
-        await this.sleep(Math.min(this.o.retryBaseMs * 2 ** (attempt - 1), MAX_RETRY_DELAY_MS));
-        if (this.stopped || sub.removed) return;
+      if (attempt < sub.maxAttempts) {
+        await this.sleep(Math.min(sub.retryBaseMs * 2 ** (attempt - 1), MAX_RETRY_DELAY_MS));
+        if (this.stopped || sub.removed) return false;
       }
     }
 
-    sub.deadLettered += 1;
-    sub.deadLetters.push({
-      id: randomUUID(),
-      subscriptionId: sub.id,
-      eventId: event.id,
-      attempts,
-      lastError,
-      failedAt: new Date().toISOString(),
-    });
+    for (const event of events) {
+      sub.deadLettered += 1;
+      sub.deadLetters.push({
+        id: randomUUID(),
+        subscriptionId: sub.id,
+        eventId: event.id,
+        attempts,
+        lastError,
+        failedAt: new Date().toISOString(),
+      });
+    }
     while (sub.deadLetters.length > this.o.deadLetterLimit) sub.deadLetters.shift();
     this.log.warn(
       'webhook_dead_letter',
-      `event ${event.id} for webhook ${sub.id} dead-lettered after ${attempts} attempt(s): ${lastError}`,
-      { id: sub.id, eventId: event.id, attempts },
+      `${events.length} event(s) for webhook ${sub.id} dead-lettered after ${attempts} attempt(s): ${lastError}`,
+      { id: sub.id, attempts, count: events.length },
     );
+    return true; // advance cursor past dead-lettered batch
   }
 }
