@@ -100,6 +100,49 @@ test('lens stats reports a decode error count and points at lens redecode (#160)
   }
 });
 
+test('lens store export --ndjson and store import round-trip on the fixture (#423 #424)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'lens-cli-store-'));
+  const dbPath = join(dir, 'source.db');
+  const snapshotPath = join(dir, 'out.ndjson');
+  const targetPath = join(dir, 'target.db');
+  try {
+    const seeded = await cli(['seed', '--db', dbPath]);
+    assert.equal(seeded.code, 0, seeded.stderr);
+
+    // Export via `lens store export --ndjson` to a file (acceptance: fixture + contract/ledger filters).
+    const exported = await cli(['store', 'export', '--ndjson', '--db', dbPath, '-c', SAC, snapshotPath]);
+    assert.equal(exported.code, 0, exported.stderr);
+    assert.match(exported.stderr, /exported \d+ event\(s\)/);
+
+    const lines = (await readFile(snapshotPath, 'utf8')).trim().split('\n').filter(Boolean);
+    assert.ok(lines.length > 0);
+    const events = lines.map((l) => JSON.parse(l));
+    assert.ok(events.every((e) => e.contractId === SAC));
+
+    // Round-trip import.
+    const imported = await cli(['store', 'import', '--db', targetPath, snapshotPath]);
+    assert.equal(imported.code, 0, imported.stderr);
+    const m = imported.stderr.match(/imported (\d+) new event\(s\)/);
+    assert.ok(m);
+    assert.equal(Number(m[1]), events.length);
+
+    // Idempotent: importing again skips duplicates.
+    const imported2 = await cli(['store', 'import', '--db', targetPath, snapshotPath]);
+    assert.equal(imported2.code, 0, imported2.stderr);
+    assert.match(imported2.stderr, /imported 0 new event\(s\)/);
+
+    // Malformed line reports line number.
+    const badPath = join(dir, 'bad.ndjson');
+    await (await import('node:fs/promises')).writeFile(badPath, lines[0] + '\n{not json\n', 'utf8');
+    const bad = await cli(['store', 'import', '--db', join(dir, 'bad.db'), badPath]);
+    assert.notEqual(bad.code, 0);
+    assert.match(bad.stderr, /invalid NDJSON/);
+    assert.match(bad.stderr, /:2:/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('export -c writes only that contract, and the subset re-imports (#155)', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'lens-cli-snap-'));
   const dbPath = join(dir, 'source.db');

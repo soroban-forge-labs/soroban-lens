@@ -57,6 +57,17 @@ test('histogram buckets are cumulative with an infinite bucket equal to count', 
   assert.ok(text.endsWith('\n'));
 });
 
+test('queue depth gauge renders with HELP/TYPE and reflects poller updates', () => {
+  const metrics = new IngestMetrics();
+  assert.match(metrics.render(), /# HELP lens_queue_depth .*\n/);
+  assert.match(metrics.render(), /# TYPE lens_queue_depth gauge\n/);
+  assert.match(metrics.render(), /lens_queue_depth 0\n/);
+  metrics.queueDepth(7);
+  assert.match(metrics.render(), /lens_queue_depth 7\n/);
+  metrics.queueDepth(0);
+  assert.match(metrics.render(), /lens_queue_depth 0\n/);
+});
+
 test('error labels classify failures without exposing provider messages', () => {
   const metrics = new IngestMetrics();
   for (const error of [

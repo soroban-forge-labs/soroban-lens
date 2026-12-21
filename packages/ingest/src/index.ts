@@ -16,8 +16,21 @@ export type {
   ChunkState,
 } from './types.js';
 
-export { LensRpcClient, buildFilters, compareRawEvents, MAX_PAGE_SIZE, MAX_CONTRACT_IDS_PER_FILTER } from './rpc-client.js';
-export type { RpcClientOptions, GetEventsArgs, GetEventsChunkedArgs, ChunkedEventBatch } from './rpc-client.js';
+export {
+  LensRpcClient,
+  buildFilters,
+  compareRawEvents,
+  MAX_PAGE_SIZE,
+  MAX_CONTRACT_IDS_PER_FILTER,
+  DEFAULT_RPC_REQUEST_TIMEOUT_MS,
+} from './rpc-client.js';
+export type {
+  RpcClientOptions,
+  RpcTransportOptions,
+  GetEventsArgs,
+  GetEventsChunkedArgs,
+  ChunkedEventBatch,
+} from './rpc-client.js';
 
 export {
   EventPoller,
@@ -28,8 +41,9 @@ export {
   APPROX_LEDGER_SECONDS,
   DEFAULT_POLL_INTERVAL_MS,
   DEFAULT_MAX_POLL_INTERVAL_MS,
+  DEFAULT_SUMMARY_INTERVAL_MS,
 } from './poller.js';
-export type { PollerDeps, PollerProgress } from './poller.js';
+export type { PollerDeps, PollerProgress, SummaryLogEntry } from './poller.js';
 
 export {
   measureClockSkew,
@@ -102,3 +116,14 @@ export { encodeTopicSegment, parseTopicFilters, TopicFlagError, TOPIC_PREFIXES, 
 export { RecordedRpcClient } from './recorded-client.js';
 export { RpcRecorder } from './recorder.js';
 export type { RecordingFixture, RecordedExchange, RecorderOptions } from './recorder.js';
+
+export {
+  parseShard,
+  assignShard,
+  filterStreamsForShard,
+  streamHash,
+  InvalidShardError,
+} from './shard.js';
+export type { Shard } from './shard.js';
+export { diffContracts, describeContractDiff, reloadContracts } from './contract-reload.js';
+export type { ContractDiff, ContractReloadResult, ContractStream } from './contract-reload.js';
