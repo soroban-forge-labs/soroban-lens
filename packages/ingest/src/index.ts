@@ -84,3 +84,10 @@ export { encodeTopicSegment, parseTopicFilters, TopicFlagError, TOPIC_PREFIXES, 
 export { RecordedRpcClient } from './recorded-client.js';
 export { RpcRecorder } from './recorder.js';
 export type { RecordingFixture, RecordedExchange, RecorderOptions } from './recorder.js';
+export { TokenBucket, parseMaxRequestsPerSecond } from './rate-limit.js';
+export type { RateLimiter, TokenBucketOptions } from './rate-limit.js';
+export { logRpcPages } from './request-log.js';
+export { endpointLabel } from './rpc-client.js';
+export { parseLogLevel } from './request-log.js';
+export type { LogLevel } from './request-log.js';
+export { MAX_CONTRACT_LABELS } from './metrics.js';

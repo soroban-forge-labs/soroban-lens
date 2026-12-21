@@ -3,6 +3,7 @@ import type { EventBatch, EventFilter, EventType, RawEvent, RetentionState } fro
 import { withRetry, type RetryOptions } from './retry.js';
 import type { IngestMetrics } from './metrics.js';
 import { measureClockSkew, type ClockSkew } from './clock-skew.js';
+import { TokenBucket, type RateLimiter } from './rate-limit.js';
 
 export interface RpcClientOptions {
   rpcUrl: string;
@@ -13,6 +14,14 @@ export interface RpcClientOptions {
   headers?: Record<string, string>;
   retry?: RetryOptions;
   metrics?: IngestMetrics;
+  /**
+   * Cap on requests per second to this endpoint, shared by every stream that
+   * polls through this client (#348). Retries count too: they are requests
+   * the provider sees. Requests over the limit wait; none fail because of it.
+   */
+  maxRequestsPerSecond?: number;
+  /** A limiter to share instead of building one from `maxRequestsPerSecond`. */
+  rateLimiter?: RateLimiter;
 }
 
 export interface GetEventsArgs {
@@ -58,9 +67,17 @@ export class LensRpcClient {
   readonly #retry: RetryOptions;
   readonly #metrics: IngestMetrics | undefined;
   readonly #server: rpc.Server;
+  readonly #limiter: RateLimiter | undefined;
+  /** Host only: the `endpoint` label on /metrics must not carry API keys (#350). */
+  readonly #endpoint: string;
 
   constructor(options: RpcClientOptions) {
     this.rpcUrl = options.rpcUrl;
+    this.#endpoint = endpointLabel(options.rpcUrl);
+    this.#limiter = options.rateLimiter
+      ?? (options.maxRequestsPerSecond !== undefined
+        ? new TokenBucket({ ratePerSecond: options.maxRequestsPerSecond })
+        : undefined);
     this.#server = new rpc.Server(options.rpcUrl, {
       allowHttp: options.allowHttp ?? options.rpcUrl.startsWith('http://'),
       timeout: (options.timeoutSeconds ?? 30) * 1000,
@@ -74,6 +91,8 @@ export class LensRpcClient {
     method: 'getHealth' | 'getLatestLedger' | 'getEvents' | 'getNetwork',
     call: () => Promise<T>,
   ): Promise<T> {
+    // Waiting for the rate limit is not part of the request's duration.
+    if (this.#limiter) this.#metrics?.rpcRateLimitWait((await this.#limiter.take()) / 1000);
     const start = performance.now();
     try {
       return await call();
@@ -81,7 +100,7 @@ export class LensRpcClient {
       this.#metrics?.rpcError(method, error);
       throw error;
     } finally {
-      this.#metrics?.rpcDuration(method, (performance.now() - start) / 1000);
+      this.#metrics?.rpcDuration(method, (performance.now() - start) / 1000, this.#endpoint);
     }
   }
 
@@ -253,6 +272,19 @@ export function compareRawEvents(a: RawEvent, b: RawEvent): number {
   if (a.transactionIndex !== b.transactionIndex) return a.transactionIndex - b.transactionIndex;
   if (a.operationIndex !== b.operationIndex) return a.operationIndex - b.operationIndex;
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+/**
+ * The `endpoint` label for an RPC URL (#350): its host and port only. Paid
+ * providers put API keys in the path or query string, and those must never
+ * reach /metrics.
+ */
+export function endpointLabel(rpcUrl: string): string {
+  try {
+    return new URL(rpcUrl).host || 'unknown';
+  } catch {
+    return 'unknown';
+  }
 }
 
 /** Normalise an SDK raw event into our `RawEvent` contract. */

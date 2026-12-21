@@ -5,6 +5,8 @@ export const MAX_CONTRACT_LABELS = 50;
 const OTHER_CONTRACT = 'other';
 type RpcMethod = 'getHealth' | 'getLatestLedger' | 'getEvents' | 'getNetwork';
 type Histogram = { count: number; sum: number; buckets: number[] };
+/** Label value for an endpoint nobody named, e.g. a client built without a URL. */
+const UNKNOWN_ENDPOINT = 'unknown';
 
 /** Process-local metrics; event counts include at-least-once replay. */
 export class IngestMetrics {
@@ -16,7 +18,11 @@ export class IngestMetrics {
   #ready = false;
   #lastPageFetchedAt: number | undefined;
   #rpcAvailable = true;
-  #durations = new Map<RpcMethod, Histogram>();
+  /** Keyed by the rendered `method="…",endpoint="…"` label pair (#350). */
+  #durations = new Map<string, Histogram>();
+  #deduplicated = new Map<string, number>();
+  #rateLimitWaits = 0;
+  #rateLimitWaitSeconds = 0;
   #errors = new Map<string, number>();
   #activeProvider = 0;
   #providers = new Set<number>([0]);
@@ -40,8 +46,13 @@ export class IngestMetrics {
     this.#errors.set(key, (this.#errors.get(key) ?? 0) + 1);
   }
 
-  rpcDuration(method: RpcMethod, seconds: number): void {
-    const h = this.#durations.get(method) ?? {
+  /**
+   * One RPC attempt's duration (#350). `endpoint` is the provider's host, never
+   * its full URL: paths and query strings often carry API keys.
+   */
+  rpcDuration(method: RpcMethod, seconds: number, endpoint: string = UNKNOWN_ENDPOINT): void {
+    const key = `method="${method}",endpoint="${escapeLabel(endpoint)}"`;
+    const h = this.#durations.get(key) ?? {
       count: 0, sum: 0, buckets: BUCKETS.map(() => 0),
     };
     h.count++;
@@ -49,16 +60,29 @@ export class IngestMetrics {
     BUCKETS.forEach((bound, i) => {
       if (seconds <= bound) h.buckets[i] = (h.buckets[i] ?? 0) + 1;
     });
-    this.#durations.set(method, h);
+    this.#durations.set(key, h);
+  }
+
+  /**
+   * A request that waited for the shared RPC rate limit (#348). Requests that
+   * got a token at once are not counted, so the counter shows throttling only.
+   */
+  rpcRateLimitWait(seconds: number): void {
+    if (seconds <= 0) return;
+    this.#rateLimitWaits++;
+    this.#rateLimitWaitSeconds += seconds;
+  }
+
+  /** Events the poller dropped as duplicates (#351), with the same label cap as ingestion. */
+  eventsDeduplicated(count: number, contractId: string = OTHER_CONTRACT): void {
+    if (count <= 0) return;
+    const label = boundedContractLabel(this.#deduplicated, contractId);
+    this.#deduplicated.set(label, (this.#deduplicated.get(label) ?? 0) + count);
   }
 
   /** Counts events per contract; contracts past MAX_CONTRACT_LABELS share `other`. */
   eventsIngested(count: number, contractId: string = OTHER_CONTRACT): void {
-    let label = contractId;
-    if (!this.#events.has(label) && label !== OTHER_CONTRACT
-      && this.#events.size - Number(this.#events.has(OTHER_CONTRACT)) >= MAX_CONTRACT_LABELS) {
-      label = OTHER_CONTRACT;
-    }
+    const label = boundedContractLabel(this.#events, contractId);
     this.#events.set(label, (this.#events.get(label) ?? 0) + count);
   }
   cursorRestarted(): void { this.#restarts++; }
@@ -85,6 +109,10 @@ export class IngestMetrics {
       '# TYPE lens_events_ingested_total counter',
       ...[...this.#events].sort(([a], [b]) => a.localeCompare(b))
         .map(([contract, count]) => `lens_events_ingested_total{contract="${contract}"} ${count}`),
+      '# HELP lens_events_deduplicated_total Events dropped as duplicates within a page or across pages.',
+      '# TYPE lens_events_deduplicated_total counter',
+      ...[...this.#deduplicated].sort(([a], [b]) => a.localeCompare(b))
+        .map(([contract, count]) => `lens_events_deduplicated_total{contract="${contract}"} ${count}`),
       '# HELP lens_cursor_restarts_total Cursor restarts after retention gaps.',
       '# TYPE lens_cursor_restarts_total counter',
       `lens_cursor_restarts_total ${this.#restarts}`,
@@ -106,13 +134,19 @@ export class IngestMetrics {
         .map(([labels, count]) => `lens_rpc_errors_total{${labels}} ${count}`),
       '# HELP lens_rpc_request_duration_seconds RPC attempt duration excluding retry waits.',
       '# TYPE lens_rpc_request_duration_seconds histogram',
-      ...[...this.#durations].sort(([a], [b]) => a.localeCompare(b)).flatMap(([method, h]) => [
+      ...[...this.#durations].sort(([a], [b]) => a.localeCompare(b)).flatMap(([labels, h]) => [
         ...BUCKETS.map((bound, i) =>
-          `lens_rpc_request_duration_seconds_bucket{method="${method}",le="${bound}"} ${h.buckets[i]}`),
-        `lens_rpc_request_duration_seconds_bucket{method="${method}",le="+Inf"} ${h.count}`,
-        `lens_rpc_request_duration_seconds_sum{method="${method}"} ${h.sum}`,
-        `lens_rpc_request_duration_seconds_count{method="${method}"} ${h.count}`,
+          `lens_rpc_request_duration_seconds_bucket{${labels},le="${bound}"} ${h.buckets[i]}`),
+        `lens_rpc_request_duration_seconds_bucket{${labels},le="+Inf"} ${h.count}`,
+        `lens_rpc_request_duration_seconds_sum{${labels}} ${h.sum}`,
+        `lens_rpc_request_duration_seconds_count{${labels}} ${h.count}`,
       ]),
+      '# HELP lens_rpc_rate_limit_waits_total RPC requests that waited for the shared requests-per-second limit.',
+      '# TYPE lens_rpc_rate_limit_waits_total counter',
+      `lens_rpc_rate_limit_waits_total ${this.#rateLimitWaits}`,
+      '# HELP lens_rpc_rate_limit_wait_seconds_total Time RPC requests spent waiting for the shared requests-per-second limit.',
+      '# TYPE lens_rpc_rate_limit_wait_seconds_total counter',
+      `lens_rpc_rate_limit_wait_seconds_total ${this.#rateLimitWaitSeconds}`,
       '# HELP lens_rpc_active_provider 1 for the RPC provider index currently serving requests.',
       '# TYPE lens_rpc_active_provider gauge',
       ...[...this.#providers].sort((a, b) => a - b)
@@ -127,4 +161,16 @@ export class IngestMetrics {
       '',
     ].join('\n');
   }
+}
+
+/** A contract's label, folding contracts past MAX_CONTRACT_LABELS into `other`. */
+function boundedContractLabel(counts: Map<string, number>, contractId: string): string {
+  if (counts.has(contractId) || contractId === OTHER_CONTRACT) return contractId;
+  const distinct = counts.size - Number(counts.has(OTHER_CONTRACT));
+  return distinct >= MAX_CONTRACT_LABELS ? OTHER_CONTRACT : contractId;
+}
+
+/** Prometheus label values escape backslash, double quote and newline. */
+function escapeLabel(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
 }

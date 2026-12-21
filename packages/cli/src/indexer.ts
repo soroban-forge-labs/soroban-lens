@@ -11,6 +11,7 @@ import { SqliteEventStore, MAX_QUERY_LIMIT } from '@soroban-lens/store';
 import type { EventStore } from '@soroban-lens/store';
 import type { LensConfig } from './config.js';
 import { SpecFetcher, rpcSpecSource } from './specs.js';
+import { parseLogLevel, parseMaxRequestsPerSecond } from '@soroban-lens/ingest';
 
 /**
  * Adapts the `EventStore` to Module 1's `CursorStore` interface, so resume
@@ -194,11 +195,16 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
   const log = options.log ?? (() => {});
   const metricsPort = parseMetricsPort(process.env.LENS_METRICS_PORT);
   const metrics = new IngestMetrics();
+  // One cap on RPC requests per second for every contract stream (#348).
+  const maxRequestsPerSecond = parseMaxRequestsPerSecond(process.env.LENS_RPC_MAX_RPS);
+  // `LENS_LOG_LEVEL=debug` adds one line per getEvents page (#349).
+  const debug = parseLogLevel(process.env.LENS_LOG_LEVEL) === 'debug' ? (m: string) => log(`debug ${m}`) : undefined;
 
   const store = new SqliteEventStore({ path: config.dbPath, typedFieldIndex: config.typedFieldIndex });
   const client = new FailoverRpcClient({
     metrics,
     rpcUrls: config.rpcUrls,
+    ...(maxRequestsPerSecond !== undefined ? { maxRequestsPerSecond } : {}),
     ...(Object.keys(config.rpcHeaders).length > 0 ? { headers: config.rpcHeaders } : {}),
     retry: {
       ...config.retry,
@@ -232,6 +238,7 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
       metrics,
       cursors: new StoreBackedCursors(store),
       reorgStore: new StoreBackedReorgs(store, config.contractIds),
+      ...(debug ? { debug } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
       log,
       // Written on every completed poll, even when the page yielded no events,

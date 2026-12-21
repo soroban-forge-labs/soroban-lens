@@ -631,8 +631,9 @@ test('a replayed batch emits each event exactly once', async () => {
     { events: first, cursor: 'cur-1' },
     { events: [...first, rawEvent(4695319, 2)], cursor: 'cur-2' },
   ]);
+  const metrics = new IngestMetrics();
   const poller = new EventPoller({ contractIds: [SAC], startLedger: 4695000, pageSize: 200 }, {
-    client, cursors: new MemoryCursorStore(), sleep: async () => {},
+    client, metrics, cursors: new MemoryCursorStore(), sleep: async () => {},
   });
 
   const batches = await take(poller.stream(), 2);
@@ -640,17 +641,21 @@ test('a replayed batch emits each event exactly once', async () => {
   assert.equal(new Set(ids).size, ids.length, `duplicate ids emitted: ${ids.join(', ')}`);
   assert.equal(ids.length, 3);
   assert.equal(batches[1].events.length, 1);
+  // The two replayed events were counted as dropped (#351).
+  assert.ok(metrics.render().includes('lens_events_deduplicated_total{contract="CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"} 2\n'));
 });
 
 test('duplicates within a single page are dropped too', async () => {
   const dupe = rawEvent(4695317, 0);
   const client = fakeClient([{ events: [dupe, dupe, rawEvent(4695318, 1)], cursor: 'cur-1' }]);
+  const metrics = new IngestMetrics();
   const poller = new EventPoller({ contractIds: [SAC], startLedger: 4695000 }, {
-    client, cursors: new MemoryCursorStore(), sleep: async () => {},
+    client, metrics, cursors: new MemoryCursorStore(), sleep: async () => {},
   });
 
   const [batch] = await take(poller.stream(), 1);
   assert.equal(batch.events.length, 2);
+  assert.ok(metrics.render().includes('lens_events_deduplicated_total{contract="CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"} 1\n'));
 });
 
 test('a page that is entirely duplicates is not yielded but still advances', async () => {
@@ -660,13 +665,16 @@ test('a page that is entirely duplicates is not yielded but still advances', asy
     { events: first, cursor: 'cur-2' },
     { events: [rawEvent(4695320, 3)], cursor: 'cur-3' },
   ]);
+  const metrics = new IngestMetrics();
   const poller = new EventPoller({ contractIds: [SAC], startLedger: 4695000 }, {
-    client, cursors: new MemoryCursorStore(), sleep: async () => {},
+    client, metrics, cursors: new MemoryCursorStore(), sleep: async () => {},
   });
 
   const batches = await take(poller.stream(), 2);
   assert.deepEqual(batches.map((b) => b.events.length), [1, 1]);
   assert.equal(batches[1].events[0].ledger, 4695320);
+  // A page of nothing but repeats still counts what it dropped.
+  assert.ok(metrics.render().includes('lens_events_deduplicated_total{contract="CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"} 1\n'));
 });
 
 test('caughtUp still reflects what the RPC returned, not what survived dedup', async () => {

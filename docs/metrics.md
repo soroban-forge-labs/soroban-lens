@@ -23,7 +23,10 @@ An invalid port or occupied bind address fails startup.
 | `lens_latest_ledger` | Latest ledger reported by that page |
 | `lens_rpc_stalled` | 1 when the RPC-reported tip has not advanced for the configured threshold; resets to 0 when it advances |
 | `lens_metrics_ready` | 1 after the first acknowledged page; 0 before that |
-| `lens_rpc_request_duration_seconds` | Histogram per `method`, covering every successful or failed attempt, excluding retry waits |
+| `lens_events_deduplicated_total{contract}` | Events the poller dropped as duplicates, within one page or across page boundaries, per contract (same 50-contract label cap as `lens_events_ingested_total`). A sudden rise usually means a cursor that stopped advancing and pages being read twice |
+| `lens_rpc_request_duration_seconds` | Histogram per `method` and `endpoint`, covering every successful or failed attempt, excluding retry and rate-limit waits. `endpoint` is the provider's host and port only, never its path or query string, which often carry API keys. Buckets: 0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10 and 30 seconds |
+| `lens_rpc_rate_limit_waits_total` | Requests that had to wait for the `LENS_RPC_MAX_RPS` / `--max-rps` limit |
+| `lens_rpc_rate_limit_wait_seconds_total` | Total time requests spent waiting for that limit. Its rate is the average number of requests queued; a steady value near the number of streams means the cap, not the node, sets the pace |
 | `lens_rpc_errors_total` | Failed attempts by `method` and `kind`: `rate_limit` (429), `http_4xx` (other client errors: a 401/403 is usually a wrong provider key), `http_5xx` (provider outage), `timeout`, `json_rpc`, or `transport` |
 | `lens_rpc_active_provider{index}` | 1 for the provider currently serving requests, 0 for the others; `index` is the provider's position in the pool, never its URL |
 | `lens_rpc_failovers_total` | Number of times the pool switched away from the active provider after an error |
