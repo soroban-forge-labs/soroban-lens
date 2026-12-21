@@ -79,6 +79,7 @@ Optional features (both off by default):
   LENS_GRAPHQL=1                 Serve GraphQL at /graphql.
   LENS_GRAPHQL_MAX_DEPTH=<n>     Deepest query allowed (default 8).
   LENS_GRAPHQL_MAX_COMPLEXITY=<n> Highest estimated query cost (default 5000).
+  LENS_GRAPHQL_MAX_QUERY_LENGTH=<n> Longest query document, in characters (default 10000).
   LENS_WEBHOOKS=1                Serve webhook subscriptions at /webhooks.
   LENS_WEBHOOKS_TOKEN=<secret>   Require this bearer token on /webhooks (recommended).
   LENS_WEBHOOKS_ALLOW_PRIVATE=1  Allow loopback/private targets. Development only.
@@ -230,6 +231,7 @@ function envInt(name: string): number | undefined {
 }
 const graphqlMaxDepth = envInt('LENS_GRAPHQL_MAX_DEPTH');
 const graphqlMaxComplexity = envInt('LENS_GRAPHQL_MAX_COMPLEXITY');
+const graphqlMaxQueryLength = envInt('LENS_GRAPHQL_MAX_QUERY_LENGTH');
 const webhookToken = process.env.LENS_WEBHOOKS_TOKEN;
 
 const maxBodyRaw = process.env.LENS_MAX_BODY_BYTES;
@@ -294,6 +296,7 @@ const server = createApiServer({
     enabled: process.env.LENS_GRAPHQL === '1',
     ...(graphqlMaxDepth !== undefined ? { maxDepth: graphqlMaxDepth } : {}),
     ...(graphqlMaxComplexity !== undefined ? { maxComplexity: graphqlMaxComplexity } : {}),
+    ...(graphqlMaxQueryLength !== undefined ? { maxQueryLength: graphqlMaxQueryLength } : {}),
   },
   webhooks: {
     enabled: process.env.LENS_WEBHOOKS === '1',

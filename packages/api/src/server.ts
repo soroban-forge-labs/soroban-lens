@@ -45,7 +45,7 @@ import {
   selectFields,
   MAX_BATCH_QUERIES,
 } from './params.js';
-import { executeGraphQL, type GraphQLOptions } from './graphql.js';
+import { executeGraphQL, prepareSubscription, type GraphQLOptions, type GraphQLRequest } from './graphql.js';
 import { WebhookManager, type WebhookOptions } from './webhooks.js';
 import { ApiKeyAuthenticator, type ApiKeyAuthenticatorOptions } from './auth.js';
 import { TokenBucketLimiter, clientKey, type RateLimitOptions } from './rate-limit.js';
@@ -813,7 +813,8 @@ const routes: Route[] = [
     // URL, POST in a JSON body, per the GraphQL-over-HTTP convention.
     method: 'GET',
     pattern: /^\/graphql$/,
-    handler: async ({ query, store, options }) => {
+    handler: async (ctx) => {
+      const { query, store, options } = ctx;
       requireGraphQL(options);
       const variables = query.get('variables');
       let parsed: unknown;
@@ -824,33 +825,34 @@ const routes: Route[] = [
           throw ApiError.badRequest('"variables" must be a JSON object.', 'variables');
         }
       }
-      const result = await executeGraphQL(
-        { query: query.get('query') ?? '', variables: parsed, operationName: query.get('operationName') ?? undefined },
-        store,
-        options.graphql,
-      );
+      const request: GraphQLRequest = {
+        query: query.get('query') ?? '',
+        variables: parsed,
+        operationName: query.get('operationName') ?? undefined,
+      };
+      if (wantsEventStream(ctx.accept)) return graphqlOverSse(request, ctx);
+      const result = await executeGraphQL(request, store, options.graphql);
       return { status: result.status, body: result.body };
     },
   },
   {
     method: 'POST',
     pattern: /^\/graphql$/,
-    handler: async ({ store, options, readJson }) => {
+    handler: async (ctx) => {
+      const { store, options, readJson } = ctx;
       requireGraphQL(options);
       const body = await readJson();
       if (typeof body !== 'object' || body === null || Array.isArray(body)) {
         throw ApiError.badRequest('The request body must be a JSON object with a "query" string.');
       }
       const { query, variables, operationName } = body as Record<string, unknown>;
-      const result = await executeGraphQL(
-        {
-          query: typeof query === 'string' ? query : '',
-          variables,
-          operationName: typeof operationName === 'string' ? operationName : undefined,
-        },
-        store,
-        options.graphql,
-      );
+      const request: GraphQLRequest = {
+        query: typeof query === 'string' ? query : '',
+        variables,
+        operationName: typeof operationName === 'string' ? operationName : undefined,
+      };
+      if (wantsEventStream(ctx.accept)) return graphqlOverSse(request, ctx);
+      const result = await executeGraphQL(request, store, options.graphql);
       return { status: result.status, body: result.body };
     },
   },
@@ -973,6 +975,58 @@ const routes: Route[] = [
 function withLabel<T extends { contractId: string }>(summary: T, labels: Record<string, string> | undefined): T & { label?: string } {
   const label = labels && Object.hasOwn(labels, summary.contractId) ? labels[summary.contractId] : undefined;
   return label !== undefined ? { ...summary, label } : summary;
+}
+
+/** True when the client asked for Server-Sent Events (`Accept: text/event-stream`). */
+function wantsEventStream(accept: string | string[] | undefined): boolean {
+  const value = Array.isArray(accept) ? accept.join(',') : (accept ?? '');
+  return /(^|,)\s*text\/event-stream\s*(;|,|$)/i.test(value);
+}
+
+const SSE_COMPLETE = 'event: complete\ndata: \n\n';
+
+/**
+ * GraphQL over Server-Sent Events (#443), following the "distinct connections"
+ * mode of the GraphQL-over-SSE protocol that `graphql-sse` clients speak: one
+ * request per operation, each result an `event: next` message, and an
+ * `event: complete` when the operation ends.
+ *
+ * A subscription is attached to the same `EventStreamHub` that serves
+ * `GET /events/stream`, so it shares that route's single poller, its
+ * backpressure handling, its `maxStreams` cap and its `Last-Event-ID` resume.
+ * A query sent this way answers with one `next` and a `complete`. A document
+ * that fails validation or the depth/cost limits is answered as plain JSON
+ * with status 400 before any stream opens.
+ */
+async function graphqlOverSse(
+  request: GraphQLRequest,
+  ctx: Parameters<Handler>[0],
+): Promise<HandlerResult> {
+  const { req, res, store, options, streams, query } = ctx;
+  const prepared = prepareSubscription(request, store, options.graphql);
+  if (prepared.kind === 'error') return { status: prepared.result.status, body: prepared.result.body };
+
+  if (prepared.kind === 'query') {
+    const result = await executeGraphQL(request, store, options.graphql);
+    if (result.status !== 200) return { status: result.status, body: result.body };
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache',
+      'X-Accel-Buffering': 'no',
+    });
+    if (req.method !== 'HEAD') res.write(`event: next\ndata: ${JSON.stringify(result.body)}\n\n${SSE_COMPLETE}`);
+    res.end();
+    return { body: null, handled: true };
+  }
+
+  const { subscription } = prepared;
+  await streams.subscribe(req, res, subscription.query, lastEventId(req, query), {
+    // `id:` lets an EventSource that reconnects resume with Last-Event-ID.
+    frame: async (event) =>
+      `event: next\nid: ${event.id}\ndata: ${JSON.stringify(await subscription.render(event))}\n\n`,
+    closing: SSE_COMPLETE,
+  });
+  return { body: null, handled: true };
 }
 
 /**

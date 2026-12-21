@@ -18,9 +18,27 @@ export interface EventStreamOptions {
   maxReplayEvents?: number;
 }
 
+/**
+ * Turns one event into the SSE frame written for it. The plain stream writes
+ * `id:` + `data: <event JSON>`; a GraphQL subscription writes a `next` frame
+ * carrying the selected fields instead (#443).
+ */
+export type StreamFrameFormatter = (event: LensEvent) => string | Promise<string>;
+
+/** How a subscriber's frames are written: the default JSON events, or a custom format. */
+export interface SubscribeFormat {
+  frame: StreamFrameFormatter;
+  /** Written once when the server ends the stream (shutdown), e.g. a GraphQL `complete`. */
+  closing?: string;
+}
+
+/** The default frame: the event id, so `Last-Event-ID` resumes, and the event JSON. */
+const jsonFrame: StreamFrameFormatter = (event) => `id: ${event.id}\ndata: ${JSON.stringify(event)}\n\n`;
+
 interface Subscriber {
   res: ServerResponse;
   query: EventQuery;
+  format: SubscribeFormat;
   /** The last event id this stream has passed, or ''. Everything after it is still owed. */
   lastId: string;
   draining: boolean;
@@ -79,6 +97,7 @@ export class EventStreamHub {
     res: ServerResponse,
     query: EventQuery,
     after: string | undefined,
+    format: SubscribeFormat = { frame: jsonFrame },
   ): Promise<void> {
     if (this.#subscribers.size >= this.#maxStreams) {
       throw ApiError.unavailable(`At most ${this.#maxStreams} event streams may be open at once.`, 5);
@@ -119,7 +138,7 @@ export class EventStreamHub {
       lastId = after;
     }
 
-    const subscriber: Subscriber = { res, query, lastId, draining: false };
+    const subscriber: Subscriber = { res, query, format, lastId, draining: false };
     this.#subscribers.add(subscriber);
     this.#start();
     res.on('close', () => {
@@ -134,7 +153,10 @@ export class EventStreamHub {
 
   /** End every open stream. Called on shutdown, as an open stream would otherwise hold `server.close()` forever. */
   closeAll(): void {
-    for (const { res } of this.#subscribers) res.end();
+    for (const { res, format } of this.#subscribers) {
+      if (format.closing && !res.writableEnded) res.write(format.closing);
+      res.end();
+    }
     this.#subscribers.clear();
     this.#stop();
   }
@@ -223,7 +245,7 @@ export class EventStreamHub {
 
         const annotated = await this.#annotate(page.events);
         for (const [i, event] of annotated.entries()) {
-          res.write(`id: ${event.id}\ndata: ${JSON.stringify(event)}\n\n`);
+          res.write(await subscriber.format.frame(event));
           subscriber.lastId = page.events[i]?.id ?? event.id;
         }
 
