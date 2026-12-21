@@ -3,6 +3,7 @@ import { rpc } from '@stellar/stellar-sdk';
 import { Agent, ProxyAgent, fetch as undiciFetch, type Dispatcher } from 'undici';
 import type { EventBatch, EventFilter, EventType, RawEvent, RetentionState } from './types.js';
 import { withRetry, type RetryOptions } from './retry.js';
+import { describeOrderViolations, findOrderViolations, rpcHost } from './page-order.js';
 import type { IngestMetrics } from './metrics.js';
 import { measureClockSkew, type ClockSkew } from './clock-skew.js';
 import { TokenBucket, type RateLimiter } from './rate-limit.js';
@@ -16,6 +17,12 @@ export interface RpcClientOptions {
   allowHttp?: boolean;
   /** Per-request timeout in seconds, passed through to the SDK. 0 disables. */
   timeoutSeconds?: number;
+  /**
+   * Called when a `getEvents` page's ledgers or close times go backwards
+   * (#354). The page is still returned: the warning and the
+   * `lens_ledger_order_violations_total` counter are how it is noticed.
+   */
+  onWarning?: (message: string) => void;
   /**
    * Per-request timeout in milliseconds, enforced with an `AbortSignal` and
    * counted as a retryable error. Defaults to `DEFAULT_REQUEST_TIMEOUT_MS`
@@ -149,6 +156,7 @@ export interface RpcReadClient {
 export class LensRpcClient {
   readonly rpcUrl: string;
   readonly #retry: RetryOptions;
+  readonly #warn: (message: string) => void;
   readonly #metrics: IngestMetrics | undefined;
   readonly #limiter: RateLimiter | undefined;
   /** Host only: the `endpoint` label on /metrics must not carry API keys (#350). */
@@ -176,6 +184,7 @@ export class LensRpcClient {
     });
     this.#retry = options.retry ?? {};
     this.#metrics = options.metrics;
+    this.#warn = options.onWarning ?? (() => {});
   }
 
   /**
@@ -330,12 +339,25 @@ export class LensRpcClient {
       this.#retry,
     );
 
+    const events = raw.events.map(toRawEvent);
+    this.#checkOrder(events);
     return {
-      events: raw.events.map(toRawEvent),
+      events,
       cursor: raw.cursor,
       latestLedger: raw.latestLedger,
       oldestLedger: raw.oldestLedger,
     };
+  }
+
+  /** Ledgers and close times must never go backwards within a page (#354). */
+  #checkOrder(events: RawEvent[]): void {
+    const violations = findOrderViolations(events);
+    if (violations.length === 0) return;
+    for (const kind of ['ledger', 'close_time'] as const) {
+      const count = violations.filter((v) => v.kind === kind).length;
+      if (count > 0) this.#metrics?.ledgerOrderViolation(kind, count);
+    }
+    this.#warn(describeOrderViolations(violations, rpcHost(this.rpcUrl)));
   }
 
   /**

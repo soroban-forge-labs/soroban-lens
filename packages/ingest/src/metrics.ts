@@ -28,6 +28,11 @@ export class IngestMetrics {
   #providers = new Set<number>([0]);
   #failovers = 0;
   #providerErrors = new Map<string, number>();
+  /** Latest ledger each pool provider reported at the last lag check (#353). */
+  #providerLatestLedger = new Map<number, number>();
+  #providerLagging = new Map<number, boolean>();
+  /** Pages whose ledgers or close times went backwards, by kind (#354). */
+  #ledgerOrderViolations = new Map<string, number>();
   #queueDepth = 0;
 
   /** Bounded fetch-to-write queue depth (#371). */
@@ -41,6 +46,15 @@ export class IngestMetrics {
   incFailover(_from: string, _to: string): void { this.#failovers++; }
   incProviderError(label: string): void {
     this.#providerErrors.set(label, (this.#providerErrors.get(label) ?? 0) + 1);
+  }
+  /** Lag check (#353): a provider's latest ledger, and whether it trails the best. */
+  setProviderLatestLedger(index: number, ledger: number, lagging: boolean): void {
+    this.#providerLatestLedger.set(index, ledger);
+    this.#providerLagging.set(index, lagging);
+  }
+  /** A page whose ledger sequence or close time went backwards (#354). */
+  ledgerOrderViolation(kind: 'ledger' | 'close_time', count = 1): void {
+    this.#ledgerOrderViolations.set(kind, (this.#ledgerOrderViolations.get(kind) ?? 0) + count);
   }
 
   rpcError(method: RpcMethod, error: unknown): void {
@@ -174,6 +188,18 @@ export class IngestMetrics {
       '# TYPE lens_rpc_provider_errors_total counter',
       ...[...this.#providerErrors].sort(([a], [b]) => a.localeCompare(b))
         .map(([index, count]) => `lens_rpc_provider_errors_total{index="${index}"} ${count}`),
+      '# HELP lens_rpc_provider_latest_ledger Latest ledger each RPC provider reported at the last lag check.',
+      '# TYPE lens_rpc_provider_latest_ledger gauge',
+      ...[...this.#providerLatestLedger].sort(([a], [b]) => a - b)
+        .map(([index, ledger]) => `lens_rpc_provider_latest_ledger{index="${index}"} ${ledger}`),
+      '# HELP lens_rpc_provider_lagging 1 while an RPC provider trails the best by more than the lag threshold.',
+      '# TYPE lens_rpc_provider_lagging gauge',
+      ...[...this.#providerLagging].sort(([a], [b]) => a - b)
+        .map(([index, lagging]) => `lens_rpc_provider_lagging{index="${index}"} ${Number(lagging)}`),
+      '# HELP lens_ledger_order_violations_total getEvents pages whose ledger sequence or close time went backwards.',
+      '# TYPE lens_ledger_order_violations_total counter',
+      ...(['close_time', 'ledger'] as const)
+        .map((kind) => `lens_ledger_order_violations_total{kind="${kind}"} ${this.#ledgerOrderViolations.get(kind) ?? 0}`),
       '# HELP lens_ingest_queue_depth Items waiting in the bounded fetch-to-write queue.',
       '# TYPE lens_ingest_queue_depth gauge',
       `lens_ingest_queue_depth ${this.#queueDepth}`,

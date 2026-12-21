@@ -6,6 +6,7 @@
  * (one JSON object per line), which pipes cleanly into jq or into Module 2.
  */
 import { parseArgs } from 'node:util';
+import { join } from 'node:path';
 import { LensRpcClient } from './rpc-client.js';
 import { parseMaxRequestsPerSecond } from './rate-limit.js';
 import { parseLogLevel } from './request-log.js';
@@ -16,6 +17,7 @@ import type { EventType } from './types.js';
 import { IngestMetrics } from './metrics.js';
 import { startMetricsServer, closeMetricsServer, parseMetricsPort } from './metrics-server.js';
 import { loadContractIdsFromFile, ContractFileParseError } from './contract-id.js';
+import { FileFactoryChildStore, MemoryFactoryChildStore, parseFactorySpecs, type FactoryConfig } from './factory.js';
 import {
   parseTopicFilters,
   parseEventType,
@@ -84,6 +86,8 @@ Usage:
 
 Options:
   -c, --contract <id>      Contract id to watch. Repeatable (max 5 per RPC filter).
+                           Optional with --topic: without one, matching events
+                           from every contract are read (busy on mainnet).
       --contracts-file <path>  Load contract ids from a file (one per line, # comments allowed).
                            Merged with any -c flags; duplicates silently dropped.
   -n, --network <name>     ${Object.keys(NETWORKS).join(' | ')}  (default: testnet)
@@ -99,6 +103,9 @@ Options:
       --stalled-threshold <ms> Warn if the RPC tip does not advance (default: 60000).
       --end-ledger <n>     Last ledger to read. Exits cleanly once passed.
       --type <kind>        contract | system (default: contract).
+      --factory <spec>     Follow contracts a factory deploys: <factory id>:<topic>:<field>,
+                           e.g. C…:sym:pair_created:pair. field is value, topic[N] or a
+                           map key. Repeatable. Children are kept in the cursor dir.
       --topic <seg>        Server-side topic filter segment: a base64 ScVal, or
                            '*' to match any value in that position. Repeatable,
                            positional, at most 4 — the RPC matches a prefix of
@@ -135,6 +142,7 @@ Environment:
   LENS_NETWORK, LENS_RPC_URL, LENS_CONTRACT_IDS (comma separated), LENS_DATA_DIR
   LENS_POLL_INTERVAL_MS, LENS_POLL_MAX_INTERVAL_MS
   LENS_RPC_HEADERS (comma separated 'Name: value' pairs)
+  LENS_FACTORIES (comma separated --factory specs)
   LENS_RPC_CA_FILE, LENS_RPC_REQUEST_TIMEOUT_MS, LENS_SUMMARY_INTERVAL_MS
   LENS_RETRY_ATTEMPTS, LENS_RETRY_BASE_DELAY_MS, LENS_RETRY_MAX_DELAY_MS
   LENS_STALLED_THRESHOLD_MS
@@ -167,6 +175,7 @@ async function main(argv: string[]): Promise<number> {
       type: { type: 'string' },
       topic: { type: 'string', multiple: true },
       topics: { type: 'string', multiple: true },
+      factory: { type: 'string', multiple: true },
       'rpc-header': { type: 'string', multiple: true },
       'rpc-ca-file': { type: 'string' },
       'rpc-request-timeout-ms': { type: 'string' },
@@ -300,12 +309,30 @@ async function main(argv: string[]): Promise<number> {
 
   let eventType: EventType;
   let topics: string[][] | undefined;
+  let factories: FactoryConfig[];
   try {
     eventType = parseEventType(values.type);
     topics = parseTopicFilters(values.topic, values.topics);
+    factories = values.factory && values.factory.length > 0
+      ? parseFactorySpecs(values.factory.join(','))
+      : parseFactorySpecs(process.env.LENS_FACTORIES);
   } catch (error) {
     process.stderr.write(`error: ${error instanceof Error ? error.message : String(error)}\n`);
     return 2;
+  }
+
+  // A topic filter alone may define the stream (#356): every contract's
+  // matching events. With neither, the stream would be the whole network.
+  if (contractIds.length === 0 && !topics) {
+    process.stderr.write('error: at least one --contract is required, or a --topic filter to read every contract\n');
+    process.stderr.write(`${USAGE}\n`);
+    return 2;
+  }
+  if (contractIds.length === 0 && network.name === 'mainnet') {
+    process.stderr.write(
+      '[ingest] warning: no --contract, so every mainnet contract matching the topic filter is read. ' +
+        'Common topics such as transfer produce a very large volume.\n',
+    );
   }
 
   let headers: Record<string, string>;
@@ -345,6 +372,8 @@ async function main(argv: string[]): Promise<number> {
   const metrics = new IngestMetrics();
   const client = new LensRpcClient({
     metrics,
+    // Ledgers or close times going backwards within a page (#354).
+    onWarning: (m) => process.stderr.write(`[ingest] warning: ${m}\n`),
     rpcUrl: network.rpcUrl,
     // One limit for every contract stream, not one per stream (#348).
     ...(maxRequestsPerSecond !== undefined ? { maxRequestsPerSecond } : {}),
@@ -460,6 +489,14 @@ async function main(argv: string[]): Promise<number> {
     {
       client,
       cursors,
+      ...(factories.length > 0
+        ? {
+            factories,
+            factoryChildren: values['no-resume']
+              ? new MemoryFactoryChildStore()
+              : new FileFactoryChildStore(join(dataDir, 'factory-children.json')),
+          }
+        : {}),
       metrics,
       signal: abortController.signal,
       log: (m) => process.stderr.write(`[ingest] ${m}\n`),
@@ -471,7 +508,9 @@ async function main(argv: string[]): Promise<number> {
   let emitted = 0;
 
   process.stderr.write(
-    `[ingest] ${network.name} ${network.rpcUrl} watching ${contractIds.length} contract(s)` +
+    `[ingest] ${network.name} ${network.rpcUrl} watching ` +
+      (contractIds.length > 0 ? `${contractIds.length} contract(s)` : 'every contract') +
+      (factories.length > 0 ? ` and ${factories.length} factory(ies)` : '') +
       ` type=${eventType}` +
       (topics ? ` topics=${topics.map((f) => f.join(',')).join(' | ')}` : '') +
       (endLedger !== undefined ? ` endLedger=${endLedger}` : '') +

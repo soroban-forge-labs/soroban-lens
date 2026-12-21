@@ -31,6 +31,9 @@ An invalid port or occupied bind address fails startup.
 | `lens_rpc_active_provider{index}` | 1 for the provider currently serving requests, 0 for the others; `index` is the provider's position in the pool, never its URL |
 | `lens_rpc_failovers_total` | Number of times the pool switched away from the active provider after an error |
 | `lens_rpc_provider_errors_total{index}` | Failed attempts per provider `index`, so a flaky backup is visible even when the primary recovers |
+| `lens_rpc_provider_latest_ledger{index}` | Latest ledger each provider reported at the last lag check. With several `LENS_RPC_URLS`, the pool compares them every 30 seconds |
+| `lens_rpc_provider_lagging{index}` | 1 while a provider trails the best by more than `LENS_RPC_MAX_LAG_LEDGERS` (default 10). A lagging provider is logged once, moved off if active, skipped by failover while a current one exists, and not switched back to until it catches up |
+| `lens_ledger_order_violations_total{kind}` | `getEvents` pages whose ledger sequence (`kind="ledger"`) or close time (`kind="close_time"`) went backwards. Each page is also logged. Any increase means the node is serving reordered or wrong data, and time-based queries over that range may be wrong |
 | `lens_cursor_restarts_total` | Successful cursor clears following a retention gap |
 | `lens_ingest_queue_depth` | Number of fetched pages waiting to be written to the store; the poller stops fetching and waits when the bounded queue is full, so a slow store applies backpressure instead of growing memory |
 

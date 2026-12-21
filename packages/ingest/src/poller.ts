@@ -6,6 +6,7 @@ import {
   type RpcReadClient,
 } from './rpc-client.js';
 import { assertContractIds } from './contract-id.js';
+import { MemoryFactoryChildStore, childFromEvent, type FactoryChild, type FactoryChildStore, type FactoryConfig } from './factory.js';
 import { MemoryCursorStore, type CursorState, type CursorStore } from './cursor.js';
 import { compareRetention, describeRetentionGap } from './retention.js';
 import { RetryExhaustedError, sleep as defaultSleep } from './retry.js';
@@ -202,6 +203,13 @@ export interface PollerDeps {
   client: RpcReadClient;
   cursors?: CursorStore;
   /**
+   * Factory contracts to follow (#355): an announcement from one starts a
+   * stream for the deployed contract from the announcing ledger.
+   */
+  factories?: FactoryConfig[];
+  /** Where followed children are remembered across restarts. Defaults to memory. */
+  factoryChildren?: FactoryChildStore;
+  /**
    * Base id for the stream's saved position. Every contract derives its own
    * key from this prefix (`<base>:<contractId>`), so adding or removing a
    * contract does not shift anyone else's position (#142).
@@ -341,6 +349,8 @@ export function contractCursorKey(baseKey: string, contractId: string): string {
 export class EventPoller {
   #client: RpcReadClient;
   readonly #cursors: CursorStore;
+  readonly #factories: FactoryConfig[];
+  readonly #factoryChildren: FactoryChildStore;
   readonly #key: string;
   readonly #sleep: (ms: number) => Promise<void>;
   readonly #now: () => number;
@@ -365,6 +375,8 @@ export class EventPoller {
     this.#options = options;
     this.#client = deps.debug ? logRpcPages(deps.client, deps.debug) : deps.client;
     this.#cursors = deps.cursors ?? new MemoryCursorStore();
+    this.#factories = deps.factories ?? [];
+    this.#factoryChildren = deps.factoryChildren ?? new MemoryFactoryChildStore();
     this.#explicitCursorKey = deps.cursorKey !== undefined;
     this.#key = deps.cursorKey ?? defaultCursorKey(deps.client.rpcUrl, options.contractIds, {
       eventType: options.eventType,
@@ -626,6 +638,46 @@ export class EventPoller {
       }
     }
 
+    // Factory children (#355). A child joins as one more per-contract stream,
+    // keyed and filtered like the configured ones, resuming from its own
+    // saved cursor or starting at the ledger its factory announced it in.
+    // An unfiltered stream already sees every contract, so it follows nothing.
+    const followed = new Set(streams.map((s) => s.contractId));
+    const follow = async (child: FactoryChild): Promise<boolean> => {
+      if (followed.has('*') || followed.has(child.contractId)) return false;
+      followed.add(child.contractId);
+      const key = this.#explicitCursorKey
+        ? contractCursorKey(this.#key, child.contractId)
+        : defaultCursorKey(this.#client.rpcUrl, [child.contractId], filterOpts);
+      const saved = await this.#cursors.load(key);
+      let start: number | undefined;
+      if (!saved) {
+        const { oldestLedger, latestLedger } = await this.#client.retention();
+        start = Math.min(Math.max(child.ledger, oldestLedger), latestLedger);
+      }
+      // Spread from a sibling so any per-stream state a stream carries is present.
+      streams.push({
+        ...streams[0]!,
+        contractId: child.contractId,
+        filter: buildFilters([child.contractId], this.#options.topics, eventType)[0]!,
+        key,
+        cursor: saved?.cursor,
+        startLedger: start,
+        done: false,
+      });
+      return true;
+    };
+    if (this.#factories.length > 0) {
+      for (const factory of this.#factories) {
+        if (!followed.has('*') && !followed.has(factory.contractId)) {
+          this.#log(`factory ${factory.contractId} is not among the indexed contracts, so its new contracts cannot be seen`);
+        }
+      }
+      for (const child of await this.#factoryChildren.list()) {
+        if (await follow(child)) this.#log(`following ${child.contractId}, deployed by factory ${child.factoryId} at ledger ${child.ledger}`);
+      }
+    }
+
     // At-least-once delivery means a crash mid-write replays the last batch.
     // Module 2 absorbs that with INSERT OR IGNORE, but every other consumer —
     // the NDJSON stdout path, for one — would emit the repeat. Drop repeats
@@ -806,6 +858,19 @@ export class EventPoller {
           };
           await queue.enqueue(batch);
           yield batch;
+        }
+      }
+
+      // Remember new factory children before the cursors move past their
+      // announcements (#355): a crash in between replays the announcement.
+      for (const event of this.#factories.length > 0 ? fresh : []) {
+        for (const factory of this.#factories) {
+          const contractId = childFromEvent(event, factory);
+          if (!contractId) continue;
+          const child: FactoryChild = { contractId, factoryId: factory.contractId, ledger: event.ledger, eventId: event.id };
+          if (!(await follow(child))) continue;
+          await this.#factoryChildren.add(child);
+          this.#log(`following ${contractId}, deployed by factory ${factory.contractId} at ledger ${event.ledger}`);
         }
       }
 

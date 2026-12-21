@@ -171,3 +171,13 @@ Refresh it with the recorder (see `packages/ingest/README.md` → "Recording
 RPC traffic"). The `_source` block records how the current file was produced;
 if you regenerate against newer ledgers, update the request block to match
 and re-run `npm test -w @soroban-lens/ingest`.
+
+## `testnet-topic-recording.json`
+
+A topic-only `getEvents` recording (#356), captured with `RpcRecorder` from
+`https://soroban-testnet.stellar.org` on **2026-12-21**: every contract's SEP-41
+`transfer` events (`[sym:transfer, *, *]` and `[sym:transfer, *, *, *]`) with no
+contract filter, two pages of ten, ledgers 6366924–6366926. The 20 events come
+from three contracts: the native XLM SAC (16) and two tokens (3 and 1). The
+`_source` block records the request. Used by the topic-stream tests in
+`packages/ingest` and `packages/cli`.
