@@ -127,3 +127,61 @@ test('connect() rejects a schema name that is not a plain identifier', async () 
     /invalid schema name/,
   );
 });
+
+test('listTypedFieldValues groups one field for one contract and event name, capped and keyset-paged (#399)', async () => {
+  const pool = recordingPool((text) => (text.includes('GROUP BY f.text_value') ? [{ value: 'GA', count: 3 }] : []));
+  const store = new PostgresEventStore(pool, { countCacheTtlMs: 0 });
+
+  const first = await store.listTypedFieldValues({ contractId: 'CABC', eventName: 'transfer', field: 'to', limit: 10_000 });
+  assert.deepEqual(first, { values: [{ value: 'GA', count: 3 }], nextCursor: null });
+  const select = pool.calls.at(-1);
+  assert.match(select.text, /WHERE e\.contract_id = \$1 AND e\.topic0 = \$2 AND f\.field_name = \$3/);
+  assert.match(select.text, /ORDER BY count DESC, f\.text_value COLLATE "C" ASC/);
+  assert.deepEqual(select.values, ['CABC', 'transfer', 'to', 101], 'the limit is capped at 100');
+
+  const cursor = Buffer.from(JSON.stringify([3, 'GA'])).toString('base64url');
+  await store.listTypedFieldValues({ contractId: 'CABC', eventName: 'transfer', field: 'to', limit: 2, cursor: `v.${cursor}` });
+  const paged = pool.calls.at(-1);
+  assert.match(paged.text, /HAVING COUNT\(\*\) < \$4 OR \(COUNT\(\*\) = \$4 AND f\.text_value COLLATE "C" > \$5\)/);
+  assert.deepEqual(paged.values, ['CABC', 'transfer', 'to', 3, 'GA', 3]);
+});
+
+test('sorting by a typed field drives from the typed index with a (value, id) keyset (#398)', async () => {
+  const pool = recordingPool((text) => (text.includes('COUNT(*)') ? [{ n: 0 }] : []));
+  const store = new PostgresEventStore(pool, { countCacheTtlMs: 0 });
+  const cursor = `t.${Buffer.from(JSON.stringify(['500', 'ID9'])).toString('base64url')}`;
+
+  await store.queryEvents({ contractId: 'CABC', sortTypedField: 'amount', order: 'asc', cursor, limit: 5 });
+
+  const select = pool.calls.find((c) => c.text.includes('FROM typed_event_fields f JOIN events e'));
+  assert.ok(select);
+  assert.match(select.text, /contract_id = \$1 AND f\.field_name = \$2 AND f\.numeric_value IS NOT NULL/);
+  assert.match(select.text, /\(f\.numeric_value, f\.event_id\) > \(\$3::BIGINT, \$4\)/);
+  assert.match(select.text, /ORDER BY f\.numeric_value ASC, f\.event_id ASC/);
+  assert.deepEqual(select.values, ['CABC', 'amount', '500', 'ID9', 6]);
+  await assert.rejects(() => store.queryEvents({ sortTypedField: 'amount', direction: 'backward' }), /backward/);
+});
+
+test('day buckets come from the rollup when the filter allows it, raw rows otherwise (#400)', async () => {
+  const pool = recordingPool();
+  const store = new PostgresEventStore(pool, { countCacheTtlMs: 0 });
+
+  await store.countByTimeBucket({ contractId: 'CABC', topics: ['transfer'] }, 'day');
+  assert.match(pool.calls.at(-1).text, /FROM event_daily_counts\s+WHERE contract_id = ANY\(\$1::text\[\]\) AND topic = \$2/);
+  assert.deepEqual(pool.calls.at(-1).values, [['CABC'], 'transfer']);
+
+  await store.countByTimeBucket({ contractId: 'CABC', fromLedger: 5 }, 'day');
+  assert.match(pool.calls.at(-1).text, /FROM events/);
+  await store.countByTimeBucket({ contractId: 'CABC' }, 'hour');
+  assert.match(pool.calls.at(-1).text, /FROM events/);
+
+  await store.countByTopic(10);
+  assert.match(pool.calls.at(-1).text, /FROM event_daily_counts/);
+});
+
+test('the rollup is kept by triggers and the batch checksum table exists (#395, #400)', () => {
+  const rollup = POSTGRES_MIGRATIONS.find((m) => m.name === 'daily-rollup').up;
+  assert.match(rollup, /CREATE TRIGGER trg_event_daily_counts_write AFTER INSERT OR DELETE ON events/);
+  assert.match(rollup, /INSERT INTO event_daily_counts[\s\S]*FROM events/, 'existing rows are backfilled');
+  assert.match(POSTGRES_MIGRATIONS.find((m) => m.name === 'batch-checksums').up, /CREATE TABLE insert_batches/);
+});

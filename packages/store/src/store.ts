@@ -14,6 +14,7 @@ import type {
   StoreStats,
   StreamState,
 } from './types.js';
+import type { DailyRollupRow, IntegrityProblem, TypedFieldValuesPage, TypedFieldValuesQuery } from './analytics.js';
 
 /**
  * The storage trait. Everything above Module 2 — the API, the CLI — depends on
@@ -141,6 +142,19 @@ export interface EventStore {
    */
   countByTimeBucket(query: EventQuery, bucket: TimeBucket): Promise<TimeBucketCount[]>;
 
+  /**
+   * The top distinct values of one typed field for one contract and event
+   * name, most common first, with counts (#399). Needs the typed field index.
+   * Capped at MAX_TYPED_FIELD_VALUES_LIMIT per page; page with `nextCursor`.
+   */
+  listTypedFieldValues(query: TypedFieldValuesQuery): Promise<TypedFieldValuesPage>;
+
+  /** The (contract, topic, day) rollup rows, optionally for one contract (#400). */
+  listDailyRollup(contractId?: string): Promise<DailyRollupRow[]>;
+
+  /** Recompute the daily rollup from the events table (#400). Returns its row count. */
+  rebuildDailyRollup(): Promise<number>;
+
   getStats(): Promise<StoreStats>;
 
   /**
@@ -256,9 +270,10 @@ export interface EventStore {
    * and contract_summaries match a fresh aggregate over events. Nothing writes
    * these bugs today, but a disk fault, hand edit, or future migration bug
    * could leave one behind.
-   * @returns one entry per affected event or contract summary.
+   * Also recomputes each inserted batch's checksum over its raw XDR (#395).
+   * @returns one entry per affected event, contract summary or batch.
    */
-  checkIntegrity(): Promise<{ kind: 'event' | 'contract_summary'; id: string; problems: string[] }[]>;
+  checkIntegrity(): Promise<IntegrityProblem[]>;
 
   /** Recompute one row's derived columns from its stored raw XDR. */
   repairRow(id: string): Promise<void>;

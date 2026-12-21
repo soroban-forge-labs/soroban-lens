@@ -429,4 +429,89 @@ export const POSTGRES_MIGRATIONS: PostgresMigration[] = [
       ALTER TABLE typed_event_fields DROP COLUMN ledger;
     `,
   },
+  {
+    version: 14,
+    name: 'daily-rollup',
+    up: `
+      CREATE TABLE event_daily_counts (
+        contract_id  TEXT    NOT NULL,
+        topic        TEXT    NOT NULL,
+        day          BIGINT  NOT NULL,
+        event_count  INTEGER NOT NULL,
+        first_ledger INTEGER NOT NULL,
+        last_ledger  INTEGER NOT NULL,
+        PRIMARY KEY (contract_id, topic, day)
+      );
+      CREATE INDEX idx_event_daily_counts_day ON event_daily_counts (day);
+      CREATE INDEX idx_event_daily_counts_topic ON event_daily_counts (topic, day);
+      INSERT INTO event_daily_counts (contract_id, topic, day, event_count, first_ledger, last_ledger)
+        SELECT contract_id, COALESCE(topic0, ''), closed_at_unix / 86400, COUNT(*), MIN(ledger), MAX(ledger)
+          FROM events
+         GROUP BY contract_id, COALESCE(topic0, ''), closed_at_unix / 86400;
+      CREATE FUNCTION event_daily_counts_add(c TEXT, t TEXT, d BIGINT, l INTEGER) RETURNS void AS $$
+        INSERT INTO event_daily_counts (contract_id, topic, day, event_count, first_ledger, last_ledger)
+        VALUES (c, t, d, 1, l, l)
+        ON CONFLICT (contract_id, topic, day) DO UPDATE SET
+          event_count = event_daily_counts.event_count + 1,
+          first_ledger = LEAST(event_daily_counts.first_ledger, EXCLUDED.first_ledger),
+          last_ledger = GREATEST(event_daily_counts.last_ledger, EXCLUDED.last_ledger);
+      $$ LANGUAGE sql;
+      CREATE FUNCTION event_daily_counts_remove(c TEXT, t TEXT, d BIGINT, l INTEGER) RETURNS void AS $$
+        UPDATE event_daily_counts SET event_count = event_count - 1
+         WHERE contract_id = c AND topic = t AND day = d;
+        DELETE FROM event_daily_counts
+         WHERE contract_id = c AND topic = t AND day = d AND event_count <= 0;
+        -- AFTER ROW triggers of a multi-row DELETE fire once the whole statement
+        -- is done, so the group can already be empty here while event_count has
+        -- not reached 0 yet; keep the old bounds then (the row goes at 0).
+        UPDATE event_daily_counts r SET
+            first_ledger = COALESCE(s.first_ledger, r.first_ledger),
+            last_ledger = COALESCE(s.last_ledger, r.last_ledger)
+          FROM (SELECT MIN(ledger) AS first_ledger, MAX(ledger) AS last_ledger FROM events
+                 WHERE contract_id = c AND COALESCE(topic0, '') = t AND closed_at_unix / 86400 = d) s
+         WHERE r.contract_id = c AND r.topic = t AND r.day = d
+           AND (r.first_ledger = l OR r.last_ledger = l);
+      $$ LANGUAGE sql;
+      CREATE FUNCTION event_daily_counts_trigger() RETURNS trigger AS $$
+      BEGIN
+        IF TG_OP IN ('DELETE', 'UPDATE') THEN
+          PERFORM event_daily_counts_remove(OLD.contract_id, COALESCE(OLD.topic0, ''), OLD.closed_at_unix / 86400, OLD.ledger);
+        END IF;
+        IF TG_OP IN ('INSERT', 'UPDATE') THEN
+          PERFORM event_daily_counts_add(NEW.contract_id, COALESCE(NEW.topic0, ''), NEW.closed_at_unix / 86400, NEW.ledger);
+        END IF;
+        RETURN NULL;
+      END;
+      $$ LANGUAGE plpgsql;
+      CREATE TRIGGER trg_event_daily_counts_write AFTER INSERT OR DELETE ON events
+        FOR EACH ROW EXECUTE FUNCTION event_daily_counts_trigger();
+      CREATE TRIGGER trg_event_daily_counts_update
+        AFTER UPDATE OF contract_id, topic0, closed_at_unix, ledger ON events
+        FOR EACH ROW EXECUTE FUNCTION event_daily_counts_trigger();
+    `,
+    down: `
+      DROP TRIGGER IF EXISTS trg_event_daily_counts_write ON events;
+      DROP TRIGGER IF EXISTS trg_event_daily_counts_update ON events;
+      DROP FUNCTION IF EXISTS event_daily_counts_trigger();
+      DROP FUNCTION IF EXISTS event_daily_counts_add(TEXT, TEXT, BIGINT, INTEGER);
+      DROP FUNCTION IF EXISTS event_daily_counts_remove(TEXT, TEXT, BIGINT, INTEGER);
+      DROP TABLE IF EXISTS event_daily_counts;
+    `,
+  },
+  {
+    version: 15,
+    name: 'batch-checksums',
+    up: `
+      CREATE TABLE insert_batches (
+        id             BIGSERIAL PRIMARY KEY,
+        event_ids_json TEXT    NOT NULL,
+        event_count    INTEGER NOT NULL,
+        checksum       TEXT    NOT NULL,
+        created_at     TEXT    NOT NULL
+      );
+    `,
+    down: `
+      DROP TABLE IF EXISTS insert_batches;
+    `,
+  },
 ];

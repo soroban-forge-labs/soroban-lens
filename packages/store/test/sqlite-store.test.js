@@ -1926,3 +1926,64 @@ test('migration 9 backfills topic types on rows written before it (#146)', async
 
   await rm(dir, { recursive: true, force: true });
 });
+
+test('lens verify catches a tampered raw XDR through the batch checksum (#395)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'lens-checksum-'));
+  const path = join(dir, 'lens.db');
+  const store = new SqliteEventStore({ path });
+  await store.insertEvents(fixture.events.slice(0, 10));
+  await store.insertEvents(fixture.events.slice(10));
+  assert.deepEqual((await store.checkIntegrity()).filter((p) => p.kind === 'batch'), []);
+  await store.close();
+
+  // Simulate a disk fault or hand edit: change one event's raw value XDR only.
+  const raw = new DatabaseSync(path);
+  const victim = fixture.events[12].id;
+  raw.prepare('UPDATE events SET value_xdr = ? WHERE id = ?').run('AAAAAQ==', victim);
+  raw.close();
+
+  const reopened = new SqliteEventStore({ path });
+  const problems = (await reopened.checkIntegrity()).filter((p) => p.kind === 'batch');
+  assert.equal(problems.length, 1, 'only the batch holding the edited row fails');
+  assert.match(problems[0].problems[0], /checksum mismatch/);
+  await reopened.close();
+  await rm(dir, { recursive: true, force: true });
+});
+
+test('sorting by a typed field is served by the typed field index (#398)', async () => {
+  const store = new SqliteEventStore({ path: ':memory:', typedFieldIndex: true });
+  for (const spec of fixtureSpecs) await store.saveContractSpec(spec);
+  await store.insertEvents(fixture.events);
+
+  const page = await store.queryEvents({ sortTypedField: 'amount', order: 'asc', limit: 5 });
+  assert.ok(page.events.length > 0);
+  assert.ok(page.nextCursor?.startsWith('t.'));
+
+  // Plan the exact statement shape the store runs, against a migrated copy.
+  const dir = await mkdtemp(join(tmpdir(), 'lens-sort-plan-'));
+  const path = join(dir, 'lens.db');
+  const planStore = new SqliteEventStore({ path, typedFieldIndex: true });
+  await planStore.close();
+  const raw = new DatabaseSync(path);
+  for (const [column, index] of [
+    ['f.numeric_value', 'idx_typed_event_fields_numeric'],
+    ['f.text_value', 'idx_typed_event_fields_text'],
+  ]) {
+    const plan = raw
+      .prepare(
+        `EXPLAIN QUERY PLAN SELECT e.*, CAST(${column} AS TEXT) AS sort_value
+         FROM typed_event_fields f JOIN events e ON e.id = f.event_id
+         WHERE f.field_name = ? ${column === 'f.numeric_value' ? 'AND f.numeric_value IS NOT NULL' : ''}
+           AND (${column}, f.event_id) > (?, ?)
+         ORDER BY ${column} ASC, f.event_id ASC LIMIT ?`,
+      )
+      .all('amount', column === 'f.numeric_value' ? 1n : 'a', 'x', 6)
+      .map((row) => row.detail)
+      .join('\n');
+    assert.match(plan, new RegExp(index), plan);
+    assert.doesNotMatch(plan, /USE TEMP B-TREE FOR ORDER BY/, plan);
+  }
+  raw.close();
+  await store.close();
+  await rm(dir, { recursive: true, force: true });
+});

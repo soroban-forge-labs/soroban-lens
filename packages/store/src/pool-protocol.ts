@@ -24,6 +24,8 @@ export const READ_METHODS = [
   'listTopics',
   'countByTopic',
   'countByTimeBucket',
+  'listTypedFieldValues',
+  'listDailyRollup',
   'getStats',
   'healthCheck',
   'getContractSpec',

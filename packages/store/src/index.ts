@@ -71,6 +71,19 @@ export {
   typeName,
 } from './spec.js';
 export { compressXdrColumn, decompressXdrColumn, encodeXdrColumn } from './xdr-compression.js';
+export {
+  batchChecksum,
+  DEFAULT_TYPED_FIELD_VALUES_LIMIT,
+  MAX_TYPED_FIELD_VALUES_LIMIT,
+} from './analytics.js';
+export type {
+  DailyRollupRow,
+  IntegrityKind,
+  IntegrityProblem,
+  TypedFieldValueCount,
+  TypedFieldValuesPage,
+  TypedFieldValuesQuery,
+} from './analytics.js';
 export { runEventStoreSuite } from './testing.js';
 export type { EventStoreSuiteOptions } from './testing.js';
 
