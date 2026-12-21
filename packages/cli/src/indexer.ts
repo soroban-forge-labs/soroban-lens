@@ -10,6 +10,8 @@ import type { CursorStore, CursorState, ReorgDiff, ReorgStore, StoredEventRef } 
 import { SqliteEventStore, MAX_QUERY_LIMIT } from '@soroban-lens/store';
 import type { EventStore } from '@soroban-lens/store';
 import type { LensConfig } from './config.js';
+import { dirname, join as joinPath } from 'node:path';
+import { FileFactoryChildStore, parseFactorySpecs } from '@soroban-lens/ingest';
 import { SpecFetcher, rpcSpecSource } from './specs.js';
 
 /**
@@ -196,8 +198,18 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
   const metrics = new IngestMetrics();
 
   const store = new SqliteEventStore({ path: config.dbPath, typedFieldIndex: config.typedFieldIndex });
+  // Factories to follow (#355), and where their children are remembered.
+  const factories = parseFactorySpecs(process.env.LENS_FACTORIES);
+  const maxLagLedgers = process.env.LENS_RPC_MAX_LAG_LEDGERS ? Number(process.env.LENS_RPC_MAX_LAG_LEDGERS) : undefined;
+  if (maxLagLedgers !== undefined && !(Number.isInteger(maxLagLedgers) && maxLagLedgers >= 0)) {
+    throw new Error(`LENS_RPC_MAX_LAG_LEDGERS must be a whole number of ledgers, got ${process.env.LENS_RPC_MAX_LAG_LEDGERS}`);
+  }
   const client = new FailoverRpcClient({
     metrics,
+    // A provider trailing the others is warned about and deprioritised (#353);
+    // a page whose ledgers go backwards is warned about too (#354).
+    onWarning: (m) => log(`warning: ${m}`),
+    ...(maxLagLedgers !== undefined ? { maxLagLedgers } : {}),
     rpcUrls: config.rpcUrls,
     ...(Object.keys(config.rpcHeaders).length > 0 ? { headers: config.rpcHeaders } : {}),
     retry: {
@@ -230,6 +242,9 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
     {
       client,
       metrics,
+      ...(factories.length > 0
+        ? { factories, factoryChildren: new FileFactoryChildStore(joinPath(dirname(config.dbPath), 'factory-children.json')) }
+        : {}),
       cursors: new StoreBackedCursors(store),
       reorgStore: new StoreBackedReorgs(store, config.contractIds),
       ...(options.signal ? { signal: options.signal } : {}),

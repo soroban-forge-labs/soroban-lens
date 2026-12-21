@@ -18,6 +18,19 @@ export type {
 
 export { LensRpcClient, buildFilters, compareRawEvents, MAX_PAGE_SIZE, MAX_CONTRACT_IDS_PER_FILTER } from './rpc-client.js';
 export type { RpcClientOptions, GetEventsArgs, GetEventsChunkedArgs, ChunkedEventBatch } from './rpc-client.js';
+export { findOrderViolations, describeOrderViolations } from './page-order.js';
+export type { OrderViolation } from './page-order.js';
+export {
+  FileFactoryChildStore,
+  MemoryFactoryChildStore,
+  FactorySpecError,
+  childFromEvent,
+  parseFactorySpec,
+  parseFactorySpecs,
+} from './factory.js';
+export type { FactoryChild, FactoryChildStore, FactoryConfig } from './factory.js';
+export { DEFAULT_LAG_CHECK_MS, DEFAULT_MAX_LAG_LEDGERS } from './rpc-pool.js';
+export type { EndpointLag, PoolMember } from './rpc-pool.js';
 
 export {
   EventPoller,
