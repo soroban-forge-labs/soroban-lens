@@ -37,6 +37,7 @@ const TITLES: Record<number, string> = {
   429: 'Too Many Requests',
   500: 'Internal Server Error',
   503: 'Service Unavailable',
+  504: 'Gateway Timeout',
 };
 
 /**
@@ -110,6 +111,16 @@ export class ApiError extends Error {
     return error;
   }
 
+  /** A query ran past its time limit and was cancelled (#459). */
+  static queryTimeout(): ApiError {
+    return new ApiError(
+      504,
+      'query_timeout',
+      'The query took too long and was cancelled. Narrow the filter — add a contractId, a topic, ' +
+        'or a smaller ledger or time range — or lower the limit, and try again.',
+    );
+  }
+
   toProblem(requestId?: string): ProblemDetails {
     return {
       type: `urn:soroban-lens:problem:${this.code}`,
@@ -132,4 +143,15 @@ export class ApiError extends Error {
       },
     };
   }
+}
+
+/**
+ * Whether a store failure means a query was cancelled for running too long
+ * (#459): a store's own `QueryTimeoutError`, or Postgres `query_canceled`
+ * (SQLSTATE 57014), which `statement_timeout` raises.
+ */
+export function isQueryTimeout(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const { name, code } = error as { name?: unknown; code?: unknown };
+  return name === 'QueryTimeoutError' || code === '57014';
 }

@@ -70,6 +70,12 @@ last `lagLedgers`, but `sampleAgeSeconds` keeps growing, so "0 behind, 120 s ago
 is distinguishable from "0 behind, now". Both are `null` until the indexer has
 saved a sample.
 
+### Store backend on `/status`
+
+`/status` also carries `store: { backend, schemaVersion }` — `backend` is
+`sqlite` or `postgres` — so a deployment can be identified from outside without
+shell access.
+
 ### Errors as problem details
 
 Errors are `{ "error": { code, message, parameter?, requestId? } }`. Send
@@ -275,6 +281,28 @@ anywhere in an event. Add `?addressPosition=topic1` (or `topic2`, …, or `value
 to ask where: for a SAC transfer, `topic1` is "transfers from" and `topic2` is
 "transfers to".
 
+**Readable on request, compact by default.** JSON bodies are compact; add
+`?pretty=1` (or `pretty=true`) to any route to get them indented for a browser
+or curl. Errors honour it too, and any other value is a `400` (#448):
+
+```bash
+curl 'http://localhost:8080/stats?pretty=1'
+```
+
+**Pagination links.** Paginated responses (`/events`, `/contracts/{id}/events`,
+`/contracts`) send an RFC 8288 `Link` header next to the body's cursors (#447):
+`<…&cursor=…>; rel="next"` when `nextCursor` is set, and `rel="prev"`
+(`direction=backward`) when `prevCursor` is set. Targets are the request's own
+URL with only the cursor changed, so filters carry over. `Link` is listed in
+`Access-Control-Expose-Headers`, so browser code can read it.
+
+**Every status is documented.** `openapi.json` lists each error a route can
+return (`400`, `401`, `404`, `405`, `413`, `429`, `500`, `503`) as JSON or
+`application/problem+json`. Every success response has a real example
+generated from the fixture (`node packages/api/scripts/openapi-examples.mjs`).
+The test suite fails if a route returns a status the spec doesn't list, or if
+an example stops matching its schema (#445, #446).
+
 **Bad parameters are rejected, not clamped.** `?limit=5000` is a `400` naming
 the offending parameter, not a silently truncated page. Errors are always
 `{"error":{"code","message","parameter?"}}`.
@@ -364,6 +392,9 @@ goal, and the key check, token bucket and event stream are each small enough
 | | `LENS_CONTRACT_LABELS` | off. Path to a JSON file of labels, see below. |
 | `--metrics-port` | `LENS_API_METRICS_PORT` | off. Serve Prometheus request metrics at `/metrics` on this separate port. |
 | `--metrics-host` | `LENS_API_METRICS_HOST` | `127.0.0.1` |
+| | `LENS_SLOW_REQUEST_MS` | `1000`. Requests slower than this are logged at `warn` (`slow_request`) with route, query and request id. `0` turns it off. |
+| | `LENS_QUERY_TIMEOUT_MS` | off. A request whose query runs longer gets `504`, see below. |
+| | `LENS_SUNSET_DATE` | off. Date the unversioned routes go away, sent as `Sunset`. |
 | | `LENS_READ_POOL_SIZE` | `2`. Worker threads serving store reads; `0` serves them on the request thread. |
 
 ### Read pool
@@ -410,6 +441,32 @@ proxy, set `LENS_KEEP_ALIVE_TIMEOUT_MS` **higher than the proxy's idle timeout**
 (AWS ALB defaults to 60s, so the default of 65s suits it; nginx `keepalive_timeout`
 defaults to 75s, so use `80000`). Keep `LENS_HEADERS_TIMEOUT_MS` no larger than
 `LENS_REQUEST_TIMEOUT_MS`.
+
+### Slow requests
+
+Any request that takes longer than `LENS_SLOW_REQUEST_MS` (default 1000) is
+logged at `warn` as `slow_request`, with `route` (the route pattern, not the
+raw path), `query` (the query string), `status`, `durationMs`, `thresholdMs` and
+the `requestId` that is also in the `X-Request-Id` header. `0` turns it off. The
+live `/events/stream` is never reported.
+
+### Query timeouts
+
+A query cancelled for running too long is `504` with code `query_timeout`, not a
+generic `500`. The message — and, with `Accept: application/problem+json`, the
+`detail` — suggests narrowing the filter (a `contractId`, a topic, a smaller
+ledger or time range) or lowering `limit`. A store that cancels its own queries,
+such as Postgres `statement_timeout`, gets this automatically. `LENS_QUERY_TIMEOUT_MS`
+adds an API-side limit on top: the response is a `504` once it passes, though a
+SQLite read already running cannot be interrupted and finishes in the background.
+
+### Deprecated unversioned routes
+
+Every route is served under `/v1`, and the unversioned paths are on their way out.
+A response from an unversioned path carries `Deprecation: true` and
+`Link: </v1/...>; rel="successor-version"` pointing at the same request under `/v1`.
+Set `LENS_SUNSET_DATE` (for example `2027-06-30`) and it also carries `Sunset`, that date
+as an HTTP-date. Requests under `/v1` carry none of these.
 
 ### Contract labels
 

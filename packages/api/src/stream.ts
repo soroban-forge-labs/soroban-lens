@@ -11,6 +11,11 @@ export interface EventStreamOptions {
   maxStreams?: number;
   /** Events written per query while catching a stream up. @default 100 */
   batchSize?: number;
+  /**
+   * Maximum missed events replayed on a `Last-Event-ID` reconnect before the
+   * server tells the client to refetch instead. @default 1000
+   */
+  maxReplayEvents?: number;
 }
 
 interface Subscriber {
@@ -39,6 +44,7 @@ export class EventStreamHub {
   readonly #heartbeatMs: number;
   readonly #maxStreams: number;
   readonly #batchSize: number;
+  readonly #maxReplayEvents: number;
   readonly #subscribers = new Set<Subscriber>();
   #pollTimer: NodeJS.Timeout | undefined;
   #heartbeatTimer: NodeJS.Timeout | undefined;
@@ -57,6 +63,7 @@ export class EventStreamHub {
     this.#heartbeatMs = options.heartbeatMs ?? 15_000;
     this.#maxStreams = options.maxStreams ?? 1000;
     this.#batchSize = options.batchSize ?? 100;
+    this.#maxReplayEvents = options.maxReplayEvents ?? 1000;
   }
 
   get size(): number {
@@ -77,8 +84,6 @@ export class EventStreamHub {
       throw ApiError.unavailable(`At most ${this.#maxStreams} event streams may be open at once.`, 5);
     }
 
-    const lastId = after ?? (await this.#store.getLatestEventId()) ?? '';
-
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache',
@@ -95,6 +100,24 @@ export class EventStreamHub {
     req.socket.setNoDelay(true);
     // `retry` is how long a browser's EventSource waits before reconnecting.
     res.write('retry: 3000\n\n');
+
+    let lastId = (await this.#store.getLatestEventId()) ?? '';
+    if (after) {
+      const missed = await this.#countMissed(query, after);
+      if (missed > this.#maxReplayEvents) {
+        res.write(
+          `event: resync\ndata: ${JSON.stringify({
+            code: 'resync_required',
+            message: `Missed ${missed} events, which exceeds the replay limit of ${this.#maxReplayEvents}. Refetch from GET /events.`,
+            missed,
+            limit: this.#maxReplayEvents,
+          })}\n\n`,
+        );
+        res.end();
+        return;
+      }
+      lastId = after;
+    }
 
     const subscriber: Subscriber = { res, query, lastId, draining: false };
     this.#subscribers.add(subscriber);
@@ -147,6 +170,30 @@ export class EventStreamHub {
     } finally {
       this.#polling = false;
     }
+  }
+
+  /**
+   * Count matching events after `after` up to the replay limit plus one.
+   * Used only on reconnect to decide whether a gap can be replayed safely.
+   */
+  async #countMissed(query: EventQuery, after: string): Promise<number> {
+    const cap = this.#maxReplayEvents + 1;
+    let missed = 0;
+    let cursor = after;
+    while (missed < cap) {
+      const page = await this.#store.queryEvents({
+        ...query,
+        order: 'asc',
+        direction: 'forward',
+        limit: Math.min(this.#batchSize, cap - missed),
+        skipTotal: true,
+        cursor,
+      });
+      missed += page.events.length;
+      if (!page.nextCursor || page.events.length === 0) return missed;
+      cursor = page.nextCursor;
+    }
+    return missed;
   }
 
   /**

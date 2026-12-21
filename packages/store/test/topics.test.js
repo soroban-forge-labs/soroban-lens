@@ -96,7 +96,8 @@ test('[topics] position 0 is served by its covering index, later ones narrow on 
     for (const position of [1, 2, 3]) {
       const plan = planFor(path, position);
       assert.ok(
-        plan.some((d) => d.includes('idx_events_contract_id_desc')),
+        // Any contract-leading index will do (#385 added idx_events_contract_ledger).
+        plan.some((d) => /INDEX idx_events_contract_\w+ \(contract_id=\?/.test(d)),
         `position ${position} no longer narrows on contract_id first:\n  ${plan.join('\n  ')}`,
       );
     }

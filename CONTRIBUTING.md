@@ -140,6 +140,21 @@ If you change `fixtures/testnet-events.json`, re-run everything: several suites
 assert on specific event ids, and `fixtures/README.md` documents exactly which
 decoding cases the file is there to cover.
 
+### Migrations and cursors
+
+Clients hold page cursors, and an upgrade must not invalidate them. Rule: **a
+migration must not change the ordering or the key that a cursor encodes.** Event
+cursors are the event id, and the keyset is `ORDER BY id`. Contract-list cursors
+are `(snapshot ledger, last_ledger, contract_id)`. If a change really needs a new
+cursor format, accept the old one alongside it for at least one release.
+
+`packages/store/test/cursor-migrations.test.js` enforces this for every migration
+automatically. It rolls the database back to just before each migration, takes
+cursors there, reopens (upgrades) the store, and checks that each cursor
+continues without skipping or repeating rows. A new migration is covered as soon
+as it is added to `MIGRATIONS`. If that test fails, fix the migration rather than
+the test.
+
 ## Style
 
 - TypeScript `strict`, plus `noUncheckedIndexedAccess`. No `any`; prefer

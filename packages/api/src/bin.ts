@@ -59,6 +59,17 @@ Access control (all off unless set):
                          (default 102400, i.e. 100 KiB).
   LENS_TRUST_PROXY       1 to read the client IP from X-Forwarded-For (behind a proxy).
 
+Slow and timed-out requests:
+  LENS_SLOW_REQUEST_MS   Log at warn, with route, query and request id, any request slower
+                         than this many ms (default 1000, 0 to turn off).
+  LENS_QUERY_TIMEOUT_MS  Answer 504 (problem+json) when a request's query runs longer than
+                         this many ms (default: off).
+
+Deprecation of unversioned routes:
+  LENS_SUNSET_DATE       Date the unversioned routes go away (e.g. 2027-06-30). Sent as
+                         the Sunset header; every unversioned route already sends
+                         Deprecation and a Link to its /v1 equivalent.
+
 Performance:
   LENS_READ_POOL_SIZE   Worker threads serving store reads (default 2, 0 to
                         disable). node:sqlite is synchronous, so without a pool
@@ -179,6 +190,25 @@ function parseReadPoolSize(): number {
 }
 
 const readPoolSize = parseReadPoolSize();
+
+/** A non-negative integer of milliseconds from the environment, or undefined when unset. */
+function envMs(name: string): number | undefined {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === '') return undefined;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 0) {
+    log.error('config', `${name} must be a non-negative integer number of milliseconds, got "${raw}".`);
+    process.exit(1);
+  }
+  return value;
+}
+const slowRequestMs = envMs('LENS_SLOW_REQUEST_MS');
+const queryTimeoutMs = envMs('LENS_QUERY_TIMEOUT_MS');
+const sunsetDate = process.env.LENS_SUNSET_DATE?.trim();
+if (sunsetDate && Number.isNaN(Date.parse(sunsetDate))) {
+  log.error('config', `LENS_SUNSET_DATE must be a date such as 2027-06-30, got "${sunsetDate}".`);
+  process.exit(1);
+}
 // Read-only either way: the API never writes, and a bug in it should not be
 // able to.
 const storeOptions = { path: dbPath, log, readOnly: true } as const;
@@ -253,6 +283,9 @@ const server = createApiServer({
     ? { corsOrigin: values.cors ?? (process.env.LENS_CORS_ORIGIN as string) }
     : {}),
   log,
+  ...(slowRequestMs !== undefined ? { slowRequestMs } : {}),
+  ...(queryTimeoutMs ? { queryTimeoutMs } : {}),
+  ...(sunsetDate ? { sunsetDate } : {}),
   ...(metrics ? { metrics } : {}),
   ...(maxBodyBytes !== undefined ? { maxBodyBytes } : {}),
   auditLog,
