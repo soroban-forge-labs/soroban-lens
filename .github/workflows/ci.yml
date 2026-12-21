@@ -114,6 +114,9 @@ jobs:
       - name: Check web bundle size budget
         run: npm run check:bundle-size -w @soroban-lens/web
 
+      - name: Check docs/schema.md is up to date (#182)
+        run: node scripts/generate-schema-docs.mjs --check
+
       - name: Test all workspaces with coverage
         # Every suite runs against fixtures/testnet-events.json, so CI needs no
         # network access and cannot be broken by a testnet outage.
