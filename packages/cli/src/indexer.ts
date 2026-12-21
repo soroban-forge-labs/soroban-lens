@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import type { CursorStore, CursorState, ReorgDiff, ReorgStore, StoredEventRef } from '@soroban-lens/ingest';
 import { SqliteEventStore, MAX_QUERY_LIMIT } from '@soroban-lens/store';
 import type { EventStore } from '@soroban-lens/store';
-import type { LensConfig } from './config.js';
+import type { LensConfig, RetentionPolicy } from './config.js';
 import { SpecFetcher, rpcSpecSource } from './specs.js';
 
 /**
@@ -214,6 +214,75 @@ export interface IndexerResult {
   inserted: number;
   seen: number;
   lastLedger: number;
+}
+
+export interface AppliedRetentionPolicy {
+  contractId: string | undefined;
+  policy: RetentionPolicy;
+  removed: number;
+}
+
+/**
+ * Apply retention policies. Per-contract policies override the global policy for
+ * that contract; the global policy (when present) is applied to the rest of the
+ * store. Returns the per-policy removal counts.
+ */
+export async function applyRetentionPolicies(
+  store: EventStore,
+  policies: Array<{ id?: string; contractId?: string; retention?: RetentionPolicy }>,
+  global?: RetentionPolicy,
+): Promise<AppliedRetentionPolicy[]> {
+  const results: AppliedRetentionPolicy[] = [];
+  const seen = new Set<string>();
+  const idOf = (e: { id?: string; contractId?: string }) => e.contractId ?? e.id ?? '';
+
+  for (const entry of policies) {
+    const contractId = idOf(entry);
+    if (!contractId || !entry.retention) continue;
+    const policy = entry.retention;
+    if (policy.olderThanDays === undefined && policy.beforeLedger === undefined) continue;
+    seen.add(contractId);
+    const removed = await store.prune({
+      contractId,
+      ...(policy.beforeLedger !== undefined ? { beforeLedger: policy.beforeLedger } : {}),
+      ...(policy.olderThanDays !== undefined ? { olderThanDays: policy.olderThanDays } : {}),
+    });
+    results.push({ contractId, policy, removed });
+  }
+
+  if (global && (global.olderThanDays !== undefined || global.beforeLedger !== undefined)) {
+    if (seen.size === 0 && policies.length === 0) {
+      // No configured contracts / no overrides: apply globally.
+      const removed = await store.prune({
+        ...(global.beforeLedger !== undefined ? { beforeLedger: global.beforeLedger } : {}),
+        ...(global.olderThanDays !== undefined ? { olderThanDays: global.olderThanDays } : {}),
+      });
+      results.push({ contractId: undefined, policy: global, removed });
+    } else {
+      // Apply global policy to configured contracts that don't have an override.
+      for (const entry of policies) {
+        const contractId = idOf(entry);
+        if (!contractId || seen.has(contractId)) continue;
+        const removed = await store.prune({
+          contractId,
+          ...(global.beforeLedger !== undefined ? { beforeLedger: global.beforeLedger } : {}),
+          ...(global.olderThanDays !== undefined ? { olderThanDays: global.olderThanDays } : {}),
+        });
+        results.push({ contractId, policy: global, removed });
+      }
+      // If there are no configured contract entries at all but overrides existed
+      // (unlikely), fall back to global prune for the rest.
+      if (policies.length === 0) {
+        const removed = await store.prune({
+          ...(global.beforeLedger !== undefined ? { beforeLedger: global.beforeLedger } : {}),
+          ...(global.olderThanDays !== undefined ? { olderThanDays: global.olderThanDays } : {}),
+        });
+        results.push({ contractId: undefined, policy: global, removed });
+      }
+    }
+  }
+
+  return results;
 }
 
 /**
@@ -471,6 +540,15 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
         sizePruning = true;
         try {
           await pruneToSize(store, config.dbPath, target, { log });
+          // After size pruning, apply time/ledger retention policies (per-contract overrides global).
+          if (config.retention || config.contracts.some((c) => c.retention)) {
+            const results = await applyRetentionPolicies(store, config.contracts, config.retention);
+            for (const r of results) {
+              if (r.removed > 0) {
+                log(`retention: pruned ${r.removed} event(s) for ${r.contractId ?? 'all contracts'}`);
+              }
+            }
+          }
         } catch (error) {
           log(`size prune failed: ${error instanceof Error ? error.message : String(error)}`);
         } finally {
@@ -482,6 +560,29 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
       // Do not hold the process open just for the timer.
       sizeTimer.unref?.();
       void runSizePrune();
+    } else if (config.retention || config.contracts.some((c) => c.retention)) {
+      // No size target, but retention policies are configured: run them on the same interval.
+      const intervalMs = config.pruneIntervalMs;
+      const runRetention = async (): Promise<void> => {
+        if (sizePruning) return;
+        sizePruning = true;
+        try {
+          const results = await applyRetentionPolicies(store, config.contracts, config.retention);
+          for (const r of results) {
+            if (r.removed > 0) {
+              log(`retention: pruned ${r.removed} event(s) for ${r.contractId ?? 'all contracts'}`);
+            }
+          }
+        } catch (error) {
+          log(`retention prune failed: ${error instanceof Error ? error.message : String(error)}`);
+        } finally {
+          sizePruning = false;
+        }
+      };
+      log(`retention policies enabled; checking every ${intervalMs}ms`);
+      sizeTimer = setInterval(() => void runRetention(), intervalMs);
+      sizeTimer.unref?.();
+      void runRetention();
     }
 
     // Write an initial heartbeat so the healthcheck passes before the first

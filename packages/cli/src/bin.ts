@@ -61,9 +61,11 @@ Usage:
                                      or a .parquet path), backend-portable. Filters:
                                     -c <id>, --from-ledger/--to-ledger <n>,
                                     --from-time/--to-time <t>.
+  lens store export --ndjson [...]   Same as export; writes to stdout when path is '-' or omitted.
   lens backup <path>                 Consistent copy of the whole database, safe while indexing.
   lens restore <path> [--force]      Replace the database with a backup (stop the indexer first).
   lens import <path>                 Load an NDJSON snapshot written by 'lens export'.
+  lens store import <path>           Same as import (NDJSON).
   lens spec [list]                   Show which contracts have a spec for typed decoding.
   lens spec fetch -c <id>            Look a contract's spec up on-chain now (refreshes it).
   lens spec refresh [--only-missing] Re-fetch every stored contract's spec (or only the missing ones).
@@ -191,6 +193,7 @@ async function main(argv: string[]): Promise<number> {
       'older-than-days': { type: 'string' },
       fix: { type: 'boolean' },
       'only-missing': { type: 'boolean' },
+      ndjson: { type: 'boolean' },
       concurrency: { type: 'string' },
       address: { type: 'string' },
       'tx-hash': { type: 'string' },
@@ -848,6 +851,98 @@ async function main(argv: string[]): Promise<number> {
       return 0;
     }
 
+    case 'store': {
+      const sub = positionals[0];
+      if (sub !== 'export' && sub !== 'import') {
+        process.stderr.write(`error: unknown store subcommand "${sub ?? ''}" (export | import)\n`);
+        return 2;
+      }
+      if (sub === 'export') {
+        // `lens store export --ndjson [path|-]` (path optional; '-' or omitted => stdout)
+        const pathArg = positionals[1];
+        const toStdout = !pathArg || pathArg === '-';
+        const filter: EventQuery = {};
+        const contracts = values.contract ?? [];
+        for (const c of contracts) {
+          if (!isContractId(c)) {
+            process.stderr.write(`error: "${c}" is not a contract id. ${CONTRACT_ID_HINT}\n`);
+            return 2;
+          }
+        }
+        if (contracts.length === 1) filter.contractId = contracts[0];
+        else if (contracts.length > 1) filter.contractIds = contracts;
+        const ledgerBound = (key: 'from-ledger' | 'to-ledger'): number | undefined => {
+          const raw = values[key];
+          if (raw === undefined) return undefined;
+          const n = Number(raw);
+          if (!Number.isInteger(n) || n < 0) {
+            throw new ExportUsageError(`--${key} must be a non-negative integer, got "${raw}"`);
+          }
+          return n;
+        };
+        try {
+          const fromLedger = ledgerBound('from-ledger');
+          const toLedger = ledgerBound('to-ledger');
+          if (fromLedger !== undefined) filter.fromLedger = fromLedger;
+          if (toLedger !== undefined) filter.toLedger = toLedger;
+        } catch (error) {
+          if (error instanceof ExportUsageError) {
+            process.stderr.write(`error: ${error.message}\n`);
+            return 2;
+          }
+          throw error;
+        }
+        const store = new SqliteEventStore({ path: config.dbPath });
+        try {
+          if (toStdout) {
+            // Stream to stdout as NDJSON.
+            const BATCH = 1000;
+            let cursor: string | undefined;
+            let count = 0;
+            for (;;) {
+              const page = await store.queryEvents({
+                ...filter,
+                order: 'asc',
+                limit: BATCH,
+                skipTotal: true,
+                ...(cursor ? { cursor } : {}),
+              });
+              for (const event of page.events) {
+                process.stdout.write(`${JSON.stringify(event)}\n`);
+                count++;
+              }
+              if (!page.nextCursor) break;
+              cursor = page.nextCursor;
+            }
+            process.stderr.write(`[lens] exported ${count} event(s) to stdout\n`);
+          } else {
+            const count = await store.exportSnapshot(pathArg, Object.keys(filter).length ? filter : undefined);
+            process.stderr.write(`[lens] exported ${count} event(s) to ${pathArg}\n`);
+          }
+        } finally {
+          await store.close();
+        }
+        return 0;
+      }
+      // import
+      const path = positionals[1];
+      if (!path) {
+        process.stderr.write('error: lens store import requires a source path\n');
+        return 2;
+      }
+      const store = new SqliteEventStore({ path: config.dbPath, typedFieldIndex: config.typedFieldIndex });
+      try {
+        const count = await store.importSnapshot(path);
+        process.stderr.write(`[lens] imported ${count} new event(s) from ${path}\n`);
+      } catch (error) {
+        process.stderr.write(`error: ${error instanceof Error ? error.message : String(error)}\n`);
+        return 1;
+      } finally {
+        await store.close();
+      }
+      return 0;
+    }
+
     case 'spec': {
       const sub = positionals[0] ?? 'list';
       const store = new SqliteEventStore({ path: config.dbPath, typedFieldIndex: config.typedFieldIndex });
@@ -975,6 +1070,7 @@ function generateCompletion(shell: string): string {
   local cur prev commands options
   cur="\${COMP_WORDS[COMP_CWORD]}"
   prev="\${COMP_WORDS[COMP_CWORD-1]}"
+  commands="doctor index seed stats tail prune redecode verify migrate export import backup restore spec completion config store"
   commands="doctor index seed stats tail prune redecode verify rollup store archive contract migrate export import backup restore spec completion config"
   options="-c --contract -n --network -r --rpc-url -d --db --data-dir --start-ledger --page-size --page-size-min --page-size-max --reorg-depth --poll-interval --once --max-events --fixture --before-ledger --force --fix --topic --address --tx-hash --search --successful-only --from-ledger --to-ledger --from-time --to-time --json --only-missing --concurrency --end-ledger --type -h --help"
   commands="doctor index seed stats tail prune redecode verify migrate export import backup restore spec completion config"

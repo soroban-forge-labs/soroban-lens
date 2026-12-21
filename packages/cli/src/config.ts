@@ -10,11 +10,28 @@ import {
 } from '@soroban-lens/ingest';
 
 /** Everything the CLI needs, resolved from flags then environment then file then defaults. */
+export interface RetentionPolicy {
+  /** Delete events whose ledger closed more than this many days ago. */
+  olderThanDays?: number;
+  /** Delete events below this ledger. */
+  beforeLedger?: number;
+}
+
+export interface ContractConfigEntry {
+  id: string;
+  /** Per-contract retention overriding the global policy. */
+  retention?: RetentionPolicy;
+}
+
 export interface LensConfig {
   network: NetworkConfig;
   rpcUrls: string[];
   archiveUrl: string | undefined;
   contractIds: string[];
+  /** Per-contract config entries (including optional retention overrides). */
+  contracts: ContractConfigEntry[];
+  /** Global retention policy applied when no per-contract override exists. */
+  retention: RetentionPolicy | undefined;
   dbPath: string;
   dataDir: string;
   apiPort: number;
@@ -83,7 +100,7 @@ export interface LensConfig {
    * `LENS_MAX_DB_SIZE_BYTES`.
    */
   maxDbSizeBytes: number | undefined;
-  /** How often the indexer checks the size target, in milliseconds. `LENS_PRIUN_INTERVAL_MS`. */
+  /** How often the indexer checks the size target, in milliseconds. `LENS_PRUNE_INTERVAL_MS`. */
   pruneIntervalMs: number;
   /**
    * Shard assignment for this indexer process (#365), from `--shard N/M` /
@@ -150,6 +167,13 @@ export interface LensConfigFile {
   rpcUrls?: string[];
   archiveUrl?: string;
   contractIds?: string[];
+  /**
+   * Contracts to index. Each entry may be a plain contract id string or an
+   * object with an optional per-contract retention override.
+   */
+  contracts?: Array<string | { id: string; retention?: RetentionPolicy }>;
+  /** Global retention policy used when a contract has no per-contract override. */
+  retention?: RetentionPolicy;
   dbPath?: string;
   dataDir?: string;
   apiPort?: number;
@@ -238,12 +262,14 @@ export function loadConfigFile(
 }
 
 /** Keys accepted in `lens.config.json`, with their expected JSON type. */
-const CONFIG_FILE_KEYS: Record<keyof LensConfigFile, 'string' | 'number' | 'boolean' | 'string[]'> = {
+const CONFIG_FILE_KEYS: Record<keyof LensConfigFile, 'string' | 'number' | 'boolean' | 'string[]' | 'object'> = {
   network: 'string',
   rpcUrl: 'string',
   rpcUrls: 'string[]',
   archiveUrl: 'string',
   contractIds: 'string[]',
+  contracts: 'object',
+  retention: 'object',
   dbPath: 'string',
   dataDir: 'string',
   apiPort: 'number',
@@ -268,6 +294,22 @@ const CONFIG_FILE_KEYS: Record<keyof LensConfigFile, 'string' | 'number' | 'bool
   shard: 'string',
 };
 
+function validateRetentionPolicy(value: unknown, at: string, errors: string[]): void {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    errors.push(`"${at}" must be an object`);
+    return;
+  }
+  const obj = value as Record<string, unknown>;
+  for (const [k, v] of Object.entries(obj)) {
+    if (k !== 'olderThanDays' && k !== 'beforeLedger') {
+      errors.push(`unknown key "${at}.${k}"`);
+      continue;
+    }
+    if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) {
+      errors.push(`"${at}.${k}" must be a positive number`);
+    }
+  }
+}
 /** Numeric config keys that must be strictly positive when set. */
 const POSITIVE_NUMBER_KEYS = new Set<keyof LensConfigFile>(['rpcRequestTimeoutMs']);
 /** Numeric config keys that must be zero or greater when set. */
@@ -287,6 +329,32 @@ export function validateConfigFile(value: Record<string, unknown>): string[] {
       continue;
     }
     if (raw === undefined) continue;
+    if (key === 'contracts') {
+      if (!Array.isArray(raw)) {
+        errors.push('"contracts" must be an array');
+        continue;
+      }
+      raw.forEach((entry, i) => {
+        if (typeof entry === 'string') return;
+        if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+          errors.push(`"contracts[${i}]" must be a string or object`);
+          return;
+        }
+        const obj = entry as Record<string, unknown>;
+        if (typeof obj.id !== 'string' || obj.id.trim() === '') {
+          errors.push(`"contracts[${i}].id" must be a non-empty string`);
+        }
+        for (const k of Object.keys(obj)) {
+          if (k !== 'id' && k !== 'retention') errors.push(`unknown key "contracts[${i}].${k}"`);
+        }
+        if (obj.retention !== undefined) validateRetentionPolicy(obj.retention, `contracts[${i}].retention`, errors);
+      });
+      continue;
+    }
+    if (key === 'retention') {
+      validateRetentionPolicy(raw, 'retention', errors);
+      continue;
+    }
     if (expected === 'string[]') {
       if (!Array.isArray(raw) || raw.some((v) => typeof v !== 'string')) {
         errors.push(`"${key}" must be an array of strings`);
@@ -370,13 +438,31 @@ export function resolveConfig(
 
   const contractIdsFlag = overrides.contracts && overrides.contracts.length > 0 ? overrides.contracts : undefined;
   const contractIdsEnv = splitList(env.LENS_CONTRACT_IDS);
+
+  const fileContractEntries: ContractConfigEntry[] = Array.isArray(file.contracts)
+    ? (file.contracts as Array<string | { id: string; retention?: RetentionPolicy }>).map((entry) =>
+        typeof entry === 'string' ? { id: entry } : { id: entry.id, ...(entry.retention ? { retention: entry.retention } : {}) },
+      )
+    : [];
+  const fileContractIds = fileContractEntries.length > 0 ? fileContractEntries.map((c) => c.id) : file.contractIds;
+
   const contractIds = pick<string[]>(
     'contractIds',
     contractIdsFlag,
     contractIdsEnv.length > 0 ? contractIdsEnv : undefined,
-    file.contractIds,
+    fileContractIds,
     [],
   );
+  const contracts: ContractConfigEntry[] =
+    fileContractEntries.length > 0
+      ? fileContractEntries.filter((c) => contractIds.includes(c.id)).concat(
+          contractIds.filter((id) => !fileContractEntries.some((c) => c.id === id)).map((id) => ({ id })),
+        )
+      : contractIds.map((id) => ({ id }));
+
+  const retention = file.retention && (file.retention.olderThanDays !== undefined || file.retention.beforeLedger !== undefined)
+    ? { ...file.retention }
+    : undefined;
 
   const pollIntervalMs = pick(
     'pollIntervalMs',
@@ -441,6 +527,7 @@ export function resolveConfig(
     sources.rpcHeaders = source as ConfigSources[string];
   }
 
+  if (retention !== undefined) sources.retention = 'file';
   const rpcCaFileRaw = pick(
     'rpcCaFile',
     overrides.rpcCaFile,
@@ -481,6 +568,8 @@ export function resolveConfig(
       undefined as string | undefined,
     ),
     contractIds,
+    contracts,
+    retention,
     dbPath: pick('dbPath', overrides.db, env.LENS_DB_PATH, file.dbPath, './data/lens.db'),
     dataDir: pick('dataDir', overrides.dataDir, env.LENS_DATA_DIR, file.dataDir, './data'),
     apiPort: pick('apiPort', overrides.port, optionalNumber(env.LENS_API_PORT), file.apiPort, 8080),
