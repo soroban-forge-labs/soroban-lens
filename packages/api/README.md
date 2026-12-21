@@ -499,11 +499,40 @@ The label appears as `label` on `/contracts` and `/contracts/{id}/stats`. A
 missing file means no labels; a file with invalid JSON or an invalid contract id
 stops the API at startup.
 
+A label can also stand in for a contract id: `/contracts/USDC%20SAC/events`,
+`/events?contractId=USDC%20SAC` and `/events?contractIds=USDC%20SAC,CABC…` all
+resolve it on the server, on every route that takes a contract id. A real
+contract id always wins over a label that looks like one, an exact label match
+wins over a case-insensitive one, and a label that is not configured is the usual
+`400 invalid_parameter`. If two contracts share a label the request fails with
+`409 ambiguous_label` and the message lists the matching ids, so the client can
+pick one.
+
 ### Response headers
 
 Every response carries `X-Content-Type-Options: nosniff` and
 `Referrer-Policy: no-referrer`. `/docs` also sends a `Content-Security-Policy`
 limited to what the Redoc page loads.
+
+### Raw XDR only: `?decode=false`
+
+A client that decodes XDR itself can ask for the events without the decoded
+payload. `?decode=false` leaves out `topics`, `value`, `typed` and `decodeError`
+and keeps `topicsXdr`, `valueXdr` and the event's metadata. It applies to
+`/events`, `/events/{id}`, `/contracts/{id}/events`, `?ids=` lookups and NDJSON,
+combines with `?fields=`, and skips the contract-spec lookup entirely. The
+default is `true`.
+
+### ScVal types: `?types=1`
+
+Decoded JSON loses whether a value was a symbol or a string, or a `u32` or an
+`i128`. `?types=1` (or `true`) adds `topicsScVal` and `valueScVal` to each event:
+the same values as a tree where every node is `{ "type": "symbol", "value": … }`.
+A `vec` holds a list of nodes and a `map` a list of `{ "key", "value" }` node
+pairs, so types survive at any depth, map keys included. Integers wider than 53
+bits stay decimal strings and bytes stay hex, as in `value`. An undecodable value
+comes back as `{ "type": "undecodable", "value": "<base64>" }`. It cannot be
+combined with `decode=false`.
 
 ### Filtering events
 

@@ -8,6 +8,7 @@ export type {
   JsonValue,
   RawEventInput,
   DecodedValue,
+  TypedScVal,
   LensEvent,
   EventQuery,
   EventPage,
@@ -67,6 +68,7 @@ export type { TransactionSource } from './transaction-sources.js';
 export {
   decodeEvent,
   decodeScVal,
+  decodeScValTyped,
   toJsonSafe,
   scValTypeName,
   topicKey,

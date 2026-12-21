@@ -424,6 +424,12 @@
           },
           {
             "$ref": "#/components/parameters/Pretty"
+          },
+          {
+            "$ref": "#/components/parameters/Decode"
+          },
+          {
+            "$ref": "#/components/parameters/Types"
           }
         ],
         "responses": {
@@ -559,6 +565,9 @@
           },
           "504": {
             "$ref": "#/components/responses/GatewayTimeout"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           }
         },
         "description": "Three situations used to look identical here. They no longer do: a contract this instance has never indexed an event for is `404`; a contract that is indexed but has no events matching the filters returns `200` with an empty `events` array and `emptyReason: \"no_matching_events\"`."
@@ -638,6 +647,9 @@
           },
           "504": {
             "$ref": "#/components/responses/GatewayTimeout"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           }
         }
       }
@@ -711,6 +723,9 @@
           },
           "504": {
             "$ref": "#/components/responses/GatewayTimeout"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           }
         }
       }
@@ -787,6 +802,9 @@
           },
           "504": {
             "$ref": "#/components/responses/GatewayTimeout"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           }
         }
       }
@@ -883,6 +901,9 @@
           },
           "504": {
             "$ref": "#/components/responses/GatewayTimeout"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           }
         }
       }
@@ -987,6 +1008,12 @@
           },
           {
             "$ref": "#/components/parameters/Pretty"
+          },
+          {
+            "$ref": "#/components/parameters/Decode"
+          },
+          {
+            "$ref": "#/components/parameters/Types"
           }
         ],
         "responses": {
@@ -1167,6 +1194,9 @@
           },
           "504": {
             "$ref": "#/components/responses/GatewayTimeout"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           }
         },
         "description": "Events across every contract, filtered and paged. Content negotiation (#449): send `Accept: text/csv` (or `?format=csv`) for a CSV stream of every matching event, written by the same serializer as `GET /contracts/{contractId}/events?format=csv`; `Accept: application/x-ndjson` streams NDJSON; anything else, including `*/*` and a browser's default `Accept`, gets the JSON page. When both are listed, the higher `q` wins, and `?format` wins over `Accept`. Responses carry `Vary: Accept`."
@@ -1240,6 +1270,12 @@
           },
           {
             "$ref": "#/components/parameters/Pretty"
+          },
+          {
+            "$ref": "#/components/parameters/Decode"
+          },
+          {
+            "$ref": "#/components/parameters/Types"
           }
         ],
         "responses": {
@@ -1426,6 +1462,9 @@
           },
           "504": {
             "$ref": "#/components/responses/GatewayTimeout"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           }
         }
       }
@@ -2548,7 +2587,7 @@
         "name": "contractId",
         "in": "path",
         "required": true,
-        "description": "Contract StrKey.",
+        "description": "Contract StrKey, or a label from `LENS_CONTRACT_LABELS`. A label shared by two contracts is rejected with 409.",
         "schema": {
           "$ref": "#/components/schemas/ContractIdString"
         }
@@ -2916,7 +2955,7 @@
       "ContractIds": {
         "name": "contractIds",
         "in": "query",
-        "description": "Comma-separated contract ids to match, at most 100 (the store's `MAX_CONTRACT_IDS`). Mutually exclusive with `contractId`.",
+        "description": "Comma-separated contract ids or labels to match, at most 100 (the store's `MAX_CONTRACT_IDS`). A label shared by two contracts is rejected with 409. Mutually exclusive with `contractId`.",
         "schema": {
           "type": "string"
         },
@@ -2937,7 +2976,7 @@
       "ContractIdFilter": {
         "name": "contractId",
         "in": "query",
-        "description": "Only events from this contract. Mutually exclusive with `contractIds`.",
+        "description": "Only events from this contract, given as a contract id or a label from `LENS_CONTRACT_LABELS`. A label shared by two contracts is rejected with 409. Mutually exclusive with `contractIds`.",
         "schema": {
           "$ref": "#/components/schemas/ContractIdString"
         }
@@ -2957,6 +2996,26 @@
           ]
         },
         "example": "1"
+      },
+      "Decode": {
+        "name": "decode",
+        "in": "query",
+        "required": false,
+        "description": "`false` leaves out everything decoded (`topics`, `value`, `typed` and `decodeError`) and returns only the raw XDR (`topicsXdr`, `valueXdr`) alongside the event's metadata. For clients that decode XDR themselves. The default is `true`. Cannot be combined with `types`.",
+        "schema": {
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "Types": {
+        "name": "types",
+        "in": "query",
+        "required": false,
+        "description": "`1` or `true` adds `topicsScVal` and `valueScVal`: every topic and the value as a tree in which each node carries its ScVal type, so a symbol is told from a string and a `u32` from an `i128` at any depth. Cannot be combined with `decode=false`.",
+        "schema": {
+          "type": "boolean",
+          "default": false
+        }
       }
     },
     "responses": {
@@ -3167,6 +3226,21 @@
             }
           }
         }
+      },
+      "Conflict": {
+        "description": "A contract label matches more than one contract (`ambiguous_label`). Repeat the request with a contract id.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          },
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        }
       }
     },
     "schemas": {
@@ -3301,6 +3375,16 @@
           },
           "typed": {
             "$ref": "#/components/schemas/TypedEvent"
+          },
+          "topicsScVal": {
+            "type": "array",
+            "description": "Only with `types=1`. Each topic as a tree that keeps the ScVal type of every nested value.",
+            "items": {
+              "$ref": "#/components/schemas/TypedScVal"
+            }
+          },
+          "valueScVal": {
+            "$ref": "#/components/schemas/TypedScVal"
           },
           "decodeError": {
             "type": "string",
@@ -4467,6 +4551,43 @@
             "description": "The request's `X-Request-Id`."
           }
         }
+      },
+      "TypedScVal": {
+        "type": "object",
+        "description": "A decoded ScVal that keeps its type at every level. Scalars carry the same JSON-safe value as `DecodedValue`; a `vec` carries a list of nodes; a `map` carries a list of `{ key, value }` node pairs, so key types survive too. `undecodable` means the XDR could not be parsed and `value` is the raw base64.",
+        "required": [
+          "type",
+          "value"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "description": "ScVal arm, lower-cased: `symbol`, `string`, `u32`, `i128`, `address`, `vec`, `map`, ...",
+            "examples": [
+              "symbol",
+              "u32",
+              "vec"
+            ]
+          },
+          "value": {
+            "description": "A JSON-safe scalar, an array of `TypedScVal` (for `vec`), or an array of `{ key, value }` pairs of `TypedScVal` (for `map`)."
+          }
+        },
+        "examples": [
+          {
+            "type": "vec",
+            "value": [
+              {
+                "type": "symbol",
+                "value": "transfer"
+              },
+              {
+                "type": "u32",
+                "value": 5
+              }
+            ]
+          }
+        ]
       }
     },
     "securitySchemes": {

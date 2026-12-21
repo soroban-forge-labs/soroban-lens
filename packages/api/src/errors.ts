@@ -33,6 +33,7 @@ const TITLES: Record<number, string> = {
   403: 'Forbidden',
   404: 'Not Found',
   405: 'Method Not Allowed',
+  409: 'Conflict',
   413: 'Payload Too Large',
   429: 'Too Many Requests',
   500: 'Internal Server Error',
@@ -83,6 +84,11 @@ export class ApiError extends Error {
 
   static notFound(message: string): ApiError {
     return new ApiError(404, 'not_found', message);
+  }
+
+  /** The request names something that matches more than one thing. */
+  static conflict(code: string, message: string, parameter?: string): ApiError {
+    return new ApiError(409, code, message, parameter);
   }
 
   /** No valid API key was presented. */

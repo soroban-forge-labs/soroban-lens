@@ -1,6 +1,7 @@
 import { MAX_QUERY_LIMIT, MAX_CONTRACT_IDS, parseMuxedAddress } from '@soroban-lens/store';
 import type { EventQuery, TimeBucket } from '@soroban-lens/store';
 import { ApiError } from './errors.js';
+import type { ContractResolver } from './labels.js';
 
 /** Contract ids are StrKey: 'C' followed by 55 base32 characters. */
 const CONTRACT_ID = /^C[A-Z2-7]{55}$/;
@@ -62,7 +63,7 @@ function intParam(params: URLSearchParams, name: string): number | undefined {
   return value;
 }
 
-function boolParam(params: URLSearchParams, name: string): boolean | undefined {
+export function boolParam(params: URLSearchParams, name: string): boolean | undefined {
   const raw = params.get(name);
   if (raw === null || raw === '') return undefined;
   if (raw === 'true' || raw === '1') return true;
@@ -111,7 +112,7 @@ export function parseLimit(params: URLSearchParams): number | undefined {
   return limit;
 }
 
-export function parseEventQuery(params: URLSearchParams): EventQuery {
+export function parseEventQuery(params: URLSearchParams, resolve: ContractResolver = (ref) => ref): EventQuery {
   const limit = parseLimit(params);
 
   const indexedAfterRaw = params.get('indexedAfter');
@@ -217,8 +218,8 @@ export function parseEventQuery(params: URLSearchParams): EventQuery {
   if (contractIdRaw && contractIdsRaw) {
     throw ApiError.badRequest('Use either "contractId" or "contractIds", not both.', 'contractIds');
   }
-  const contractId = contractIdRaw ? assertContractId(contractIdRaw) : undefined;
-  const contractIds = parseContractIds(contractIdsRaw);
+  const contractId = contractIdRaw ? assertContractId(resolve(contractIdRaw)) : undefined;
+  const contractIds = parseContractIds(contractIdsRaw, resolve);
 
   const type = params.get('type') ?? undefined;
   if (type !== undefined && type !== 'contract' && type !== 'system') {
@@ -517,9 +518,9 @@ export function parseEventQueryObject(input: unknown): EventQuery {
 }
 
 /** A comma-separated `contractIds` list: validated, de-duplicated and capped at MAX_CONTRACT_IDS. */
-function parseContractIds(raw: string | null): string[] | undefined {
+function parseContractIds(raw: string | null, resolve: ContractResolver): string[] | undefined {
   if (raw === null || raw === '') return undefined;
-  const ids = [...new Set(raw.split(',').map((id) => id.trim()).filter((id) => id !== ''))];
+  const ids = [...new Set(raw.split(',').map((id) => resolve(id.trim(), 'contractIds')).filter((id) => id !== ''))];
   if (ids.length === 0) return undefined;
   if (ids.length > MAX_CONTRACT_IDS) {
     throw ApiError.badRequest(
@@ -629,6 +630,8 @@ export const EVENT_FIELDS = [
   'decodeError',
   'indexedAt',
   'typed',
+  'topicsScVal',
+  'valueScVal',
 ] as const;
 
 /**

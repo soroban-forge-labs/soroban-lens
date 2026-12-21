@@ -5,8 +5,8 @@ import {
   decodeAddressToMuxedAccount,
   extractBaseAddress,
 } from '@stellar/stellar-sdk';
+import type { DecodedValue, JsonValue, LensEvent, RawEventInput, TypedScVal } from './types.js';
 import { Worker } from 'node:worker_threads';
-import type { DecodedValue, JsonValue, LensEvent, RawEventInput } from './types.js';
 
 /**
  * Turn a base64 XDR `ScVal` into a JSON-safe `{ type, value }` pair.
@@ -24,6 +24,29 @@ import type { DecodedValue, JsonValue, LensEvent, RawEventInput } from './types.
 export function decodeScVal(base64: string): DecodedValue {
   const scv = xdr.ScVal.fromXDR(base64, 'base64');
   return { type: scValTypeName(scv), value: scValToJson(scv) };
+}
+
+/**
+ * Decode a base64 XDR `ScVal` keeping the ScVal type of every nested value
+ * (#463). `decodeScVal` reports the type of the root only, so a symbol inside a
+ * vec and a string inside a vec both come out as plain JSON strings; this tree
+ * does not lose that. Scalars render exactly as `decodeScVal` renders them.
+ */
+export function decodeScValTyped(base64: string): TypedScVal {
+  return scValToTyped(xdr.ScVal.fromXDR(base64, 'base64'));
+}
+
+function scValToTyped(scv: unknown): TypedScVal {
+  const type = scValTypeName(scv);
+  if (type === 'vec') {
+    const elements = ((scv as xdr.ScValVec).value as unknown[] | null | undefined) ?? [];
+    return { type, value: elements.map(scValToTyped) };
+  }
+  if (type === 'map') {
+    const entries = ((scv as xdr.ScValMap).value as xdr.ScMapEntry[] | null | undefined) ?? [];
+    return { type, value: entries.map((entry) => ({ key: scValToTyped(entry.key), value: scValToTyped(entry.val) })) };
+  }
+  return { type, value: scValToJson(scv) };
 }
 
 /**
