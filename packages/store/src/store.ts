@@ -141,6 +141,13 @@ export interface EventStore {
    */
   countByTimeBucket(query: EventQuery, bucket: TimeBucket): Promise<TimeBucketCount[]>;
 
+  /**
+   * Top addresses by event count, grouped by an address-typed field.
+   * `field` can be `topic0`..`topic3` or `value`.
+   * `limit` caps the number of results.
+   */
+  listTopAddresses(contractId: string, field: string, limit?: number): Promise<{ address: string; count: number }[]>;
+
   getStats(): Promise<StoreStats>;
 
   /**

@@ -653,6 +653,30 @@ export class PostgresEventStore implements EventStore {
     }));
   }
 
+  async listTopAddresses(
+    contractId: string,
+    field: string,
+    limit?: number,
+  ): Promise<{ address: string; count: number }[]> {
+    const normalizedLimit = normaliseLimit(limit ?? 50);
+    const validFields = ['topic0', 'topic1', 'topic2', 'topic3', 'value'];
+    if (!validFields.includes(field)) {
+      throw new RangeError(
+        `'field' must be one of ${validFields.join(', ')}, got "${field}".`,
+      );
+    }
+    const { rows } = await this.#pool.query(
+      `SELECT ${field} AS address, COUNT(*)::int AS count
+       FROM events
+       WHERE contract_id = $1 AND ${field} IS NOT NULL
+       GROUP BY ${field}
+       ORDER BY count DESC, address COLLATE "C" ASC
+       LIMIT $2`,
+      [contractId, normalizedLimit],
+    );
+    return rows.map((r) => ({ address: String(r['address']), count: Number(r['count']) }));
+  }
+
   async listTopics(
     contractId: string,
     options: number | ListTopicsOptions = {},
