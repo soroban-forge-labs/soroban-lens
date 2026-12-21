@@ -16,8 +16,21 @@ export type {
   ChunkState,
 } from './types.js';
 
-export { LensRpcClient, buildFilters, compareRawEvents, MAX_PAGE_SIZE, MAX_CONTRACT_IDS_PER_FILTER } from './rpc-client.js';
-export type { RpcClientOptions, GetEventsArgs, GetEventsChunkedArgs, ChunkedEventBatch } from './rpc-client.js';
+export {
+  LensRpcClient,
+  buildFilters,
+  compareRawEvents,
+  MAX_PAGE_SIZE,
+  MAX_CONTRACT_IDS_PER_FILTER,
+  DEFAULT_RPC_REQUEST_TIMEOUT_MS,
+} from './rpc-client.js';
+export type {
+  RpcClientOptions,
+  RpcTransportOptions,
+  GetEventsArgs,
+  GetEventsChunkedArgs,
+  ChunkedEventBatch,
+} from './rpc-client.js';
 
 export {
   EventPoller,
@@ -28,8 +41,9 @@ export {
   APPROX_LEDGER_SECONDS,
   DEFAULT_POLL_INTERVAL_MS,
   DEFAULT_MAX_POLL_INTERVAL_MS,
+  DEFAULT_SUMMARY_INTERVAL_MS,
 } from './poller.js';
-export type { PollerDeps, PollerProgress } from './poller.js';
+export type { PollerDeps, PollerProgress, SummaryLogEntry } from './poller.js';
 
 export {
   measureClockSkew,

@@ -44,6 +44,24 @@ export interface LensConfig {
   maxPollIntervalMs: number;
   /** Extra headers for every RPC request. Values are secrets — never log them. */
   rpcHeaders: Record<string, string>;
+  /**
+   * Path to a PEM CA bundle used to verify the RPC endpoint's TLS certificate
+   * (#378). Undefined falls back to Node's default trust store, which honours
+   * `NODE_EXTRA_CA_CERTS`.
+   */
+  rpcCaFile: string | undefined;
+  /**
+   * Per-request RPC timeout in milliseconds, separate from the retry budget
+   * (#379). A request that exceeds it is aborted and counted as a retryable
+   * error. `LENS_RPC_REQUEST_TIMEOUT_MS`, default 30 000.
+   */
+  rpcRequestTimeoutMs: number;
+  /**
+   * How often to log a per-stream summary line (events indexed, current ledger
+   * and lag) at `info` level (#380). `LENS_SUMMARY_INTERVAL_MS`, default
+   * 300 000 (5 minutes); 0 disables the heartbeat.
+   */
+  summaryIntervalMs: number;
   /** Retry tuning passed straight to the ingest client. */
   retry: { attempts: number; baseDelayMs: number; maxDelayMs: number };
   /**
@@ -103,6 +121,9 @@ export interface ConfigOverrides {
   pollInterval?: number | undefined;
   maxPollInterval?: number | undefined;
   rpcHeaders?: string[] | undefined;
+  rpcCaFile?: string | undefined;
+  rpcRequestTimeout?: number | undefined;
+  summaryInterval?: number | undefined;
   retryAttempts?: number | undefined;
   retryBaseDelay?: number | undefined;
   retryMaxDelay?: number | undefined;
@@ -133,6 +154,9 @@ export interface LensConfigFile {
   pollIntervalMs?: number;
   pollMaxIntervalMs?: number;
   rpcHeaders?: string[];
+  rpcCaFile?: string;
+  rpcRequestTimeoutMs?: number;
+  summaryIntervalMs?: number;
   retryAttempts?: number;
   retryBaseDelayMs?: number;
   retryMaxDelayMs?: number;
@@ -223,6 +247,9 @@ const CONFIG_FILE_KEYS: Record<keyof LensConfigFile, 'string' | 'number' | 'bool
   pollIntervalMs: 'number',
   pollMaxIntervalMs: 'number',
   rpcHeaders: 'string[]',
+  rpcCaFile: 'string',
+  rpcRequestTimeoutMs: 'number',
+  summaryIntervalMs: 'number',
   retryAttempts: 'number',
   retryBaseDelayMs: 'number',
   retryMaxDelayMs: 'number',
@@ -231,6 +258,11 @@ const CONFIG_FILE_KEYS: Record<keyof LensConfigFile, 'string' | 'number' | 'bool
   maxDbSizeBytes: 'number',
   pruneIntervalMs: 'number',
 };
+
+/** Numeric config keys that must be strictly positive when set. */
+const POSITIVE_NUMBER_KEYS = new Set<keyof LensConfigFile>(['rpcRequestTimeoutMs']);
+/** Numeric config keys that must be zero or greater when set. */
+const NON_NEGATIVE_NUMBER_KEYS = new Set<keyof LensConfigFile>(['summaryIntervalMs']);
 
 /**
  * Validate a parsed config file against the published schema. Returns a list
@@ -253,6 +285,10 @@ export function validateConfigFile(value: Record<string, unknown>): string[] {
     } else if (expected === 'number') {
       if (typeof raw !== 'number' || !Number.isFinite(raw)) {
         errors.push(`"${key}" must be a number`);
+      } else if (POSITIVE_NUMBER_KEYS.has(key as keyof LensConfigFile) && raw <= 0) {
+        errors.push(`"${key}" must be greater than 0`);
+      } else if (NON_NEGATIVE_NUMBER_KEYS.has(key as keyof LensConfigFile) && raw < 0) {
+        errors.push(`"${key}" must be 0 or greater`);
       }
     } else if (typeof raw !== expected) {
       errors.push(`"${key}" must be a ${expected}`);
@@ -396,6 +432,35 @@ export function resolveConfig(
     sources.rpcHeaders = source as ConfigSources[string];
   }
 
+  const rpcCaFileRaw = pick(
+    'rpcCaFile',
+    overrides.rpcCaFile,
+    env.LENS_RPC_CA_FILE,
+    file.rpcCaFile,
+    undefined as string | undefined,
+  );
+  const rpcCaFile = rpcCaFileRaw !== undefined && rpcCaFileRaw.trim() !== ''
+    ? resolvePath(cwd, rpcCaFileRaw.trim())
+    : undefined;
+
+  const rpcRequestTimeoutEnv = optionalNumber(env.LENS_RPC_REQUEST_TIMEOUT_MS);
+  const rpcRequestTimeoutMs = pick(
+    'rpcRequestTimeoutMs',
+    overrides.rpcRequestTimeout,
+    rpcRequestTimeoutEnv !== undefined && rpcRequestTimeoutEnv > 0 ? rpcRequestTimeoutEnv : undefined,
+    file.rpcRequestTimeoutMs !== undefined && file.rpcRequestTimeoutMs > 0 ? file.rpcRequestTimeoutMs : undefined,
+    30_000,
+  );
+
+  const summaryIntervalEnv = optionalNumber(env.LENS_SUMMARY_INTERVAL_MS);
+  const summaryIntervalMs = pick(
+    'summaryIntervalMs',
+    overrides.summaryInterval,
+    summaryIntervalEnv !== undefined && summaryIntervalEnv >= 0 ? summaryIntervalEnv : undefined,
+    file.summaryIntervalMs !== undefined && file.summaryIntervalMs >= 0 ? file.summaryIntervalMs : undefined,
+    300_000,
+  );
+
   return {
     network: resolveNetwork(networkName, rpcUrls[0]),
     rpcUrls,
@@ -426,6 +491,9 @@ export function resolveConfig(
     pollIntervalMs,
     maxPollIntervalMs,
     rpcHeaders,
+    rpcCaFile,
+    rpcRequestTimeoutMs,
+    summaryIntervalMs,
     retry: {
       attempts: pick(
         'retryAttempts',

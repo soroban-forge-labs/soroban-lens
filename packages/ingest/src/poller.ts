@@ -239,6 +239,8 @@ export const DEFAULT_POLL_INTERVAL_MS = 2000;
 export const DEFAULT_MAX_POLL_INTERVAL_MS = 30_000;
 export const DEFAULT_STALLED_THRESHOLD_MS = 60_000;
 export const DEFAULT_CHUNK_CONCURRENCY = 4;
+/** How often a one-line-per-stream summary is logged (#380). */
+export const DEFAULT_SUMMARY_INTERVAL_MS = 60_000;
 
 export interface PollerProgress {
   cursor: string;
@@ -488,8 +490,13 @@ export class EventPoller {
     const baseIdleMs = this.#options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     const maxIdleMs = this.#options.maxPollIntervalMs ?? Math.max(baseIdleMs, DEFAULT_MAX_POLL_INTERVAL_MS);
     assertIdlePollingIntervals(baseIdleMs, maxIdleMs);
+    const summaryIntervalMs = this.#options.summaryIntervalMs ?? DEFAULT_SUMMARY_INTERVAL_MS;
+    if (!Number.isFinite(summaryIntervalMs) || summaryIntervalMs <= 0) {
+      throw new RangeError('summaryIntervalMs must be a finite, positive number');
+    }
     await this.#verifyNetworkPassphraseIfConfigured();
     let idleMs = baseIdleMs;
+    let lastSummaryAt = this.#now();
 
     const eventType = this.#options.eventType ?? 'contract';
     const contractIds = this.#options.contractIds;
@@ -502,6 +509,12 @@ export class EventPoller {
       startLedger: number | undefined;
       /** Bounded runs only: saw its short page, so it is never polled again. */
       done: boolean;
+      /** Events indexed since the last summary line (#380). */
+      eventsSinceSummary: number;
+      /** Last ledger this stream advanced to, for the summary line. */
+      lastLedger: number;
+      /** Lag in ledgers behind the node's tip, for the summary line. */
+      lagLedgers: number;
     }
 
     const filterOpts = { eventType, topics: this.#options.topics };
@@ -520,6 +533,9 @@ export class EventPoller {
           cursor: undefined as string | undefined,
           startLedger: undefined as number | undefined,
           done: false,
+          eventsSinceSummary: 0,
+          lastLedger: 0,
+          lagLedgers: 0,
         }))
       : [{
           contractId: '*',
@@ -528,6 +544,9 @@ export class EventPoller {
           cursor: undefined as string | undefined,
           startLedger: undefined as number | undefined,
           done: false,
+          eventsSinceSummary: 0,
+          lastLedger: 0,
+          lagLedgers: 0,
         }];
 
     this.#activeStreams.clear();
@@ -724,14 +743,18 @@ export class EventPoller {
       }
 
       for (const r of results) {
+        const streamLedger = r.batch.events.at(-1)?.ledger ?? r.batch.latestLedger;
         await this.#cursors.save(r.stream.key, {
           cursor: r.batch.cursor,
-          ledger: r.batch.events.at(-1)?.ledger ?? r.batch.latestLedger,
+          ledger: streamLedger,
           updatedAt: new Date().toISOString(),
           retention: { latestLedger: r.batch.latestLedger, oldestLedger: r.batch.oldestLedger },
         });
         r.stream.cursor = r.batch.cursor;
         r.stream.startLedger = undefined;
+        r.stream.lastLedger = streamLedger;
+        r.stream.lagLedgers = Math.max(0, r.batch.latestLedger - streamLedger);
+        r.stream.eventsSinceSummary += r.batch.events.length;
       }
 
       if (this.#metrics) {
@@ -761,6 +784,20 @@ export class EventPoller {
         } catch (error) {
           this.#log(`onPoll callback failed: ${error instanceof Error ? error.message : String(error)}`);
         }
+      }
+
+      // Periodic heartbeat (#380): one line per stream, even when quiet, so
+      // operators can tell indexing is alive without turning on debug logs.
+      const summaryNow = this.#now();
+      if (summaryNow - lastSummaryAt >= summaryIntervalMs) {
+        for (const s of streams) {
+          this.#log(
+            `summary [${s.contractId}] events=${s.eventsSinceSummary} ` +
+              `ledger=${s.lastLedger} lag=${s.lagLedgers}`,
+          );
+          s.eventsSinceSummary = 0;
+        }
+        lastSummaryAt = summaryNow;
       }
 
       if (allEvents.length > 0) idleMs = baseIdleMs;

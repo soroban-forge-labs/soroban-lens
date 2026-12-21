@@ -152,6 +152,42 @@ export interface PollerOptions {
    * event-count limit is reached (#370). Defaults to 8 MiB (8 * 1024 * 1024).
    */
   maxBatchBytes?: number;
+  /**
+   * How often to emit a periodic per-stream summary line at `info` level
+   * (#380). Each summary reports the number of events indexed since the last
+   * summary, the current ledger, and the lag behind the tip. Defaults to
+   * 60000 ms (one minute); 0 disables the summary.
+   */
+  summaryIntervalMs?: number;
+  /**
+   * Clock used to schedule and timestamp summaries, in milliseconds since the
+   * epoch. Defaults to `Date.now`. Injecting a fake clock makes the periodic
+   * summary testable without waiting on wall time.
+   */
+  now?: () => number;
+  /**
+   * Sink for periodic summary lines. Defaults to writing one `info`-level line
+   * per stream to the console. Receives the summary payload so callers can
+   * route it to their own logger.
+   */
+  onSummary?: (summary: StreamSummary) => void;
+}
+
+/**
+ * One periodic per-stream summary line (#380).
+ *
+ * Emitted every `summaryIntervalMs` while the poller is running, so operators
+ * get a heartbeat at `info` level instead of silence or noise.
+ */
+export interface StreamSummary {
+  /** Events indexed since the previous summary. */
+  eventsIndexed: number;
+  /** Current ledger the stream has reached. */
+  currentLedger: number;
+  /** How far behind the RPC tip the stream is, in ledgers. */
+  lag: number;
+  /** Milliseconds since the epoch when the summary was produced. */
+  timestampMs: number;
 }
 
 /**
