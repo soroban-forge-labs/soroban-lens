@@ -200,6 +200,8 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
     metrics,
     rpcUrls: config.rpcUrls,
     ...(Object.keys(config.rpcHeaders).length > 0 ? { headers: config.rpcHeaders } : {}),
+    ...(config.rpc.caFile ? { caFile: config.rpc.caFile } : {}),
+    ...(config.rpc.requestTimeoutMs !== undefined ? { requestTimeoutMs: config.rpc.requestTimeoutMs } : {}),
     retry: {
       ...config.retry,
       onRetry: (attempt, delay, error) =>
@@ -226,6 +228,7 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
       ...(config.endLedger !== undefined ? { endLedger: config.endLedger } : {}),
       ...(config.topics && config.topics.length > 0 ? { topics: config.topics } : {}),
       ...(config.eventType !== undefined ? { eventType: config.eventType } : {}),
+      ...(config.summaryIntervalMs !== undefined ? { summaryIntervalMs: config.summaryIntervalMs } : {}),
     },
     {
       client,
@@ -234,6 +237,8 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
       reorgStore: new StoreBackedReorgs(store, config.contractIds),
       ...(options.signal ? { signal: options.signal } : {}),
       log,
+      // Periodic per-stream summary lines at info level (#380).
+      info: log,
       // Written on every completed poll, even when the page yielded no events,
       // so a quiet contract at the tip does not look unhealthy (#207).
       onPoll: (progress) => writeHeartbeat(progress.cursorKey, progress.ledger, progress.latestLedger),

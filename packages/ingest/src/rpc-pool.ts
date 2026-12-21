@@ -43,7 +43,8 @@ export class FailoverRpcClient {
     if (options.rpcUrls.length === 0) throw new Error('at least one RPC URL is required');
     this.#urls = [...new Set(options.rpcUrls)];
     this.#labels = this.#urls.map(redactRpcUrl);
-    this.#clients = this.#urls.map((rpcUrl) => new LensRpcClient({ ...options, rpcUrl }));
+    const { rpcUrls: _rpcUrls, failureThreshold: _failureThreshold, recoveryCheckMs: _recoveryCheckMs, metrics: _metrics, ...clientOptions } = options;
+    this.#clients = this.#urls.map((rpcUrl) => new LensRpcClient({ ...clientOptions, rpcUrl }));
     this.#threshold = Math.max(1, options.failureThreshold ?? 3);
     this.#recoveryMs = Math.max(0, options.recoveryCheckMs ?? 10_000);
     this.#metrics = options.metrics;

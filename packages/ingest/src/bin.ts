@@ -97,6 +97,12 @@ Options:
                            at most 4 segments, though events may carry more.
       --rpc-header <h>     'Name: value' header for the RPC. Repeatable.
                            Values are redacted in all output.
+      --rpc-ca-file <path> PEM file with extra CA certificate(s) for the RPC
+                           (e.g. a private node behind an internal CA).
+      --rpc-request-timeout-ms <ms>  Abort a single RPC request after this long
+                           (default: 30000). Counts as a retryable error.
+      --summary-interval-ms <ms>  Log one summary line per stream every N ms
+                           (default: 60000; 0 disables).
       --retry-attempts <n> Total RPC attempts including the first (default: 5).
       --retry-base-delay <ms>  First retry delay (default: 250).
       --retry-max-delay <ms>   Ceiling on any one retry delay (default: 30000).
@@ -112,9 +118,11 @@ Environment:
   LENS_NETWORK, LENS_RPC_URL, LENS_CONTRACT_IDS (comma separated), LENS_DATA_DIR
   LENS_POLL_INTERVAL_MS, LENS_POLL_MAX_INTERVAL_MS
   LENS_RPC_HEADERS (comma separated 'Name: value' pairs)
+  LENS_RPC_CA_FILE, LENS_RPC_REQUEST_TIMEOUT_MS, LENS_SUMMARY_INTERVAL_MS
   LENS_RETRY_ATTEMPTS, LENS_RETRY_BASE_DELAY_MS, LENS_RETRY_MAX_DELAY_MS
   LENS_STALLED_THRESHOLD_MS
   LENS_METRICS_PORT, LENS_METRICS_HOST
+  HTTPS_PROXY, HTTP_PROXY, NO_PROXY (inherited from the environment for RPC requests)
 
 Examples:
   # Testnet native XLM contract, 20 events, then exit
@@ -140,6 +148,9 @@ async function main(argv: string[]): Promise<number> {
       topic: { type: 'string', multiple: true },
       topics: { type: 'string', multiple: true },
       'rpc-header': { type: 'string', multiple: true },
+      'rpc-ca-file': { type: 'string' },
+      'rpc-request-timeout-ms': { type: 'string' },
+      'summary-interval-ms': { type: 'string' },
       'retry-attempts': { type: 'string' },
       'retry-base-delay': { type: 'string' },
       'retry-max-delay': { type: 'string' },
@@ -165,6 +176,8 @@ async function main(argv: string[]): Promise<number> {
   let pollInterval: number | undefined;
   let maxPollInterval: number | undefined;
   let maxEvents: number | undefined;
+  let rpcRequestTimeoutMs: number | undefined;
+  let summaryIntervalMs: number | undefined;
   try {
     startLedger = parseNumericFlag('--start-ledger', values['start-ledger'], 1);
     endLedger = parseEndLedger(values['end-ledger']);
@@ -176,6 +189,16 @@ async function main(argv: string[]): Promise<number> {
       0,
     );
     maxEvents = parseNumericFlag('--max-events', values['max-events'], 1);
+    rpcRequestTimeoutMs = parseNumericFlag(
+      '--rpc-request-timeout-ms',
+      values['rpc-request-timeout-ms'] ?? process.env.LENS_RPC_REQUEST_TIMEOUT_MS,
+      1,
+    );
+    summaryIntervalMs = parseNumericFlag(
+      '--summary-interval-ms',
+      values['summary-interval-ms'] ?? process.env.LENS_SUMMARY_INTERVAL_MS,
+      0,
+    );
   } catch (error) {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
     return 2;
@@ -255,12 +278,16 @@ async function main(argv: string[]): Promise<number> {
     ...numeric('maxDelayMs', values['retry-max-delay'] ?? process.env.LENS_RETRY_MAX_DELAY_MS),
   };
 
+  const caFile = values['rpc-ca-file'] ?? process.env.LENS_RPC_CA_FILE;
+
   const port = parseMetricsPort(values['metrics-port'] ?? process.env.LENS_METRICS_PORT);
   const metrics = new IngestMetrics();
   const client = new LensRpcClient({
     metrics,
     rpcUrl: network.rpcUrl,
     ...(Object.keys(headers).length > 0 ? { headers } : {}),
+    ...(caFile !== undefined && caFile.trim() !== '' ? { caFile } : {}),
+    ...(rpcRequestTimeoutMs !== undefined ? { requestTimeoutMs: rpcRequestTimeoutMs } : {}),
     retry: {
       ...retry,
       onRetry: (attempt, delay, error) =>
@@ -299,6 +326,7 @@ async function main(argv: string[]): Promise<number> {
       ...(pageSize !== undefined ? { pageSize } : {}),
       ...(pollInterval !== undefined ? { pollIntervalMs: pollInterval } : {}),
       ...(maxPollInterval !== undefined ? { maxPollIntervalMs: maxPollInterval } : {}),
+      ...(summaryIntervalMs !== undefined ? { summaryIntervalMs } : {}),
       ...numeric('stalledThresholdMs', values['stalled-threshold'] ?? process.env.LENS_STALLED_THRESHOLD_MS),
     },
     {

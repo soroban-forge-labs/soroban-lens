@@ -1,8 +1,13 @@
+import { readFileSync } from 'node:fs';
 import { rpc } from '@stellar/stellar-sdk';
+import { Agent, ProxyAgent, fetch as undiciFetch, type Dispatcher } from 'undici';
 import type { EventBatch, EventFilter, EventType, RawEvent, RetentionState } from './types.js';
 import { withRetry, type RetryOptions } from './retry.js';
 import type { IngestMetrics } from './metrics.js';
 import { measureClockSkew, type ClockSkew } from './clock-skew.js';
+
+/** Default per-request timeout in milliseconds. 0 disables. */
+export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 
 export interface RpcClientOptions {
   rpcUrl: string;
@@ -10,9 +15,88 @@ export interface RpcClientOptions {
   allowHttp?: boolean;
   /** Per-request timeout in seconds, passed through to the SDK. 0 disables. */
   timeoutSeconds?: number;
+  /**
+   * Per-request timeout in milliseconds, enforced with an `AbortSignal` and
+   * counted as a retryable error. Defaults to `DEFAULT_REQUEST_TIMEOUT_MS`
+   * (30_000 ms). 0 disables.
+   */
+  requestTimeoutMs?: number;
+  /**
+   * Path to a PEM file containing a custom CA certificate for the RPC node
+   * (e.g. a self-hosted node behind an internal CA). When unset, Node's default
+   * trust store is used, which already honours `NODE_EXTRA_CA_CERTS`.
+   */
+  caFile?: string;
   headers?: Record<string, string>;
   retry?: RetryOptions;
   metrics?: IngestMetrics;
+}
+
+/** Case-insensitive lookup of a proxy-related environment variable. */
+function readEnv(name: string): string | undefined {
+  const direct = process.env[name];
+  if (direct !== undefined && direct !== '') return direct;
+  const lower = name.toLowerCase();
+  for (const [key, value] of Object.entries(process.env)) {
+    if (key.toLowerCase() === lower && value !== undefined && value !== '') return value;
+  }
+  return undefined;
+}
+
+/** True when `host` matches one of the comma-separated `NO_PROXY` entries. */
+function matchesNoProxy(host: string, noProxy: string | undefined): boolean {
+  if (!noProxy) return false;
+  const hostname = host.toLowerCase();
+  for (const rawEntry of noProxy.split(',')) {
+    const entry = rawEntry.trim().toLowerCase();
+    if (entry === '') continue;
+    if (entry === '*') return true;
+    // Strip an optional leading dot and any :port suffix.
+    const withoutPort = entry.replace(/:\d+$/, '');
+    const suffix = withoutPort.startsWith('.') ? withoutPort.slice(1) : withoutPort;
+    if (hostname === suffix || hostname.endsWith(`.${suffix}`)) return true;
+  }
+  return false;
+}
+
+/** Resolve the proxy URL for a target URL, honouring `NO_PROXY`. */
+function resolveProxyUrl(targetUrl: string): string | undefined {
+  let parsed: URL;
+  try {
+    parsed = new URL(targetUrl);
+  } catch {
+    return undefined;
+  }
+  if (matchesNoProxy(parsed.hostname, readEnv('NO_PROXY'))) return undefined;
+  if (parsed.protocol === 'https:') {
+    return readEnv('HTTPS_PROXY') ?? readEnv('HTTP_PROXY');
+  }
+  return readEnv('HTTP_PROXY') ?? readEnv('HTTPS_PROXY');
+}
+
+/** Build the undici dispatcher for the RPC client, or undefined for defaults. */
+function buildDispatcher(rpcUrl: string, caFile: string | undefined): Dispatcher | undefined {
+  const proxyUrl = resolveProxyUrl(rpcUrl);
+  const ca = caFile ? readFileSync(caFile, 'utf8') : undefined;
+  if (proxyUrl) {
+    return new ProxyAgent({
+      uri: proxyUrl,
+      ...(ca ? { requestTls: { ca } } : {}),
+    });
+  }
+  if (ca) {
+    return new Agent({ connect: { ca } });
+  }
+  return undefined;
+}
+
+/** Error raised when a single RPC request exceeds `requestTimeoutMs`. */
+export class RpcRequestTimeoutError extends Error {
+  readonly code = 'ETIMEDOUT';
+  constructor(timeoutMs: number) {
+    super(`RPC request timed out after ${timeoutMs}ms`);
+    this.name = 'RpcRequestTimeoutError';
+  }
 }
 
 export interface GetEventsArgs {
@@ -57,17 +141,59 @@ export class LensRpcClient {
   readonly rpcUrl: string;
   readonly #retry: RetryOptions;
   readonly #metrics: IngestMetrics | undefined;
+  readonly #requestTimeoutMs: number;
+  readonly #dispatcher: Dispatcher | undefined;
   readonly #server: rpc.Server;
 
   constructor(options: RpcClientOptions) {
     this.rpcUrl = options.rpcUrl;
+    this.#requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    this.#dispatcher = buildDispatcher(options.rpcUrl, options.caFile);
     this.#server = new rpc.Server(options.rpcUrl, {
       allowHttp: options.allowHttp ?? options.rpcUrl.startsWith('http://'),
       timeout: (options.timeoutSeconds ?? 30) * 1000,
       ...(options.headers ? { headers: options.headers } : {}),
+      ...(this.#dispatcher ? { fetch: this.#makeFetch() } : {}),
     });
     this.#retry = options.retry ?? {};
     this.#metrics = options.metrics;
+  }
+
+  /**
+   * Wrap undici's fetch so every RPC request goes through our dispatcher
+   * (proxy and/or custom CA) and is bounded by a per-request `AbortSignal`.
+   */
+  #makeFetch(): typeof fetch {
+    const dispatcher = this.#dispatcher;
+    const timeoutMs = this.#requestTimeoutMs;
+    return (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const controller = new AbortController();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const external = init?.signal;
+      const onExternalAbort = (): void => controller.abort(external?.reason);
+      if (external) {
+        if (external.aborted) controller.abort(external.reason);
+        else external.addEventListener('abort', onExternalAbort, { once: true });
+      }
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => controller.abort(new RpcRequestTimeoutError(timeoutMs)), timeoutMs);
+      }
+      try {
+        return (await undiciFetch(input as string, {
+          ...init,
+          signal: controller.signal,
+          ...(dispatcher ? { dispatcher } : {}),
+        })) as unknown as Response;
+      } catch (error) {
+        if (controller.signal.aborted && controller.signal.reason instanceof RpcRequestTimeoutError) {
+          throw controller.signal.reason;
+        }
+        throw error;
+      } finally {
+        if (timer) clearTimeout(timer);
+        external?.removeEventListener('abort', onExternalAbort);
+      }
+    }) as typeof fetch;
   }
 
   async #attempt<T>(
