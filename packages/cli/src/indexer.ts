@@ -324,6 +324,8 @@ export function writeHeartbeat(streamKey: string, ledger: number, latestLedger: 
   }
 }
 
+import { pageRetryFromEnv, pageStoreFromEnv } from './page-store.js';
+
 /**
  * Prunes oldest ledgers in chunks until the database (+ WAL) fits under
  * `sizeBytes`, then checkpoints to reclaim space. Returns the number of
@@ -425,6 +427,10 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
       ...(config.summaryIntervalMs !== undefined ? { summaryIntervalMs: config.summaryIntervalMs } : {}),
     },
     {
+      // Each page is stored here, before its cursor moves; a failed write is
+      // retried from the same cursor rather than ending the run (#364).
+      processPage: (batch) => pages.handle(batch),
+      pageRetry: pageRetryFromEnv(),
       // A getter so a SIGHUP credential reload (#368) swaps the client between
       // pages without interrupting a request already in flight.
       get client() {
@@ -446,6 +452,14 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
   const specs = config.fetchSpecs
     ? new SpecFetcher(store, rpcSpecSource(config.network.rpcUrl, config.rpcHeaders), { log })
     : undefined;
+  const pages = pageStoreFromEnv({
+    store,
+    rpcUrl: config.rpcUrls[0] ?? config.network.rpcUrl,
+    headers: config.rpcHeaders,
+    retry: config.retry,
+    metrics,
+    log,
+  });
   specs?.enqueue(contractIds);
 
   // SIGHUP reloads RPC credentials (#368): re-read URLs and headers, build a
@@ -590,7 +604,8 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
     writeHeartbeat(poller.cursorKey, config.startLedger ?? 0, 0);
 
     for await (const batch of poller.stream()) {
-      const added = await store.insertEvents(batch.events);
+      // Stored by the poller's processPage before the batch was yielded.
+      const added = pages.lastAdded;
       // Watching every contract, the configured list is empty, so specs are
       // looked up as contracts first appear. Already-seen ids are a Set hit.
       specs?.enqueue(batch.events.map((e) => e.contractId));

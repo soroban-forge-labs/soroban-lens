@@ -595,6 +595,25 @@ export const MIGRATIONS: Migration[] = [
     `,
     down: `DROP TABLE IF EXISTS contracts;`,
   },
+  {
+    version: 20,
+    name: 'transaction-sources',
+    // #358: who sent each transaction, looked up with getTransaction when
+    // LENS_TX_SOURCES is on. Keyed by hash rather than added to events, since
+    // one transaction emits many events and most deployments leave this off.
+    up: `
+      CREATE TABLE transaction_sources (
+        tx_hash TEXT PRIMARY KEY,
+        source_account TEXT NOT NULL,
+        ledger INTEGER NOT NULL
+      ) WITHOUT ROWID;
+      CREATE INDEX idx_transaction_sources_account
+        ON transaction_sources (source_account, ledger);
+    `,
+    down: `
+      DROP TABLE IF EXISTS transaction_sources;
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION: number = MIGRATIONS.reduce(

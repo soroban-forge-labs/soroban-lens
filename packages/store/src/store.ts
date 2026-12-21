@@ -210,6 +210,16 @@ export interface EventStore {
   writeProbe(): Promise<{ ok: boolean; detail: string }>;
 
   /**
+   * Record who sent each transaction (#358). Idempotent on the hash: a
+   * transaction's source never changes, so a repeat is ignored. Returns the
+   * rows added. Optional: stores without it do not keep sources.
+   */
+  saveTransactionSources?(sources: import('./transaction-sources.js').TransactionSource[]): Promise<number>;
+
+  /** The recorded source account of each of `txHashes` that has one, keyed by hash. */
+  getTransactionSources?(txHashes: string[]): Promise<Map<string, string>>;
+
+  /**
    * Delete every event with `ledger < before`, returning the row count removed.
    *
    * Does not touch `stream_state`: pruning is about disk, not about where the

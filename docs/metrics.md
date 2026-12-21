@@ -41,6 +41,13 @@ successful fetches, so a quiet contract at the network tip remains ready.
 After exhausted retries, the poller waits one interval and tries again, allowing
 readiness to recover when the RPC returns.
 
+Two counters cover work beyond reading pages:
+
+| Metric | Meaning |
+| --- | --- |
+| `lens_page_retries_total` | Pages fetched again from their starting cursor because storing them failed (#364). The stream keeps running; after `LENS_PAGE_RETRIES` (default 5) failures in a row on one page it stops as before. A steady climb means the database is in trouble |
+| `lens_tx_source_lookups_total` | `getTransaction` calls made to record transaction source accounts, when `LENS_TX_SOURCES` is on (#358); see [transaction sources](transaction-sources.md) for the cost |
+
 The Compose indexer enables this endpoint on its internal network. A healthcheck
 can use it without publishing the metrics port to the host:
 

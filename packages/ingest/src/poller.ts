@@ -194,6 +194,8 @@ export class NetworkPassphraseMismatchError extends Error {
   }
 }
 
+import { PageRetry, type PageHandler, type PageRetryOptions } from './page-retry.js';
+
 export interface PollerDeps {
   /** Narrow read surface (#143): LensRpcClient, FailoverRpcClient, or a replay client. */
   client: RpcReadClient;
@@ -216,6 +218,14 @@ export interface PollerDeps {
    * is nothing to compare against, so no check runs.
    */
   reorgStore?: ReorgStore;
+  /**
+   * Stores each page before its cursor is saved (#364). When it throws, the
+   * stream backs off and fetches the same page again from its starting
+   * cursor, up to `pageRetry.retries` times, instead of failing out to the
+   * startup path. Without one, pages are only yielded, as before.
+   */
+  processPage?: PageHandler;
+  pageRetry?: PageRetryOptions;
   /**
    * Called after every completed poll, including polls that yield no events
    * (#207). Lets a caller refresh a heartbeat on a quiet contract, where the
@@ -331,6 +341,7 @@ export class EventPoller {
   readonly #log: (message: string) => void;
   readonly #options: PollerOptions;
   readonly #metrics: IngestMetrics | undefined;
+  readonly #pageRetry: PageRetry | undefined;
   readonly #reorgStore: ReorgStore | undefined;
   readonly #onPoll: ((progress: PollerPollProgress) => void) | undefined;
   readonly #explicitCursorKey: boolean;
@@ -355,6 +366,13 @@ export class EventPoller {
     this.#sleep = deps.sleep ?? defaultSleep;
     this.#now = deps.now ?? Date.now;
     this.#signal = deps.signal;
+    this.#pageRetry = deps.processPage
+      ? new PageRetry(deps.processPage, deps.pageRetry ?? {}, {
+          sleep: deps.sleep ?? defaultSleep,
+          log: deps.log ?? (() => {}),
+          onRetry: () => deps.metrics?.pageRetried(),
+        })
+      : undefined;
     this.#log = deps.log ?? (() => {});
     this.#metrics = deps.metrics;
     this.#reorgStore = deps.reorgStore;
@@ -723,6 +741,22 @@ export class EventPoller {
       // streams count because their last page was short by definition.
       const reachedEndLedger = endLedger !== undefined && streams.every((s) => s.done);
 
+      // #364: the page handler runs before any cursor moves. If it fails, every
+      // stream stays on this page's starting cursor and the page is fetched
+      // again; its ids leave the dedupe window first, or the retry would drop
+      // them as repeats and the page would never be stored.
+      if (fresh.length > 0 && this.#pageRetry) {
+        const handled = await this.#pageRetry.handle(
+          { events: fresh, cursor: results[0]?.batch.cursor ?? '', latestLedger, oldestLedger },
+          fresh[0]!.ledger,
+        );
+        if (!handled) {
+          for (const event of fresh) seen.forget(event.id);
+          for (const r of results) r.stream.done = false;
+          continue;
+        }
+      }
+
       if (fresh.length > 0) {
         const firstCursor = results[0]?.batch.cursor ?? '';
         // Bound the batch by bytes as well as count (#370). Each chunk is
@@ -945,6 +979,11 @@ class RecentIds {
 
   constructor(capacity: number) {
     this.#capacity = Math.max(1, capacity);
+  }
+
+  /** Lets `id` through again: its page is being fetched again after a failure (#364). */
+  forget(id: string): void {
+    this.#ids.delete(id);
   }
 
   add(id: string): boolean {

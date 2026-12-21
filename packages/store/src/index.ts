@@ -58,6 +58,8 @@ export { PostgresEventStore } from './postgres-store.js';
 export type { PostgresStoreOptions, PgPool, PgClient, PgQueryable, PgQueryResult } from './postgres-store.js';
 export { POSTGRES_MIGRATIONS } from './postgres-schema.js';
 export type { PostgresMigration } from './postgres-schema.js';
+export { assertTransactionSources } from './transaction-sources.js';
+export type { TransactionSource } from './transaction-sources.js';
 
 export {
   decodeEvent,

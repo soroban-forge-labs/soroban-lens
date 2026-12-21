@@ -135,6 +135,8 @@ const MIGRATION_LOCK_KEY = 7_265_810_221;
 
 const SCHEMA_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
+import { assertTransactionSources, type TransactionSource } from './transaction-sources.js';
+
 async function loadPg(): Promise<{ Pool: new (config: Record<string, unknown>) => PgPool }> {
   // A variable specifier keeps TypeScript from resolving 'pg' at build time.
   const specifier = 'pg';
@@ -1583,6 +1585,29 @@ export class PostgresEventStore implements EventStore {
       }
     }
     return problems;
+  }
+
+  async saveTransactionSources(sources: TransactionSource[]): Promise<number> {
+    assertTransactionSources(sources);
+    if (sources.length === 0) return 0;
+    const result = await this.#pool.query(
+      `INSERT INTO transaction_sources (tx_hash, source_account, ledger)
+       SELECT * FROM unnest($1::text[], $2::text[], $3::bigint[])
+       ON CONFLICT (tx_hash) DO NOTHING`,
+      [sources.map((s) => s.txHash), sources.map((s) => s.sourceAccount), sources.map((s) => s.ledger)],
+    );
+    return result.rowCount ?? 0;
+  }
+
+  async getTransactionSources(txHashes: string[]): Promise<Map<string, string>> {
+    const found = new Map<string, string>();
+    if (txHashes.length === 0) return found;
+    const { rows } = await this.#pool.query(
+      'SELECT tx_hash, source_account FROM transaction_sources WHERE tx_hash = ANY($1::text[])',
+      [[...new Set(txHashes)]],
+    );
+    for (const row of rows as { tx_hash: string; source_account: string }[]) found.set(row.tx_hash, row.source_account);
+    return found;
   }
 
   /**
