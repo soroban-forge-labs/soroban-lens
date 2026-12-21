@@ -30,6 +30,9 @@ import type {
  *   events are being written behind it.
  */
 export interface EventStore {
+  /** Which storage engine this is, reported by the API's `/status` (#458). */
+  readonly backend: 'sqlite' | 'postgres';
+
   /** Apply any pending migrations. Safe to call repeatedly. */
   migrate(): Promise<void>;
 
