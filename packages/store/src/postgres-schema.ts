@@ -547,4 +547,27 @@ export const POSTGRES_MIGRATIONS: PostgresMigration[] = [
       DROP TABLE IF EXISTS hidden_contracts;
     `,
   },
+  {
+    version: 17,
+    name: 'short-decode-errors',
+    up: `
+      UPDATE events
+         SET decode_error = left(decode_error, 499) || '…'
+       WHERE char_length(decode_error) > 500;
+      CREATE INDEX idx_events_decode_error ON events (id) WHERE decode_error IS NOT NULL;
+    `,
+    down: `
+      DROP INDEX IF EXISTS idx_events_decode_error;
+    `,
+  },
+  {
+    version: 18,
+    name: 'contract-ledger-index',
+    up: `
+      CREATE INDEX idx_events_contract_ledger ON events (contract_id, ledger, id);
+    `,
+    down: `
+      DROP INDEX IF EXISTS idx_events_contract_ledger;
+    `,
+  },
 ];

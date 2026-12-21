@@ -11,6 +11,7 @@ import {
   transferToMuxedId,
 } from './decode.js';
 import { decodeTypedFields, decoderFromRecord, validateTypedFieldQuery } from './typed-fields.js';
+import { PER_CONTRACT_STATS_LIMIT, PER_CONTRACT_STATS_TTL_MS, type PruneOptions, type VacuumResult } from './store.js';
 import {
   ROLLUP_DAY_SECONDS,
   batchChecksum,
@@ -55,6 +56,8 @@ import type {
   TopicCount,
   TimeBucket,
   TimeBucketCount,
+  ContractStorageStats,
+  StoreStatsOptions,
 } from './types.js';
 
 /**
@@ -172,6 +175,9 @@ export class PostgresEventStore implements EventStore {
   readonly #typedFieldIndex: boolean;
   readonly #advisoryLockTimeoutMs: number | undefined;
   readonly #countCache = new Map<string, { total: number; expiresAt: number }>();
+  #perContractCache:
+    | { value: { perContract: ContractStorageStats[]; perContractComputedAt: string }; expiresAt: number }
+    | undefined;
 
   constructor(
     pool: PgPool,
@@ -953,7 +959,7 @@ export class PostgresEventStore implements EventStore {
     return rows.map((r) => ({ topic: String(r['topic']), count: Number(r['count']) }));
   }
 
-  async getStats(): Promise<StoreStats> {
+  async getStats(options: StoreStatsOptions = {}): Promise<StoreStats> {
     const { rows } = await this.#readPool.query(
       `SELECT COUNT(*)::int AS event_count,
               COUNT(DISTINCT contract_id)::int AS contract_count,
@@ -978,7 +984,46 @@ export class PostgresEventStore implements EventStore {
       sizeBytes: nullable(size.rows[0]?.['bytes']),
       // Postgres' WAL is cluster-wide and managed by the server, not a file beside the data.
       walSizeBytes: null,
+      ...(options.perContract ? await this.#perContractStats() : {}),
     };
+  }
+
+  /** #387: mirrors `SqliteEventStore`; pg_column_size measures JSONB as stored. */
+  async #perContractStats(): Promise<{ perContract: ContractStorageStats[]; perContractComputedAt: string }> {
+    const now = this.#now();
+    if (this.#perContractCache && this.#perContractCache.expiresAt > now) return this.#perContractCache.value;
+    const { rows } = await this.#pool.query(
+      `SELECT contract_id, COUNT(*)::int AS event_count,
+              SUM(octet_length(topics_xdr_json) + octet_length(value_xdr)
+                  + pg_column_size(topics_json) + pg_column_size(value_json))::bigint AS approx_bytes
+       FROM events
+       GROUP BY contract_id
+       ORDER BY approx_bytes DESC, contract_id COLLATE "C" ASC
+       LIMIT $1`,
+      [PER_CONTRACT_STATS_LIMIT],
+    );
+    const value = {
+      perContract: rows.map((r) => ({
+        contractId: String(r['contract_id']),
+        eventCount: Number(r['event_count']),
+        approxBytes: Number(r['approx_bytes']),
+      })),
+      perContractComputedAt: new Date(now).toISOString(),
+    };
+    this.#perContractCache = { value, expiresAt: now + PER_CONTRACT_STATS_TTL_MS };
+    return value;
+  }
+
+  /** #386: plain VACUUM (ANALYZE): space becomes reusable; Postgres rarely gives it back to the OS. */
+  async vacuum(): Promise<VacuumResult> {
+    const size = async (): Promise<number | null> => {
+      const { rows } = await this.#pool.query('SELECT pg_database_size(current_database())::text AS bytes');
+      return rows[0]?.['bytes'] === undefined ? null : Number(rows[0]['bytes']);
+    };
+    const beforeBytes = await size();
+    await this.#pool.query('VACUUM (ANALYZE) events, event_addresses, event_topics, typed_event_fields');
+    this.#perContractCache = undefined;
+    return { beforeBytes, afterBytes: await size() };
   }
 
   // ---------------------------------------------------------------------------
@@ -1196,7 +1241,7 @@ export class PostgresEventStore implements EventStore {
     return this.prune({ beforeLedger: ledger });
   }
 
-  async prune(filter: PruneFilter): Promise<number> {
+  async prune(filter: PruneFilter, _options: PruneOptions = {}): Promise<number> {
     const resolved = resolvePruneFilter(filter, this.#now());
     const conditions: string[] = [];
     const values: unknown[] = [];

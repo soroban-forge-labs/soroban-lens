@@ -94,3 +94,16 @@ for (const [name, run] of scenarios) {
     }
   });
 }
+
+test('one contract and a ledger range narrows on the contract first (#385)', async () => {
+  const selects = await captureSelects(() =>
+    store.queryEvents({ contractId: SAC, fromLedger: 1, toLedger: 99_999_999, limit: 20, skipTotal: true }),
+  );
+  const main = selects.find((s) => /ORDER BY/.test(s.sql));
+  assert.ok(main, 'the list SELECT ran');
+  const plan = planOf(main);
+  assert.ok(
+    plan.some((d) => d.includes('idx_events_contract_ledger (contract_id=?')),
+    `expected idx_events_contract_ledger:\n${plan.join('\n')}`,
+  );
+});

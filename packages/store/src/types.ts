@@ -320,6 +320,23 @@ export interface TimeBucketCount {
   lastLedger: number;
 }
 
+/** One contract's share of the database (#387). */
+export interface ContractStorageStats {
+  contractId: string;
+  eventCount: number;
+  /**
+   * Approximate bytes: raw XDR (as stored, so after compression) plus the
+   * decoded JSON columns. Excludes indexes and side tables, so it ranks
+   * contracts by size rather than adding up to the file size.
+   */
+  approxBytes: number;
+}
+
+export interface StoreStatsOptions {
+  /** Include `perContract` (#387). Computed by one grouped scan, then cached. */
+  perContract?: boolean;
+}
+
 export interface StoreStats {
   eventCount: number;
   contractCount: number;
@@ -343,4 +360,11 @@ export interface StoreStats {
    * the case where the total on disk surprises someone whose volume filled up.
    */
   walSizeBytes: number | null;
+  /**
+   * Largest contracts first, at most PER_CONTRACT_STATS_LIMIT of them. Only
+   * present when asked for with `getStats({ perContract: true })` (#387).
+   */
+  perContract?: ContractStorageStats[];
+  /** When `perContract` was computed; it is cached for a few minutes. */
+  perContractComputedAt?: string;
 }

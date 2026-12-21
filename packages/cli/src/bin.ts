@@ -45,8 +45,9 @@ Usage:
                                      contracts' specs) into the database.
   lens stats  [options]              Print database statistics.
   lens tail   [filters] [--json]     Follow events as they are indexed, colourised or as NDJSON.
-  lens prune [bounds] [--archive <dir>]
-                                     Delete events by ledger, age or contract, and reclaim disk.
+  lens prune [bounds] [--archive <dir>] [--vacuum]
+                                     Delete events by ledger, age or contract. --vacuum rewrites
+                                     the file so it shrinks (slow; needs free space up to the db size).
                                      --archive writes them to <dir>/<contract>/<YYYY-MM>.ndjson.gz first.
   lens archive import <path>         Load archived .ndjson.gz files (a file or a directory) back in.
   lens contract hide|unhide <id>     Hide a contract from lists and default queries; rows are kept.
@@ -54,6 +55,7 @@ Usage:
   lens redecode [--all]              Re-run the decoder over previously-failed rows.
   lens verify [--repair]             Check event rows, contract summaries and batch checksums.
   lens rollup rebuild                Recompute the daily (contract, topic, day) rollup table.
+  lens store vacuum                  Reclaim disk space after a prune (same caveats as --vacuum).
   lens store copy --from sqlite:<path> --to postgres:<url> [--batch-size <n>] [--skip-verify]
                                      Copy events, specs and cursors between stores, resumably.
   lens migrate --down --to <n>       Roll back migrations above version <n>.
@@ -185,6 +187,7 @@ async function main(argv: string[]): Promise<number> {
       from: { type: 'string' },
       'batch-size': { type: 'string' },
       'skip-verify': { type: 'boolean' },
+      vacuum: { type: 'boolean' },
       archive: { type: 'string' },
       format: { type: 'string' },
       'max-events': { type: 'string' },
@@ -435,7 +438,7 @@ async function main(argv: string[]): Promise<number> {
       const store = new SqliteEventStore({ path: config.dbPath });
       try {
         const [stats, contracts, topics, streams] = await Promise.all([
-          store.getStats(),
+          store.getStats({ perContract: true }),
           store.listContracts(10),
           store.countByTopic(10),
           store.listStreamStates(),
@@ -506,6 +509,7 @@ async function main(argv: string[]): Promise<number> {
 
       const store = new SqliteEventStore({ path: config.dbPath });
       try {
+        if (values.vacuum) process.stderr.write('[lens] vacuum: rewriting the database file to reclaim space. This takes an exclusive lock, can take minutes on a large database, and needs free disk space up to the size of the database while it runs.\n');
         if (values.archive !== undefined) {
           // #390: write the rows to compressed NDJSON, then delete them.
           const result = await archiveAndPrune(store, values.archive, {
@@ -517,19 +521,32 @@ async function main(argv: string[]): Promise<number> {
             `[lens] archived ${result.archived} event(s) matching ${describe} into ${result.files.length} file(s) ` +
               `under ${values.archive}, then deleted ${result.deleted}\n`,
           );
+          if (values.vacuum) {
+            const { beforeBytes, afterBytes } = await store.vacuum();
+            process.stderr.write(`[lens] vacuum: ${beforeBytes ?? '?'} -> ${afterBytes ?? '?'} bytes\n`);
+          }
           return 0;
         }
         const before = await store.getStats();
-        const removed = await store.prune({
-          ...(contractId !== undefined ? { contractId } : {}),
-          ...(beforeLedger !== undefined ? { beforeLedger } : {}),
-          ...(olderThanDays !== undefined ? { olderThanDays } : {}),
-        });
+        // #386: the file only shrinks with --vacuum, which is slow on big databases.
+        const removed = await store.prune(
+          {
+            ...(contractId !== undefined ? { contractId } : {}),
+            ...(beforeLedger !== undefined ? { beforeLedger } : {}),
+            ...(olderThanDays !== undefined ? { olderThanDays } : {}),
+          },
+          { vacuum: values.vacuum === true },
+        );
         const after = await store.getStats();
         process.stderr.write(
           `[lens] pruned ${removed} event(s) matching ${describe} ` +
             `(${before.sizeBytes ?? '?'} -> ${after.sizeBytes ?? '?'} bytes)\n`,
         );
+        if (!values.vacuum && removed > 0) {
+          process.stderr.write(
+            '[lens] the file keeps its size until vacuumed: re-run with --vacuum, or run `lens store vacuum` later\n',
+          );
+        }
       } finally {
         await store.close();
       }
@@ -649,6 +666,18 @@ async function main(argv: string[]): Promise<number> {
     }
 
     case 'store': {
+      if (positionals[0] === 'vacuum') {
+        // #386: reclaim the space pruned rows left behind.
+        process.stderr.write('[lens] vacuum: rewriting the database file to reclaim space. This takes an exclusive lock, can take minutes on a large database, and needs free disk space up to the size of the database while it runs.\n');
+        const store = new SqliteEventStore({ path: config.dbPath });
+        try {
+          const { beforeBytes, afterBytes } = await store.vacuum();
+          process.stderr.write(`[lens] vacuum: ${beforeBytes ?? '?'} -> ${afterBytes ?? '?'} bytes\n`);
+          return 0;
+        } finally {
+          await store.close();
+        }
+      }
       if (positionals[0] !== 'copy' || !values.from || !values.to) {
         process.stderr.write('[lens] usage: lens store copy --from sqlite:<path> --to postgres:<url>\n');
         return 2;

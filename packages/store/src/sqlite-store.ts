@@ -10,6 +10,7 @@ import { dirname, join } from 'node:path';
 import { decodeEvent, topicKey, topicType, extractAddresses, parseMuxedAddress, transferToMuxedId } from './decode.js';
 import { decodeTypedFields, decoderFromRecord, encodeSortableDecimal, validateTypedFieldQuery } from './typed-fields.js';
 import { encodeXdrColumn, decompressXdrColumn } from './xdr-compression.js';
+import { PER_CONTRACT_STATS_LIMIT, PER_CONTRACT_STATS_TTL_MS, type PruneOptions, type VacuumResult } from './store.js';
 import {
   ROLLUP_DAY_SECONDS,
   batchChecksum,
@@ -54,6 +55,8 @@ import type {
   TimeBucket,
   TimeBucketCount,
   TopicCount,
+  ContractStorageStats,
+  StoreStatsOptions,
 } from './types.js';
 
 export interface SqliteStoreOptions {
@@ -171,6 +174,9 @@ export class SqliteEventStore implements EventStore {
   readonly #typedFieldIndex: boolean;
   readonly #readOnly: boolean;
   readonly #countCache = new Map<string, { total: number; expiresAt: number }>();
+  #perContractCache:
+    | { value: { perContract: ContractStorageStats[]; perContractComputedAt: string }; expiresAt: number }
+    | undefined;
   #statements: Statements | null = null;
   #checkpointTimer: ReturnType<typeof setInterval> | undefined;
   #searchAvailable = false;
@@ -1032,7 +1038,7 @@ export class SqliteEventStore implements EventStore {
     return { sizeBytes: fileSize(this.#path), walSizeBytes: fileSize(`${this.#path}-wal`) };
   }
 
-  async getStats(): Promise<StoreStats> {
+  async getStats(options: StoreStatsOptions = {}): Promise<StoreStats> {
     const row = this.#db
       .prepare(
         `SELECT COUNT(*) AS event_count,
@@ -1061,7 +1067,51 @@ export class SqliteEventStore implements EventStore {
       schemaVersion: version.v,
       decodeErrorCount: row.decode_error_count,
       ...this.#sizes(),
+      ...(options.perContract ? this.#perContractStats() : {}),
     };
+  }
+
+  /** #387: one grouped scan over events, cached for PER_CONTRACT_STATS_TTL_MS. */
+  #perContractStats(): { perContract: ContractStorageStats[]; perContractComputedAt: string } {
+    const now = this.#now();
+    if (this.#perContractCache && this.#perContractCache.expiresAt > now) return this.#perContractCache.value;
+    const rows = this.#db
+      .prepare(
+        `SELECT contract_id, COUNT(*) AS event_count,
+                SUM(length(CAST(topics_xdr_json AS BLOB)) + length(CAST(value_xdr AS BLOB))
+                    + length(CAST(topics_json AS BLOB)) + length(CAST(value_json AS BLOB))) AS approx_bytes
+         FROM events
+         GROUP BY contract_id
+         ORDER BY approx_bytes DESC, contract_id ASC
+         LIMIT ?`,
+      )
+      .all(PER_CONTRACT_STATS_LIMIT) as { contract_id: string; event_count: number; approx_bytes: number }[];
+    const value = {
+      perContract: rows.map((r) => ({
+        contractId: r.contract_id,
+        eventCount: Number(r.event_count),
+        approxBytes: Number(r.approx_bytes),
+      })),
+      perContractComputedAt: new Date(now).toISOString(),
+    };
+    this.#perContractCache = { value, expiresAt: now + PER_CONTRACT_STATS_TTL_MS };
+    return value;
+  }
+
+  /** #386: VACUUM and truncate the WAL so the file on disk shrinks. */
+  async vacuum(): Promise<VacuumResult> {
+    this.#ensureWritable('vacuum');
+    const size = (): number | null => {
+      const { sizeBytes, walSizeBytes } = this.#sizes();
+      return sizeBytes === null ? null : sizeBytes + (walSizeBytes ?? 0);
+    };
+    const beforeBytes = size();
+    if (this.#path !== ':memory:') {
+      this.#db.exec('VACUUM');
+      this.#db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    }
+    this.#perContractCache = undefined;
+    return { beforeBytes, afterBytes: size() };
   }
 
   async saveContractSpec(record: ContractSpecRecord): Promise<void> {
@@ -1255,7 +1305,7 @@ export class SqliteEventStore implements EventStore {
     return this.prune({ beforeLedger: ledger });
   }
 
-  async prune(filter: PruneFilter): Promise<number> {
+  async prune(filter: PruneFilter, options: PruneOptions = {}): Promise<number> {
     this.#ensureWritable('prune');
     const where = pruneWhere(resolvePruneFilter(filter, this.#now()));
 
@@ -1306,7 +1356,8 @@ export class SqliteEventStore implements EventStore {
     // truncating the main file directly -- the file on disk does not actually
     // shrink until a checkpoint flushes and truncates that WAL, so both run
     // together here.
-    if (removed > 0 && this.#path !== ':memory:') {
+    this.#perContractCache = undefined;
+    if (removed > 0 && options.vacuum !== false && this.#path !== ':memory:') {
       this.#db.exec('VACUUM');
       this.#db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
     }

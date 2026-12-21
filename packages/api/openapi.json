@@ -3372,6 +3372,34 @@
           "schemaVersion": {
             "type": "integer"
           },
+          "perContract": {
+            "type": "array",
+            "description": "Largest contracts first (at most 50): row count and approximate bytes (raw XDR plus decoded JSON, excluding indexes). Cached for five minutes (#387).",
+            "items": {
+              "type": "object",
+              "required": [
+                "contractId",
+                "eventCount",
+                "approxBytes"
+              ],
+              "properties": {
+                "contractId": {
+                  "type": "string"
+                },
+                "eventCount": {
+                  "type": "integer"
+                },
+                "approxBytes": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "perContractComputedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When perContract was computed."
+          },
           "decodeErrorCount": {
             "type": "integer",
             "description": "Events whose decode failed; still queryable by metadata, retried by `lens redecode`."

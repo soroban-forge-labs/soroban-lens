@@ -92,3 +92,12 @@ Keeping old rows outside the live database is a different job from backing it up
 `lens prune --archive <dir>` writes rows to compressed NDJSON per contract and
 month before deleting them, and `lens archive import` loads them back. See
 [operations/retention-and-archives.md](operations/retention-and-archives.md).
+
+## Size after pruning
+
+A backup copies the file as it is, freed pages included, so a database that was
+pruned without vacuuming backs up at its old size. Run `lens store vacuum`
+(or prune with `--vacuum`) before the backup if size matters. Vacuum needs free
+space up to the database's size while it runs, and locks the database, so do
+not schedule it at the same moment as the backup. Details in
+[operations/retention-and-archives.md](operations/retention-and-archives.md#reclaiming-disk-space-386).

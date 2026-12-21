@@ -516,6 +516,36 @@ export const MIGRATIONS: Migration[] = [
       DROP TABLE IF EXISTS hidden_contracts;
     `,
   },
+  {
+    version: 17,
+    name: 'short-decode-errors',
+    up: `
+      -- #388: the reason a row failed to decode is kept with it, capped at 500
+      -- characters (DECODE_ERROR_MAX_LENGTH). Trim anything stored longer by an
+      -- older build, and index the failed rows so redecode and the error count
+      -- stop scanning the table.
+      UPDATE events
+         SET decode_error = substr(decode_error, 1, 499) || '…'
+       WHERE length(decode_error) > 500;
+      CREATE INDEX idx_events_decode_error ON events (id) WHERE decode_error IS NOT NULL;
+    `,
+    down: `
+      DROP INDEX IF EXISTS idx_events_decode_error;
+    `,
+  },
+  {
+    version: 18,
+    name: 'contract-ledger-index',
+    up: `
+      -- #385: "one contract, ledger range" used to walk the whole ledger range
+      -- through idx_events_ledger and filter by contract; this keeps it inside
+      -- the one contract (see docs/benchmarks.md, Query plans).
+      CREATE INDEX idx_events_contract_ledger ON events (contract_id, ledger, id);
+    `,
+    down: `
+      DROP INDEX IF EXISTS idx_events_contract_ledger;
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION: number = MIGRATIONS.reduce(

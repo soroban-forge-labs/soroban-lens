@@ -143,6 +143,18 @@ export function toJsonSafe(input: unknown): JsonValue {
 }
 
 /**
+ * Longest decode error stored with a row (#388). Long enough for every
+ * position's message; short enough that a contract emitting garbage cannot
+ * bloat the database or an API response through this one column.
+ */
+export const DECODE_ERROR_MAX_LENGTH = 500;
+
+/** Trim a decode error to DECODE_ERROR_MAX_LENGTH characters, marking the cut. */
+export function shortDecodeError(message: string): string {
+  return message.length <= DECODE_ERROR_MAX_LENGTH ? message : `${message.slice(0, DECODE_ERROR_MAX_LENGTH - 1)}…`;
+}
+
+/**
  * Decode a raw RPC event into a storable record.
  *
  * Never throws on bad XDR. A contract can emit anything, and one undecodable
@@ -183,7 +195,7 @@ export function decodeEvent(raw: RawEventInput, now = new Date()): LensEvent {
     topicsXdr: [...raw.topic],
     value,
     valueXdr: raw.value,
-    decodeError: errors.length > 0 ? errors.join('; ') : undefined,
+    decodeError: errors.length > 0 ? shortDecodeError(errors.join('; ')) : undefined,
     indexedAt: now.toISOString(),
   };
 }

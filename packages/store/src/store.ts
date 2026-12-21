@@ -13,6 +13,7 @@ import type {
   RawEventInput,
   StoreStats,
   StreamState,
+  StoreStatsOptions,
 } from './types.js';
 import type { DailyRollupRow, IntegrityProblem, TypedFieldValuesPage, TypedFieldValuesQuery } from './analytics.js';
 
@@ -167,7 +168,12 @@ export interface EventStore {
 
   listHiddenContracts(): Promise<{ contractId: string; hiddenAt: string }[]>;
 
-  getStats(): Promise<StoreStats>;
+  /**
+   * Totals, plus per-contract row counts and approximate bytes when
+   * `perContract` is set (#387). The per-contract figures are cached for
+   * PER_CONTRACT_STATS_TTL_MS, since computing them reads every row.
+   */
+  getStats(options?: StoreStatsOptions): Promise<StoreStats>;
 
   /**
    * Record what a spec lookup found for one contract (#33), replacing any
@@ -233,7 +239,15 @@ export interface EventStore {
    * Like `pruneBefore`, it never touches `stream_state`: pruning is about disk,
    * not about where the indexer resumes from.
    */
-  prune(filter: PruneFilter): Promise<number>;
+  prune(filter: PruneFilter, options?: PruneOptions): Promise<number>;
+
+  /**
+   * Reclaim disk space after deleting rows (#386). SQLite rewrites the whole
+   * file with VACUUM: it takes an exclusive lock, can take minutes on a large
+   * database, and needs free space up to the database's size while it runs.
+   * Postgres runs a plain VACUUM (ANALYZE), which marks space reusable.
+   */
+  vacuum(): Promise<VacuumResult>;
 
   /**
    * Delete specific events by id, returning how many existed and were removed.
@@ -336,6 +350,26 @@ export interface LockHandle {
 export type TopicPosition = 0 | 1 | 2 | 3;
 
 
+
+/** Options for `prune` (#386). */
+export interface PruneOptions {
+  /**
+   * SQLite: VACUUM after deleting so the file shrinks. Defaults to true;
+   * `lens prune` only does it with --vacuum. Ignored by Postgres.
+   */
+  vacuum?: boolean;
+}
+
+export interface VacuumResult {
+  /** Database size before and after, in bytes, where the backend knows it. */
+  beforeBytes: number | null;
+  afterBytes: number | null;
+}
+
+/** At most this many contracts in `getStats({ perContract: true })` (#387). */
+export const PER_CONTRACT_STATS_LIMIT = 50;
+/** How long the per-contract figures are reused before being recomputed. */
+export const PER_CONTRACT_STATS_TTL_MS = 5 * 60_000;
 
 /**
  * What to delete. At least one field must be set, and they combine with AND.
