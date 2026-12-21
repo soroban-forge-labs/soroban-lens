@@ -263,7 +263,7 @@ async function main(argv: string[]): Promise<number> {
     ...(values['retry-attempts'] !== undefined ? { retryAttempts: Number(values['retry-attempts']) } : {}),
     ...(values['retry-base-delay'] !== undefined ? { retryBaseDelay: Number(values['retry-base-delay']) } : {}),
     ...(values['retry-max-delay'] !== undefined ? { retryMaxDelay: Number(values['retry-max-delay']) } : {}),
-    ...(shard !== undefined ? { shard } : {}),
+    ...(shard !== undefined ? { shard: `${shard.index}/${shard.count}` } : {}),
     });
   } catch (error) {
     process.stderr.write(`error: ${error instanceof Error ? error.message : String(error)}\n`);

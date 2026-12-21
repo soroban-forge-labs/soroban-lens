@@ -281,7 +281,9 @@ export interface EventStore {
    *   for the same lock.
    * @returns A release function. Calling it more than once is a no-op.
    */
-  acquireAdvisoryLock?(key: string): Promise<LockHandle>;
+  acquireAdvisoryLock?(key: string): Promise<() => Promise<void>>;
+
+  close(): Promise<void>;
 }
 
 /**

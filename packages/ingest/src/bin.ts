@@ -98,6 +98,12 @@ Options:
                            at most 4 segments, though events may carry more.
       --rpc-header <h>     'Name: value' header for the RPC. Repeatable.
                            Values are redacted in all output.
+      --rpc-ca-file <path> PEM file with extra CA certificate(s) for the RPC
+                           (e.g. a private node behind an internal CA).
+      --rpc-request-timeout-ms <ms>  Abort a single RPC request after this long
+                           (default: 30000). Counts as a retryable error.
+      --summary-interval-ms <ms>  Log one summary line per stream every N ms
+                           (default: 60000; 0 disables).
       --retry-attempts <n> Total RPC attempts including the first (default: 5).
       --retry-base-delay <ms>  First retry delay (default: 250).
       --retry-max-delay <ms>   Ceiling on any one retry delay (default: 30000).
@@ -105,6 +111,8 @@ Options:
       --no-resume          Ignore and do not write any stored cursor.
       --once               Exit once caught up to the current tip.
       --max-events <n>     Exit after emitting this many events.
+      --max-batch-bytes <n> Flush a batch once its raw XDR size reaches this many
+                           bytes (default: 1048576, i.e. 1 MiB).
       --metrics-port <n>   Enable /metrics (typically 9090; disabled by default).
       --metrics-host <ip>  Bind address (default: 127.0.0.1).
       --shard <N/M>        Only watch contracts whose stable hash mod M equals N
@@ -116,9 +124,12 @@ Environment:
   LENS_NETWORK, LENS_RPC_URL, LENS_CONTRACT_IDS (comma separated), LENS_DATA_DIR
   LENS_POLL_INTERVAL_MS, LENS_POLL_MAX_INTERVAL_MS
   LENS_RPC_HEADERS (comma separated 'Name: value' pairs)
+  LENS_RPC_CA_FILE, LENS_RPC_REQUEST_TIMEOUT_MS, LENS_SUMMARY_INTERVAL_MS
   LENS_RETRY_ATTEMPTS, LENS_RETRY_BASE_DELAY_MS, LENS_RETRY_MAX_DELAY_MS
   LENS_STALLED_THRESHOLD_MS
+  LENS_MAX_BATCH_BYTES
   LENS_METRICS_PORT, LENS_METRICS_HOST
+  HTTPS_PROXY, HTTP_PROXY, NO_PROXY (inherited from the environment for RPC requests)
 
 Examples:
   # Testnet native XLM contract, 20 events, then exit
@@ -144,6 +155,9 @@ async function main(argv: string[]): Promise<number> {
       topic: { type: 'string', multiple: true },
       topics: { type: 'string', multiple: true },
       'rpc-header': { type: 'string', multiple: true },
+      'rpc-ca-file': { type: 'string' },
+      'rpc-request-timeout-ms': { type: 'string' },
+      'summary-interval-ms': { type: 'string' },
       'retry-attempts': { type: 'string' },
       'retry-base-delay': { type: 'string' },
       'retry-max-delay': { type: 'string' },
@@ -151,6 +165,7 @@ async function main(argv: string[]): Promise<number> {
       'no-resume': { type: 'boolean' },
       once: { type: 'boolean' },
       'max-events': { type: 'string' },
+      'max-batch-bytes': { type: 'string' },
       'metrics-port': { type: 'string' },
       'metrics-host': { type: 'string' },
       shard: { type: 'string' },
@@ -170,6 +185,9 @@ async function main(argv: string[]): Promise<number> {
   let pollInterval: number | undefined;
   let maxPollInterval: number | undefined;
   let maxEvents: number | undefined;
+  let maxBatchBytes: number | undefined;
+  let rpcRequestTimeoutMs: number | undefined;
+  let summaryIntervalMs: number | undefined;
   try {
     startLedger = parseNumericFlag('--start-ledger', values['start-ledger'], 1);
     endLedger = parseEndLedger(values['end-ledger']);
@@ -181,6 +199,21 @@ async function main(argv: string[]): Promise<number> {
       0,
     );
     maxEvents = parseNumericFlag('--max-events', values['max-events'], 1);
+    maxBatchBytes = parseNumericFlag(
+      '--max-batch-bytes',
+      values['max-batch-bytes'] ?? process.env.LENS_MAX_BATCH_BYTES,
+      1,
+    );
+    rpcRequestTimeoutMs = parseNumericFlag(
+      '--rpc-request-timeout-ms',
+      values['rpc-request-timeout-ms'] ?? process.env.LENS_RPC_REQUEST_TIMEOUT_MS,
+      1,
+    );
+    summaryIntervalMs = parseNumericFlag(
+      '--summary-interval-ms',
+      values['summary-interval-ms'] ?? process.env.LENS_SUMMARY_INTERVAL_MS,
+      0,
+    );
   } catch (error) {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
     return 2;
@@ -188,34 +221,37 @@ async function main(argv: string[]): Promise<number> {
 
   // Load contract ids from --contracts-file (if given) and merge with -c flags.
   // File ids come first; -c ids are appended, then duplicates are dropped.
-  let contractIds: string[];
-  if (values['contracts-file'] !== undefined) {
-    let fileIds: string[];
-    try {
-      fileIds = await loadContractIdsFromFile(values['contracts-file']);
-    } catch (error) {
-      if (error instanceof ContractFileParseError) {
-        process.stderr.write(`error: ${error.message}\n`);
-        return 2;
+  const loadContractIds = async (): Promise<string[]> => {
+    if (values['contracts-file'] !== undefined) {
+      const fileIds = await loadContractIdsFromFile(values['contracts-file']);
+      const seen = new Set<string>(fileIds);
+      const merged = [...fileIds];
+      for (const id of values.contract ?? []) {
+        if (!seen.has(id)) {
+          seen.add(id);
+          merged.push(id);
+        }
       }
-      throw error;
+      return merged;
     }
-    const seen = new Set<string>(fileIds);
-    const merged = [...fileIds];
-    for (const id of values.contract ?? []) {
-      if (!seen.has(id)) {
-        seen.add(id);
-        merged.push(id);
-      }
-    }
-    contractIds = merged;
-  } else {
-    contractIds =
+    return (
       values.contract ??
       (process.env.LENS_CONTRACT_IDS ?? '')
         .split(',')
         .map((s) => s.trim())
-        .filter(Boolean);
+        .filter(Boolean)
+    );
+  };
+
+  let contractIds: string[];
+  try {
+    contractIds = await loadContractIds();
+  } catch (error) {
+    if (error instanceof ContractFileParseError) {
+      process.stderr.write(`error: ${error.message}\n`);
+      return 2;
+    }
+    throw error;
   }
 
   if (contractIds.length === 0) {
@@ -278,12 +314,16 @@ async function main(argv: string[]): Promise<number> {
     ...numeric('maxDelayMs', values['retry-max-delay'] ?? process.env.LENS_RETRY_MAX_DELAY_MS),
   };
 
+  const caFile = values['rpc-ca-file'] ?? process.env.LENS_RPC_CA_FILE;
+
   const port = parseMetricsPort(values['metrics-port'] ?? process.env.LENS_METRICS_PORT);
   const metrics = new IngestMetrics();
   const client = new LensRpcClient({
     metrics,
     rpcUrl: network.rpcUrl,
     ...(Object.keys(headers).length > 0 ? { headers } : {}),
+    ...(caFile !== undefined && caFile.trim() !== '' ? { caFile } : {}),
+    ...(rpcRequestTimeoutMs !== undefined ? { requestTimeoutMs: rpcRequestTimeoutMs } : {}),
     retry: {
       ...retry,
       onRetry: (attempt, delay, error) =>
@@ -309,6 +349,42 @@ async function main(argv: string[]): Promise<number> {
   process.on('SIGINT', onSigint);
   process.on('SIGTERM', onSigterm);
 
+  // SIGHUP reloads the contract list: diff the configured ids against the
+  // running streams and only start/stop what changed.
+  let activeContractIds = [...contractIds];
+  const onSighup = (): void => {
+    void (async () => {
+      let nextIds: string[];
+      try {
+        nextIds = await loadContractIds();
+      } catch (error) {
+        process.stderr.write(
+          `[ingest] SIGHUP reload failed: ${error instanceof Error ? error.message : String(error)}\n`,
+        );
+        return;
+      }
+      if (nextIds.length === 0) {
+        process.stderr.write('[ingest] SIGHUP reload ignored: contract list is empty\n');
+        return;
+      }
+      const previous = new Set(activeContractIds);
+      const next = new Set(nextIds);
+      const added = nextIds.filter((id) => !previous.has(id));
+      const removed = activeContractIds.filter((id) => !next.has(id));
+      if (added.length === 0 && removed.length === 0) {
+        process.stderr.write('[ingest] SIGHUP reload: no contract changes\n');
+        return;
+      }
+      activeContractIds = nextIds;
+      poller.updateContractIds(nextIds);
+      process.stderr.write(
+        `[ingest] SIGHUP reload: added=[${added.join(', ')}] removed=[${removed.join(', ')}]` +
+          ` unchanged=${nextIds.length - added.length}\n`,
+      );
+    })();
+  };
+  process.on('SIGHUP', onSighup);
+
   const poller = new EventPoller(
     {
       contractIds,
@@ -320,8 +396,10 @@ async function main(argv: string[]): Promise<number> {
       ...(endLedger !== undefined ? { endLedger } : {}),
       ...(startLedger !== undefined ? { startLedger } : {}),
       ...(pageSize !== undefined ? { pageSize } : {}),
+      ...(maxBatchBytes !== undefined ? { maxBatchBytes } : {}),
       ...(pollInterval !== undefined ? { pollIntervalMs: pollInterval } : {}),
       ...(maxPollInterval !== undefined ? { maxPollIntervalMs: maxPollInterval } : {}),
+      ...(summaryIntervalMs !== undefined ? { summaryIntervalMs } : {}),
       ...numeric('stalledThresholdMs', values['stalled-threshold'] ?? process.env.LENS_STALLED_THRESHOLD_MS),
     },
     {
@@ -376,6 +454,7 @@ async function main(argv: string[]): Promise<number> {
     if (shutdownRequested) process.stderr.write('[ingest] shutdown complete\n');
     process.off('SIGINT', onSigint);
     process.off('SIGTERM', onSigterm);
+    process.off('SIGHUP', onSighup);
   }
 }
 

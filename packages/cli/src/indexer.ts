@@ -314,6 +314,8 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
       metrics,
       rpcUrls,
       ...(Object.keys(rpcHeaders).length > 0 ? { headers: rpcHeaders } : {}),
+      ...(config.rpc.caFile ? { caFile: config.rpc.caFile } : {}),
+      ...(config.rpc.requestTimeoutMs !== undefined ? { requestTimeoutMs: config.rpc.requestTimeoutMs } : {}),
       retry: {
         ...config.retry,
         onRetry: (attempt, delay, error) =>
@@ -327,7 +329,7 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
   // equals N, so M processes cover every stream exactly once.
   let contractIds = config.contractIds;
   if (config.shard) {
-    const { index, total } = config.shard;
+    const { index, count: total } = config.shard;
     contractIds = shardContracts(config.contractIds, index, total);
     log(`shard ${index}/${total}: ${contractIds.length} of ${config.contractIds.length} contract(s) assigned`);
   }
@@ -351,6 +353,7 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
       ...(config.endLedger !== undefined ? { endLedger: config.endLedger } : {}),
       ...(config.topics && config.topics.length > 0 ? { topics: config.topics } : {}),
       ...(config.eventType !== undefined ? { eventType: config.eventType } : {}),
+      ...(config.summaryIntervalMs !== undefined ? { summaryIntervalMs: config.summaryIntervalMs } : {}),
     },
     {
       // A getter so a SIGHUP credential reload (#368) swaps the client between
@@ -363,6 +366,8 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
       reorgStore: new StoreBackedReorgs(store, contractIds),
       ...(options.signal ? { signal: options.signal } : {}),
       log,
+      // Periodic per-stream summary lines at info level (#380).
+      info: log,
       // Written on every completed poll, even when the page yielded no events,
       // so a quiet contract at the tip does not look unhealthy (#207).
       onPoll: (progress) => writeHeartbeat(progress.cursorKey, progress.ledger, progress.latestLedger),
@@ -406,7 +411,7 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
         acquireAdvisoryLock?: (key: number) => Promise<() => Promise<void>>;
       };
       if (typeof lockStore.acquireAdvisoryLock === 'function') {
-        log(`waiting for advisory lock ${key}${config.shard ? ` (shard ${config.shard.index}/${config.shard.total})` : ''}`);
+        log(`waiting for advisory lock ${key}${config.shard ? ` (shard ${config.shard.index}/${config.shard.count})` : ''}`);
         releaseAdvisoryLock = await lockStore.acquireAdvisoryLock(key);
         log(`acquired advisory lock ${key}`);
       } else {
@@ -426,7 +431,7 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
     log(
       `indexing ${config.network.name} (${config.network.rpcUrl}) tinto ${config.dbPath}; ` +
         `${contractIds.length || 'all'} contract(s), stream "${poller.cursorKey}"` +
-        (config.shard ? `, shard ${config.shard.index}/${config.shard.total}` : ''),
+        (config.shard ? `, shard ${config.shard.index}/${config.shard.count}` : ''),
     );
 
     if (config.archiveUrl && config.startLedger !== undefined) {

@@ -273,3 +273,35 @@ test('[pool] close() shuts the workers down and refuses later reads', async () =
   await pool.close();
   await cleanup();
 });
+
+test('[pool] decode worker pool size is configurable and decoding matches single-threaded', async () => {
+  const { path, cleanup } = await tempDbPath();
+  const plain = new SqliteEventStore({ path });
+  await plain.insertEvents(fixture.events);
+  await plain.close();
+
+  // The single-threaded reference: decode every event on this thread.
+  const reference = await plain.queryEvents({ limit: 1000 });
+
+  for (const decodeWorkers of [1, 2, 4]) {
+    const pool = await PooledSqliteEventStore.open({
+      path,
+      readOnly: true,
+      poolSize: 2,
+      decodeWorkers,
+    });
+    try {
+      assert.equal(pool.decodeWorkers, decodeWorkers);
+      const decoded = await pool.queryEvents({ limit: 1000 });
+      assert.deepEqual(
+        decoded,
+        reference,
+        `decoded output with ${decodeWorkers} decode worker(s) must match single-threaded decoding`,
+      );
+    } finally {
+      await pool.close();
+    }
+  }
+
+  await cleanup();
+});
