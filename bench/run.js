@@ -30,6 +30,8 @@ const { values } = parseArgs({
     seed: { type: 'string', default: '1' },
     out: { type: 'string', default: 'bench/results/latest.json' },
     'skip-api': { type: 'boolean', default: false },
+    'backfill-only': { type: 'boolean', default: false },
+    workers: { type: 'string', default: '0' },
   },
 });
 
@@ -39,9 +41,11 @@ const seed = Number(values.seed);
 const BATCH_SIZE = 5000;
 const FAST = { warmup: 3, samples: 21 };
 const SLOW = { warmup: 1, samples: 7 };
+const workerCount = Number(values.workers);
 
 if (!Number.isInteger(events) || events < 1000) throw new Error('--events must be an integer >= 1000');
 if (!Number.isInteger(seed)) throw new Error('--seed must be an integer');
+if (!Number.isInteger(workerCount) || workerCount < 0) throw new Error('--workers must be an integer >= 0');
 if (events < 1_000_000) {
   console.error(`note: ${events.toLocaleString()} events is a smoke run; the suite's target is 1,000,000.`);
 }
@@ -74,6 +78,56 @@ async function main() {
     // countCacheTtlMs: 0 so every sample pays for a real COUNT(*), not a cache hit.
     const store = new SqliteEventStore({ path: dbPath, checkpointIntervalMs: 0, countCacheTtlMs: 0 });
     const dataset = createDataset({ events, seed });
+
+    // ---- backfill decode throughput: single-threaded vs worker pool --------
+    // Decoding is the CPU-bound part of a backfill; compare decoding the same
+    // generated batches inline against decoding them through the worker pool.
+    const decodeBatches = [];
+    for (const batch of dataset.batches(BATCH_SIZE)) {
+      if (decodeBatches.length >= 20) break;
+      decodeBatches.push(batch);
+    }
+    const decodeInline = async (batches) => {
+      let count = 0;
+      for (const batch of batches) count += store.decodeEvents(batch).length;
+      return count;
+    };
+    const inlineStart = performance.now();
+    const inlineCount = await decodeInline(decodeBatches);
+    const inlineMs = performance.now() - inlineStart;
+    recordRate('backfill.decode_single_thread', (inlineCount / inlineMs) * 1000, 'events/s');
+    console.error(`  backfill.decode_single_thread: ${metrics['backfill.decode_single_thread'].value.toLocaleString()} events/s`);
+
+    if (typeof store.decodeEventsPooled === 'function') {
+      const poolSize = workerCount > 0 ? workerCount : Math.max(1, Math.min(4, cpus().length - 1));
+      const pooledStart = performance.now();
+      const pooledCount = await store.decodeEventsPooled(decodeBatches, { workers: poolSize });
+      const pooledMs = performance.now() - pooledStart;
+      if (pooledCount !== inlineCount) {
+        throw new Error(`pooled decode produced ${pooledCount} events, single-threaded produced ${inlineCount}`);
+      }
+      recordRate('backfill.decode_pooled', (pooledCount / pooledMs) * 1000, 'events/s');
+      metrics['backfill.decode_speedup'] = {
+        value: round(inlineMs / pooledMs),
+        unit: 'x',
+        better: 'higher',
+        workers: poolSize,
+      };
+      console.error(
+        `  backfill.decode_pooled: ${metrics['backfill.decode_pooled'].value.toLocaleString()} events/s ` +
+          `(${metrics['backfill.decode_speedup'].value}x with ${poolSize} workers)`,
+      );
+    } else {
+      console.error('  skipping backfill.decode_pooled: store has no pooled decode API');
+    }
+
+    if (values['backfill-only']) {
+      const outPath = resolve(values.out);
+      await mkdir(dirname(outPath), { recursive: true });
+      await writeFile(outPath, `${JSON.stringify({ schema: 1, meta: { events, seed, mode: 'backfill' }, metrics }, null, 2)}\n`);
+      console.log(`\nWrote ${outPath}`);
+      return;
+    }
 
     // ---- insert throughput -------------------------------------------------
     console.error(`Inserting ${events.toLocaleString()} events in batches of ${BATCH_SIZE}...`);

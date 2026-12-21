@@ -10,7 +10,15 @@
  */
 import { parseArgs } from 'node:util';
 import { access, readFile } from 'node:fs/promises';
-import { SqliteEventStore } from '@soroban-lens/store';
+import {
+  SqliteEventStore,
+  PostgresEventStore,
+  copyStore,
+  archiveAndPrune,
+  importArchive,
+  exportParquet,
+} from '@soroban-lens/store';
+import type { EventStore } from '@soroban-lens/store';
 import type { ContractSpecRecord, EventQuery, RawEventInput } from '@soroban-lens/store';
 import { resolveConfig, describeConfig } from './config.js';
 import { formatReport, runDoctor } from './doctor.js';
@@ -37,11 +45,20 @@ Usage:
                                      contracts' specs) into the database.
   lens stats  [options]              Print database statistics.
   lens tail   [filters] [--json]     Follow events as they are indexed, colourised or as NDJSON.
-  lens prune [bounds]                Delete events by ledger, age or contract, and reclaim disk.
+  lens prune [bounds] [--archive <dir>]
+                                     Delete events by ledger, age or contract, and reclaim disk.
+                                     --archive writes them to <dir>/<contract>/<YYYY-MM>.ndjson.gz first.
+  lens archive import <path>         Load archived .ndjson.gz files (a file or a directory) back in.
+  lens contract hide|unhide <id>     Hide a contract from lists and default queries; rows are kept.
+  lens contract hidden               List hidden contracts.
   lens redecode [--all]              Re-run the decoder over previously-failed rows.
-  lens verify [--repair]             Check event rows and contract summaries.
+  lens verify [--repair]             Check event rows, contract summaries and batch checksums.
+  lens rollup rebuild                Recompute the daily (contract, topic, day) rollup table.
+  lens store copy --from sqlite:<path> --to postgres:<url> [--batch-size <n>] [--skip-verify]
+                                     Copy events, specs and cursors between stores, resumably.
   lens migrate --down --to <n>       Roll back migrations above version <n>.
-  lens export <path> [filters]       Write events as NDJSON, backend-portable. Filters:
+  lens export <path> [filters]       Write events as NDJSON (or Parquet with --format parquet
+                                     or a .parquet path), backend-portable. Filters:
                                     -c <id>, --from-ledger/--to-ledger <n>,
                                     --from-time/--to-time <t>.
   lens store export --ndjson [...]   Same as export; writes to stdout when path is '-' or omitted.
@@ -86,6 +103,9 @@ Options:
       --poll-max-interval <n> Maximum idle wait after repeated empty polls. (env LENS_POLL_MAX_INTERVAL_MS)
       --once              index: stop once caught up to the network tip.
       --max-events <n>    index: stop after this many events.
+      --shard <N/M>       index: process only the streams whose stable hash mod M equals N
+                          (0 <= N < M). Run M processes with N = 0..M-1 to spread decoding
+                          across cores. Requires a shared database (Postgres) for M > 1.
       --fixture <path>    seed: file to load (default fixtures/testnet-events.json).
       --before-ledger <n> prune: delete events with ledger below this.
       --older-than-days <n>
@@ -156,11 +176,17 @@ async function main(argv: string[]): Promise<number> {
       'retry-base-delay': { type: 'string' },
       'retry-max-delay': { type: 'string' },
       once: { type: 'boolean' },
+      shard: { type: 'string' },
       all: { type: 'boolean' },
       repair: { type: 'boolean' },
       force: { type: 'boolean' },
       down: { type: 'boolean' },
       to: { type: 'string' },
+      from: { type: 'string' },
+      'batch-size': { type: 'string' },
+      'skip-verify': { type: 'boolean' },
+      archive: { type: 'string' },
+      format: { type: 'string' },
       'max-events': { type: 'string' },
       fixture: { type: 'string' },
       'before-ledger': { type: 'string' },
@@ -216,7 +242,31 @@ async function main(argv: string[]): Promise<number> {
     contractIds = values.contract;
   }
 
-  const config = resolveConfig({
+  // --shard N/M: validated here so a typo fails with exit code 2 before any
+  // database or network work happens.
+  let shard: { index: number; count: number } | undefined;
+  if (values.shard !== undefined) {
+    const match = /^(\d+)\/(\d+)$/.exec(values.shard.trim());
+    if (!match) {
+      process.stderr.write(`error: --shard must be N/M (e.g. 0/4), got "${values.shard}"\n`);
+      return 2;
+    }
+    const index = Number(match[1]);
+    const count = Number(match[2]);
+    if (!Number.isInteger(count) || count < 1) {
+      process.stderr.write(`error: --shard M must be a positive integer, got "${values.shard}"\n`);
+      return 2;
+    }
+    if (!Number.isInteger(index) || index < 0 || index >= count) {
+      process.stderr.write(`error: --shard N must satisfy 0 <= N < M (M=${count}), got "${values.shard}"\n`);
+      return 2;
+    }
+    shard = { index, count };
+  }
+
+  let config: ReturnType<typeof resolveConfig>;
+  try {
+    config = resolveConfig({
     ...(values.network !== undefined ? { network: values.network } : {}),
     ...(values['rpc-url'] !== undefined ? { rpcUrl: values['rpc-url'] } : {}),
     ...(values['rpc-url-list'] !== undefined ? { rpcUrls: values['rpc-url-list'] } : {}),
@@ -238,7 +288,12 @@ async function main(argv: string[]): Promise<number> {
     ...(values['retry-attempts'] !== undefined ? { retryAttempts: Number(values['retry-attempts']) } : {}),
     ...(values['retry-base-delay'] !== undefined ? { retryBaseDelay: Number(values['retry-base-delay']) } : {}),
     ...(values['retry-max-delay'] !== undefined ? { retryMaxDelay: Number(values['retry-max-delay']) } : {}),
-  });
+    ...(shard !== undefined ? { shard: `${shard.index}/${shard.count}` } : {}),
+    });
+  } catch (error) {
+    process.stderr.write(`error: ${error instanceof Error ? error.message : String(error)}\n`);
+    return 2;
+  }
 
   switch (command) {
     case 'doctor': {
@@ -330,13 +385,21 @@ async function main(argv: string[]): Promise<number> {
           controller.abort();
         });
       }
-      const result = await runIndexer({
-        config,
-        signal: controller.signal,
-        log: (m) => process.stderr.write(`[lens] ${m}\n`),
-        ...(values['max-events'] ? { maxEvents: Number(values['max-events']) } : {}),
-        ...(values.once ? { stopWhenCaughtUp: true } : {}),
-      });
+      let result: Awaited<ReturnType<typeof runIndexer>>;
+      try {
+        result = await runIndexer({
+          config,
+          signal: controller.signal,
+          log: (m) => process.stderr.write(`[lens] ${m}\n`),
+          ...(values['max-events'] ? { maxEvents: Number(values['max-events']) } : {}),
+          ...(values.once ? { stopWhenCaughtUp: true } : {}),
+        });
+      } catch (error) {
+        // Startup refusals (SQLite lock held by another indexer, Postgres
+        // standby waiting for the primary) are operator-facing, not crashes.
+        process.stderr.write(`error: ${error instanceof Error ? error.message : String(error)}\n`);
+        return 1;
+      }
       process.stderr.write(
         `[lens] stopped: ${result.inserted} new event(s) of ${result.seen} seen, through ledger ${result.lastLedger}\n`,
       );
@@ -443,6 +506,19 @@ async function main(argv: string[]): Promise<number> {
 
       const store = new SqliteEventStore({ path: config.dbPath });
       try {
+        if (values.archive !== undefined) {
+          // #390: write the rows to compressed NDJSON, then delete them.
+          const result = await archiveAndPrune(store, values.archive, {
+            ...(contractId !== undefined ? { contractId } : {}),
+            ...(beforeLedger !== undefined ? { beforeLedger } : {}),
+            ...(olderThanDays !== undefined ? { olderThanDays } : {}),
+          });
+          process.stderr.write(
+            `[lens] archived ${result.archived} event(s) matching ${describe} into ${result.files.length} file(s) ` +
+              `under ${values.archive}, then deleted ${result.deleted}\n`,
+          );
+          return 0;
+        }
         const before = await store.getStats();
         const removed = await store.prune({
           ...(contractId !== undefined ? { contractId } : {}),
@@ -482,11 +558,15 @@ async function main(argv: string[]): Promise<number> {
           return 0;
         }
         for (const { kind, id, problems: rowProblems } of problems) {
-          const label = kind === 'contract_summary' ? `contract summary ${id}` : id;
+          const label =
+            kind === 'contract_summary' ? `contract summary ${id}` : kind === 'batch' ? `insert batch ${id}` : id;
           process.stderr.write(`[lens] ${label}: ${rowProblems.join('; ')}\n`);
         }
         if (values.repair) {
           for (const { kind, id } of problems) {
+            // A checksum mismatch means the raw XDR itself changed; there is
+            // nothing to recompute it from, so --repair reports it and moves on.
+            if (kind === 'batch') continue;
             if (kind === 'contract_summary') await store.repairContractSummary(id);
             else await store.repairRow(id);
           }
@@ -502,6 +582,115 @@ async function main(argv: string[]): Promise<number> {
         return 1;
       } finally {
         await store.close();
+      }
+    }
+
+    case 'rollup': {
+      if (positionals[0] !== 'rebuild') {
+        process.stderr.write('[lens] usage: lens rollup rebuild\n');
+        return 2;
+      }
+      const store = new SqliteEventStore({ path: config.dbPath });
+      try {
+        const rows = await store.rebuildDailyRollup();
+        process.stderr.write(`[lens] rollup: rebuilt ${rows} (contract, topic, day) row(s)\n`);
+        return 0;
+      } finally {
+        await store.close();
+      }
+    }
+
+    case 'archive': {
+      const path = positionals[1];
+      if (positionals[0] !== 'import' || !path) {
+        process.stderr.write('[lens] usage: lens archive import <file-or-directory>\n');
+        return 2;
+      }
+      const store = new SqliteEventStore({ path: config.dbPath, typedFieldIndex: config.typedFieldIndex });
+      try {
+        const result = await importArchive(store, path);
+        process.stderr.write(
+          `[lens] archive import: ${result.read} event(s) read from ${result.files} file(s), ${result.inserted} new\n`,
+        );
+        return 0;
+      } finally {
+        await store.close();
+      }
+    }
+
+    case 'contract': {
+      const sub = positionals[0];
+      const id = positionals[1];
+      if (sub !== 'hidden' && ((sub !== 'hide' && sub !== 'unhide') || !id)) {
+        process.stderr.write('[lens] usage: lens contract hide <id> | lens contract unhide <id> | lens contract hidden\n');
+        return 2;
+      }
+      if (id !== undefined && !isContractId(id)) {
+        process.stderr.write(`error: "${id}" is not a contract id. ${CONTRACT_ID_HINT}\n`);
+        return 2;
+      }
+      const store = new SqliteEventStore({ path: config.dbPath });
+      try {
+        if (sub === 'hidden') {
+          const hidden = await store.listHiddenContracts();
+          if (hidden.length === 0) process.stdout.write('no hidden contracts\n');
+          for (const h of hidden) process.stdout.write(`${h.contractId}  hidden ${h.hiddenAt}\n`);
+          return 0;
+        }
+        const changed = sub === 'hide' ? await store.hideContract(id!) : await store.unhideContract(id!);
+        process.stderr.write(
+          `[lens] ${id} ${sub === 'hide' ? (changed ? 'hidden' : 'was already hidden') : changed ? 'unhidden' : 'was not hidden'}` +
+            (sub === 'hide' ? '; its events are kept (lens contract unhide to undo)\n' : '\n'),
+        );
+        return 0;
+      } finally {
+        await store.close();
+      }
+    }
+
+    case 'store': {
+      if (positionals[0] !== 'copy' || !values.from || !values.to) {
+        process.stderr.write('[lens] usage: lens store copy --from sqlite:<path> --to postgres:<url>\n');
+        return 2;
+      }
+      const batchSize = values['batch-size'] !== undefined ? Number(values['batch-size']) : undefined;
+      if (batchSize !== undefined && (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > 1000)) {
+        process.stderr.write('[lens] --batch-size must be an integer from 1 to 1000\n');
+        return 2;
+      }
+      let source: EventStore | undefined;
+      let target: EventStore | undefined;
+      try {
+        source = await openStoreUri(values.from, config.typedFieldIndex);
+        target = await openStoreUri(values.to, config.typedFieldIndex);
+        const result = await copyStore(source, target, {
+          ...(batchSize !== undefined ? { batchSize } : {}),
+          checkpointName: values.from,
+          verify: !values['skip-verify'],
+          onBatch: ({ copied, lastId }) => process.stderr.write(`[lens] copied ${copied} event(s), up to ${lastId}\n`),
+        });
+        process.stderr.write(
+          `[lens] store copy: ${result.events} event(s) read, ${result.inserted} new, ` +
+            `${result.specs} spec(s), ${result.streams} cursor(s)` +
+            (result.resumedAfter ? `, resumed after ${result.resumedAfter}` : '') +
+            '\n',
+        );
+        if (result.verification) {
+          const { source: s, target: t, matches } = result.verification;
+          process.stderr.write(
+            `[lens] verify: source ${s.count} row(s) ${s.checksum.slice(0, 12)}, ` +
+              `target ${t.count} row(s) ${t.checksum.slice(0, 12)} — ${matches ? 'match' : 'MISMATCH'}\n`,
+          );
+          if (!matches) return 1;
+        }
+        return 0;
+      } catch (error) {
+        process.stderr.write(`[lens] store copy failed: ${error instanceof Error ? error.message : String(error)}\n`);
+        process.stderr.write('[lens] it is safe to re-run the same command; it resumes from the last batch\n');
+        return 1;
+      } finally {
+        await source?.close();
+        await target?.close();
       }
     }
 
@@ -623,8 +812,21 @@ async function main(argv: string[]): Promise<number> {
         }
         throw error;
       }
+      const format = values.format ?? (path.endsWith('.parquet') ? 'parquet' : 'ndjson');
+      if (format !== 'parquet' && format !== 'ndjson') {
+        process.stderr.write(`error: --format must be ndjson or parquet, got "${format}"\n`);
+        return 2;
+      }
       const store = new SqliteEventStore({ path: config.dbPath });
       try {
+        if (format === 'parquet') {
+          // #391: decoded fields become f_<name> columns where a spec exists.
+          const result = await exportParquet(store, path, { ...filter, includeHidden: true });
+          process.stderr.write(
+            `[lens] exported ${result.rows} event(s) to ${path} (Parquet, ${result.columns.length} columns)\n`,
+          );
+          return 0;
+        }
         const count = await store.exportSnapshot(path, Object.keys(filter).length ? filter : undefined);
         process.stderr.write(`[lens] exported ${count} event(s) to ${path}\n`);
       } finally {
@@ -869,7 +1071,10 @@ function generateCompletion(shell: string): string {
   cur="\${COMP_WORDS[COMP_CWORD]}"
   prev="\${COMP_WORDS[COMP_CWORD-1]}"
   commands="doctor index seed stats tail prune redecode verify migrate export import backup restore spec completion config store"
+  commands="doctor index seed stats tail prune redecode verify rollup store archive contract migrate export import backup restore spec completion config"
   options="-c --contract -n --network -r --rpc-url -d --db --data-dir --start-ledger --page-size --page-size-min --page-size-max --reorg-depth --poll-interval --once --max-events --fixture --before-ledger --force --fix --topic --address --tx-hash --search --successful-only --from-ledger --to-ledger --from-time --to-time --json --only-missing --concurrency --end-ledger --type -h --help"
+  commands="doctor index seed stats tail prune redecode verify migrate export import backup restore spec completion config"
+  options="-c --contract -n --network -r --rpc-url -d --db --data-dir --start-ledger --page-size --page-size-min --page-size-max --reorg-depth --poll-interval --once --max-events --shard --fixture --before-ledger --force --fix --topic --address --tx-hash --search --successful-only --from-ledger --to-ledger --from-time --to-time --json --only-missing --concurrency --end-ledger --type -h --help"
 
   if [ $COMP_CWORD -eq 1 ]; then
     COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
@@ -938,6 +1143,7 @@ complete -c lens -n "__fish_use_subcommand" -a config -d "Print the resolved con
 complete -c lens -n "__fish_use_subcommand" -a completion -d "Generate shell completions"
 complete -c lens -l only-missing -d "spec refresh: skip contracts that already have a spec"
 complete -c lens -l concurrency -x -d "spec refresh: concurrent lookups"
+complete -c lens -l shard -x -d "index: process only shard N of M (N/M)"
 complete -c lens -l network -s n -x -a "testnet mainnet futurenet"
 complete -c lens -l help -s h -d "Show help"`;
 
@@ -953,3 +1159,19 @@ main(process.argv.slice(2))
     process.stderr.write(`[lens] fatal: ${error instanceof Error ? error.stack : String(error)}\n`);
     process.exit(1);
   });
+
+/**
+ * `sqlite:<path>` or `postgres:<url>` (#394). A bare `postgres://` or
+ * `postgresql://` URL is accepted too, so `postgres:postgres://...` and
+ * `postgres://...` mean the same thing.
+ */
+async function openStoreUri(uri: string, typedFieldIndex: boolean | undefined): Promise<EventStore> {
+  if (uri.startsWith('sqlite:')) {
+    return new SqliteEventStore({ path: uri.slice('sqlite:'.length), typedFieldIndex: typedFieldIndex ?? false });
+  }
+  if (/^postgres(?:ql)?:\/\//.test(uri) || uri.startsWith('postgres:')) {
+    const connectionString = /^postgres(?:ql)?:\/\//.test(uri) ? uri : uri.slice('postgres:'.length);
+    return PostgresEventStore.connect({ connectionString, typedFieldIndex: typedFieldIndex ?? false });
+  }
+  throw new Error(`"${uri}" is not a store: use sqlite:<path> or postgres:<url>`);
+}

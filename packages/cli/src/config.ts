@@ -61,6 +61,24 @@ export interface LensConfig {
   maxPollIntervalMs: number;
   /** Extra headers for every RPC request. Values are secrets — never log them. */
   rpcHeaders: Record<string, string>;
+  /**
+   * Path to a PEM CA bundle used to verify the RPC endpoint's TLS certificate
+   * (#378). Undefined falls back to Node's default trust store, which honours
+   * `NODE_EXTRA_CA_CERTS`.
+   */
+  rpcCaFile: string | undefined;
+  /**
+   * Per-request RPC timeout in milliseconds, separate from the retry budget
+   * (#379). A request that exceeds it is aborted and counted as a retryable
+   * error. `LENS_RPC_REQUEST_TIMEOUT_MS`, default 30 000.
+   */
+  rpcRequestTimeoutMs: number;
+  /**
+   * How often to log a per-stream summary line (events indexed, current ledger
+   * and lag) at `info` level (#380). `LENS_SUMMARY_INTERVAL_MS`, default
+   * 300 000 (5 minutes); 0 disables the heartbeat.
+   */
+  summaryIntervalMs: number;
   /** Retry tuning passed straight to the ingest client. */
   retry: { attempts: number; baseDelayMs: number; maxDelayMs: number };
   /**
@@ -84,6 +102,12 @@ export interface LensConfig {
   maxDbSizeBytes: number | undefined;
   /** How often the indexer checks the size target, in milliseconds. `LENS_PRUNE_INTERVAL_MS`. */
   pruneIntervalMs: number;
+  /**
+   * Shard assignment for this indexer process (#365), from `--shard N/M` /
+   * `LENS_SHARD`. When set, only streams whose stable hash mod `count` equals
+   * `index` are handled. Undefined means this process handles every stream.
+   */
+  shard: { index: number; count: number } | undefined;
   /**
    * Where each resolved key came from — `flag`, `env`, `file`, or `default`.
    * Populated by `resolveConfig` so `lens config` can show the winning source
@@ -120,11 +144,15 @@ export interface ConfigOverrides {
   pollInterval?: number | undefined;
   maxPollInterval?: number | undefined;
   rpcHeaders?: string[] | undefined;
+  rpcCaFile?: string | undefined;
+  rpcRequestTimeout?: number | undefined;
+  summaryInterval?: number | undefined;
   retryAttempts?: number | undefined;
   retryBaseDelay?: number | undefined;
   retryMaxDelay?: number | undefined;
   maxDbSize?: number | undefined;
   pruneInterval?: number | undefined;
+  shard?: string | undefined;
 }
 
 /**
@@ -157,6 +185,9 @@ export interface LensConfigFile {
   pollIntervalMs?: number;
   pollMaxIntervalMs?: number;
   rpcHeaders?: string[];
+  rpcCaFile?: string;
+  rpcRequestTimeoutMs?: number;
+  summaryIntervalMs?: number;
   retryAttempts?: number;
   retryBaseDelayMs?: number;
   retryMaxDelayMs?: number;
@@ -164,6 +195,7 @@ export interface LensConfigFile {
   clockSkewThresholdSeconds?: number;
   maxDbSizeBytes?: number;
   pruneIntervalMs?: number;
+  shard?: string;
 }
 
 /** Default config file name, looked up in the current working directory. */
@@ -249,6 +281,9 @@ const CONFIG_FILE_KEYS: Record<keyof LensConfigFile, 'string' | 'number' | 'bool
   pollIntervalMs: 'number',
   pollMaxIntervalMs: 'number',
   rpcHeaders: 'string[]',
+  rpcCaFile: 'string',
+  rpcRequestTimeoutMs: 'number',
+  summaryIntervalMs: 'number',
   retryAttempts: 'number',
   retryBaseDelayMs: 'number',
   retryMaxDelayMs: 'number',
@@ -256,6 +291,7 @@ const CONFIG_FILE_KEYS: Record<keyof LensConfigFile, 'string' | 'number' | 'bool
   clockSkewThresholdSeconds: 'number',
   maxDbSizeBytes: 'number',
   pruneIntervalMs: 'number',
+  shard: 'string',
 };
 
 function validateRetentionPolicy(value: unknown, at: string, errors: string[]): void {
@@ -274,6 +310,10 @@ function validateRetentionPolicy(value: unknown, at: string, errors: string[]): 
     }
   }
 }
+/** Numeric config keys that must be strictly positive when set. */
+const POSITIVE_NUMBER_KEYS = new Set<keyof LensConfigFile>(['rpcRequestTimeoutMs']);
+/** Numeric config keys that must be zero or greater when set. */
+const NON_NEGATIVE_NUMBER_KEYS = new Set<keyof LensConfigFile>(['summaryIntervalMs']);
 
 /**
  * Validate a parsed config file against the published schema. Returns a list
@@ -322,6 +362,10 @@ export function validateConfigFile(value: Record<string, unknown>): string[] {
     } else if (expected === 'number') {
       if (typeof raw !== 'number' || !Number.isFinite(raw)) {
         errors.push(`"${key}" must be a number`);
+      } else if (POSITIVE_NUMBER_KEYS.has(key as keyof LensConfigFile) && raw <= 0) {
+        errors.push(`"${key}" must be greater than 0`);
+      } else if (NON_NEGATIVE_NUMBER_KEYS.has(key as keyof LensConfigFile) && raw < 0) {
+        errors.push(`"${key}" must be 0 or greater`);
       }
     } else if (typeof raw !== expected) {
       errors.push(`"${key}" must be a ${expected}`);
@@ -484,6 +528,35 @@ export function resolveConfig(
   }
 
   if (retention !== undefined) sources.retention = 'file';
+  const rpcCaFileRaw = pick(
+    'rpcCaFile',
+    overrides.rpcCaFile,
+    env.LENS_RPC_CA_FILE,
+    file.rpcCaFile,
+    undefined as string | undefined,
+  );
+  const rpcCaFile = rpcCaFileRaw !== undefined && rpcCaFileRaw.trim() !== ''
+    ? resolvePath(cwd, rpcCaFileRaw.trim())
+    : undefined;
+
+  const rpcRequestTimeoutEnv = optionalNumber(env.LENS_RPC_REQUEST_TIMEOUT_MS);
+  const rpcRequestTimeoutMs = pick(
+    'rpcRequestTimeoutMs',
+    overrides.rpcRequestTimeout,
+    rpcRequestTimeoutEnv !== undefined && rpcRequestTimeoutEnv > 0 ? rpcRequestTimeoutEnv : undefined,
+    file.rpcRequestTimeoutMs !== undefined && file.rpcRequestTimeoutMs > 0 ? file.rpcRequestTimeoutMs : undefined,
+    30_000,
+  );
+
+  const summaryIntervalEnv = optionalNumber(env.LENS_SUMMARY_INTERVAL_MS);
+  const summaryIntervalMs = pick(
+    'summaryIntervalMs',
+    overrides.summaryInterval,
+    summaryIntervalEnv !== undefined && summaryIntervalEnv >= 0 ? summaryIntervalEnv : undefined,
+    file.summaryIntervalMs !== undefined && file.summaryIntervalMs >= 0 ? file.summaryIntervalMs : undefined,
+    300_000,
+  );
+
   return {
     network: resolveNetwork(networkName, rpcUrls[0]),
     rpcUrls,
@@ -516,6 +589,9 @@ export function resolveConfig(
     pollIntervalMs,
     maxPollIntervalMs,
     rpcHeaders,
+    rpcCaFile,
+    rpcRequestTimeoutMs,
+    summaryIntervalMs,
     retry: {
       attempts: pick(
         'retryAttempts',
@@ -562,6 +638,15 @@ export function resolveConfig(
       file.pruneIntervalMs,
       60_000,
     ),
+    shard: parseShard(
+      pick(
+        'shard',
+        overrides.shard,
+        env.LENS_SHARD,
+        file.shard,
+        undefined as string | undefined,
+      ),
+    ),
     sources,
     configFile,
   };
@@ -579,6 +664,33 @@ function pageSizeBounds(
 ): { min: number; max: number } | undefined {
   if (min === undefined && max === undefined) return undefined;
   return { min: min ?? Math.min(pageSize, max ?? pageSize), max: max ?? Math.max(pageSize, min ?? pageSize) };
+}
+
+/**
+ * Parse a `--shard N/M` value into a zero-based shard index and a shard count.
+ * Returns undefined when the value is absent or empty. Throws a descriptive
+ * error for malformed values, non-integers, `M < 1`, or `N >= M`.
+ */
+export function parseShard(value: string | undefined): { index: number; count: number } | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  if (trimmed === '') return undefined;
+  const match = /^(-?\d+)\s*\/\s*(-?\d+)$/.exec(trimmed);
+  if (match === null) {
+    throw new Error(`invalid shard "${value}": expected N/M (e.g. 0/4)`);
+  }
+  const index = Number(match[1]);
+  const count = Number(match[2]);
+  if (!Number.isInteger(index) || !Number.isInteger(count)) {
+    throw new Error(`invalid shard "${value}": N and M must be integers`);
+  }
+  if (count < 1) {
+    throw new Error(`invalid shard "${value}": M must be at least 1`);
+  }
+  if (index < 0 || index >= count) {
+    throw new Error(`invalid shard "${value}": N must be between 0 and ${count - 1}`);
+  }
+  return { index, count };
 }
 
 export function splitList(value: string | undefined): string[] {
@@ -644,6 +756,9 @@ export function describeConfig(config: LensConfig): { text: string } {
     let rendered: string;
     if (key === 'rpcHeaders') {
       rendered = redactHeaders(value as Record<string, string>);
+    } else if (key === 'shard') {
+      const shard = value as { index: number; count: number } | undefined;
+      rendered = shard === undefined ? 'none' : `${shard.index}/${shard.count}`;
     } else if (Array.isArray(value)) {
       rendered = value.length === 0 ? '[]' : value.join(', ');
     } else if (value !== null && typeof value === 'object') {

@@ -190,6 +190,20 @@ export interface EventQuery {
   typedGte?: string | undefined;
   typedLt?: string | undefined;
   typedLte?: string | undefined;
+  /**
+   * Order results by one typed field instead of by event id (#398). Needs the
+   * typed field index; events without the field are left out. Ties fall back
+   * to the event id, and `cursor` is then the opaque `nextCursor` of the
+   * previous page (typed value plus event id), not an event id.
+   */
+  sortTypedField?: string | undefined;
+  /** Compare `sortTypedField` as a 64-bit integer (default) or as text. */
+  sortTypedAs?: 'numeric' | 'text' | undefined;
+  /**
+   * Include hidden contracts (#389) when no contract is named. A query that
+   * names a contract with `contractId` / `contractIds` always sees it.
+   */
+  includeHidden?: boolean | undefined;
   /** Restrict to successful contract calls. Omitted means "both". */
   successfulOnly?: boolean | undefined;
   /** 1..1000. Defaults to 50. */

@@ -71,7 +71,32 @@ export {
   typeName,
 } from './spec.js';
 export { compressXdrColumn, decompressXdrColumn, encodeXdrColumn } from './xdr-compression.js';
+export {
+  batchChecksum,
+  DEFAULT_TYPED_FIELD_VALUES_LIMIT,
+  MAX_TYPED_FIELD_VALUES_LIMIT,
+} from './analytics.js';
+export type {
+  DailyRollupRow,
+  IntegrityKind,
+  IntegrityProblem,
+  TypedFieldValueCount,
+  TypedFieldValuesPage,
+  TypedFieldValuesQuery,
+} from './analytics.js';
 export { runEventStoreSuite } from './testing.js';
+export { copyStore, digestStore, DEFAULT_COPY_BATCH_SIZE, COPY_CHECKPOINT_PREFIX } from './copy.js';
+export { archiveAndPrune, importArchive, listArchiveFiles, archiveFileFor } from './archive.js';
+export type { ArchiveResult, ArchiveOptions } from './archive.js';
+export { exportParquet, ParquetWriter, PARQUET_EVENT_COLUMNS, typedColumnName } from './parquet.js';
+export type { ParquetColumn, ParquetColumnKind, ParquetValue, ParquetExportOptions } from './parquet.js';
+export type { CopyStoreOptions, CopyStoreResult, StoreDigest } from './copy.js';
+export {
+  encodeSortableDecimal,
+  decodeSortableDecimal,
+  MIN_TYPED_RANGE_INTEGER,
+  MAX_TYPED_RANGE_INTEGER,
+} from './typed-fields.js';
 export type { EventStoreSuiteOptions } from './testing.js';
 
 export { MIGRATIONS, LATEST_SCHEMA_VERSION } from './schema.js';

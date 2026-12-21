@@ -86,6 +86,42 @@
       "description": "Per-request timeout in milliseconds. Mirrors LENS_TIMEOUT_MS.",
       "default": 30000
     },
+    "maxBatchBytes": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Maximum in-memory batch size in bytes, measured on the raw XDR size of buffered events. A batch is flushed when either this byte cap or the event count limit is reached. Mirrors LENS_MAX_BATCH_BYTES.",
+      "default": 10485760
+    },
+    "rpc": {
+      "type": "object",
+      "description": "RPC client settings for private or self-hosted nodes.",
+      "additionalProperties": false,
+      "properties": {
+        "caFile": {
+          "type": "string",
+          "description": "Path to a PEM file containing a custom CA certificate (or bundle) trusted by the RPC client, for self-hosted nodes behind an internal CA. Mirrors LENS_RPC_CA_FILE. Node.js also honors NODE_EXTRA_CA_CERTS for the same purpose."
+        },
+        "requestTimeoutMs": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Per-request timeout in milliseconds, separate from the retry budget. When it expires the in-flight request is aborted via an AbortSignal and counted as a retryable error. Mirrors LENS_RPC_REQUEST_TIMEOUT_MS. A value of 0 disables the per-request timeout.",
+          "default": 30000
+        }
+      }
+    },
+    "logging": {
+      "type": "object",
+      "description": "Logging and heartbeat settings.",
+      "additionalProperties": false,
+      "properties": {
+        "summaryIntervalMinutes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Interval in minutes between periodic per-stream summary log lines (events indexed since the last summary, current ledger and lag). Mirrors LENS_SUMMARY_INTERVAL_MINUTES. A value of 0 disables the summary log.",
+          "default": 5
+        }
+      }
+    },
     "output": {
       "type": "string",
       "enum": ["text", "json"],
