@@ -212,6 +212,10 @@ const server = createApiServer({
     allowPrivateNetworks: process.env.LENS_WEBHOOKS_ALLOW_PRIVATE === '1',
     ...(webhookToken ? { authToken: webhookToken } : {}),
   },
+  stream: {
+    ...(envInt('LENS_STREAM_MAX_PER_CLIENT') ? { maxStreamsPerClient: envInt('LENS_STREAM_MAX_PER_CLIENT') as number } : {}),
+    ...(envInt('LENS_STREAM_MAX_TOTAL') ? { maxStreams: envInt('LENS_STREAM_MAX_TOTAL') as number } : {}),
+  },
 });
 
 server.listen(port, host, () => {
