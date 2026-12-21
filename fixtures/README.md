@@ -72,6 +72,17 @@ offline. One fixture event (`CBF2LTEN…`'s `new_block_event`) is emitted
 without being declared in its contract's spec — kept deliberately, as the case
 that must fall back to the generic view.
 
+## `testnet-transaction-sources.json`
+
+Real testnet traffic for transaction source accounts (#358), recorded from
+`https://soroban-testnet.stellar.org` on **2026-12-21**: one `getEvents` page
+(limit 8) of SEP-41 `transfer` events with no contract filter, the raw
+`getTransaction` response for each of its 4 transactions (one is a fee bump,
+so the fee payer and the inner source differ), and the node's `NOT_FOUND`
+answer for a hash it does not have. The `_source` block records the requests.
+Used by `packages/ingest/test/tx-source.test.js`, `packages/store/test/transaction-sources.test.js`
+and `packages/cli/test/page-store.test.js`.
+
 ## Refreshing
 
 RPC nodes retain roughly 7 days of history (120 960 ledgers), so these ledgers

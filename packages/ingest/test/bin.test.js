@@ -308,3 +308,128 @@ test('--contracts-file: ids merged with -c flags, duplicates dropped', async () 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+// ── #369 SIGHUP contract reload ──────────────────────────────────────────────
+
+test('SIGHUP reloads the contract list and logs what changed', {
+  skip: process.platform === 'win32',
+}, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'lens-ingest-hup-'));
+  const path = join(dir, 'contracts.txt');
+  await writeFile(path, `${FAKE_IDS[0]}\n`);
+
+  let child;
+  let reloadSent = false;
+  const server = createServer(async (request, response) => {
+    let body = '';
+    for await (const chunk of request) body += chunk;
+    const { id, method } = JSON.parse(body);
+    if (method === 'getNetwork') {
+      response.end(JSON.stringify({
+        jsonrpc: '2.0', id,
+        result: { passphrase: 'Test SDF Network ; September 2015', protocolVersion: 23 },
+      }));
+      return;
+    }
+    if (method === 'getHealth') {
+      response.end(JSON.stringify({
+        jsonrpc: '2.0', id,
+        result: { status: 'healthy', latestLedger: 20, oldestLedger: 10, ledgerRetentionWindow: 10 },
+      }));
+      return;
+    }
+    if (method === 'getEvents') {
+      if (!reloadSent) {
+        reloadSent = true;
+        // Swap the contract list: keep FAKE_IDS[0], drop nothing else, add FAKE_IDS[1].
+        await writeFile(path, `${FAKE_IDS[0]}\n${FAKE_IDS[1]}\n`);
+        child.kill('SIGHUP');
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+      response.end(JSON.stringify({
+        jsonrpc: '2.0', id,
+        result: { events: [], cursor: 'cursor-1', latestLedger: 20, oldestLedger: 10 },
+      }));
+      return;
+    }
+    response.statusCode = 404;
+    response.end();
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const metricsProbe = createServer();
+  await new Promise((resolve) => metricsProbe.listen(0, '127.0.0.1', resolve));
+  const metricsAddress = metricsProbe.address();
+  assert.ok(metricsAddress && typeof metricsAddress === 'object');
+  await new Promise((resolve) => metricsProbe.close(resolve));
+
+  let stdout = '';
+  let stderr = '';
+  try {
+    child = spawn('node', [
+      BIN, '--contracts-file', path, '--no-resume', '--poll-interval', '0',
+      '--metrics-port', String(metricsAddress.port),
+      '--rpc-url', `http://127.0.0.1:${address.port}`,
+    ], { env: { ...process.env, LENS_CONTRACT_IDS: '' } });
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+
+    // Wait for the reload log line, then shut down.
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error(`no reload log line seen; stderr was:\n${stderr}`));
+      }, 10_000);
+      timer.unref();
+      const check = () => {
+        if (/reload/i.test(stderr) && /added/i.test(stderr)) {
+          clearTimeout(timer);
+          child.stderr.off('data', check);
+          resolve();
+        }
+      };
+      child.stderr.on('data', check);
+      child.once('error', reject);
+      check();
+    });
+
+    child.kill('SIGTERM');
+    const code = await new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', resolve);
+      setTimeout(() => {
+        child.kill('SIGKILL');
+        reject(new Error('ingest child did not shut down after SIGTERM'));
+      }, 10_000).unref();
+    });
+    assert.equal(reloadSent, true, 'the test RPC was never reached');
+    assert.equal(code, 0);
+    assert.match(stderr, /reload/i);
+    assert.match(stderr, /added/i);
+    assert.match(stderr, /unchanged/i);
+    assert.ok(stderr.includes(FAKE_IDS[1]), 'the added contract id was not logged');
+  } finally {
+    if (child && child.exitCode === null) child.kill('SIGKILL');
+    await new Promise((resolve) => server.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// ── #370 --max-batch-bytes ───────────────────────────────────────────────────
+
+test('--max-batch-bytes is documented in the help text', async () => {
+  const { stdout } = await cli(['--help']);
+  assert.ok(stdout.includes('--max-batch-bytes'), 'help is missing --max-batch-bytes');
+});
+
+test('--max-batch-bytes rejects non-numeric and out-of-range values before RPC', async (t) => {
+  for (const [value, label] of [['abc', 'non-numeric'], ['0', 'out-of-range']]) {
+    await t.test(label, async () => {
+      const { code, stderr } = await cli(['-c', SAC, '--max-batch-bytes', value]);
+      assert.equal(code, 2);
+      assert.match(stderr, /--max-batch-bytes/);
+    });
+  }
+});

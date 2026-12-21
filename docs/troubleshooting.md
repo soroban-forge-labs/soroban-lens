@@ -77,6 +77,116 @@ most common mainnet mistake.
 
 ---
 
+## RPC requests must go through a corporate proxy
+
+The RPC client honours the standard proxy environment variables:
+
+- `HTTPS_PROXY` — used for `https://` RPC endpoints (the usual case).
+- `HTTP_PROXY` — used for plain `http://` endpoints.
+- `NO_PROXY` — comma-separated hosts (or suffixes) that bypass the proxy, e.g.
+  `localhost,127.0.0.1,.internal.example.com`.
+
+Set them for the indexer process (or the container):
+
+```bash
+export HTTPS_PROXY=http://proxy.corp.example.com:3128
+export NO_PROXY=localhost,127.0.0.1
+npm run indexer -- -c <YOUR_CONTRACT_ID>
+```
+
+To verify routing, point `HTTPS_PROXY` at a local proxy and watch its access
+log while the indexer starts:
+
+```bash
+HTTPS_PROXY=http://127.0.0.1:8888 npm run doctor -- -c <YOUR_CONTRACT_ID>
+```
+
+You should see a `CONNECT` request for the RPC host. If nothing appears, the
+variable is not reaching the process (a common cause is setting it only in your
+shell while the indexer runs in Docker — pass it with `-e HTTPS_PROXY=...` or
+in `docker-compose.yml`). If the request fails with a proxy error, check that
+`NO_PROXY` is not accidentally matching the RPC host.
+
+---
+
+## Certificate errors against a private RPC node
+
+Symptom: `lens doctor` or the indexer fails with something like
+`UNABLE_TO_VERIFY_LEAF_SIGNATURE`, `SELF_SIGNED_CERT_IN_CHAIN` or
+`unable to get local issuer certificate`. The node is signed by an internal CA
+that Node does not trust by default.
+
+Two ways to fix it:
+
+**1. `rpc.caFile` (recommended).** Point the config at a PEM file containing
+the CA certificate(s) for the RPC endpoint:
+
+```json
+{
+  "rpc": {
+    "url": "https://rpc.internal.example.com",
+    "caFile": "/etc/ssl/certs/corp-root-ca.pem"
+  }
+}
+```
+
+The CA is loaded for RPC requests only; it does not change trust for anything
+else the process does.
+
+**2. `NODE_EXTRA_CA_CERTS`.** Node's built-in escape hatch, which appends a CA
+to the default trust store for the whole process:
+
+```bash
+export NODE_EXTRA_CA_CERTS=/etc/ssl/certs/corp-root-ca.pem
+```
+
+Use this when you cannot edit the config, or when other outbound HTTPS calls
+need the same CA. Note that Node reads it once at startup, so it must be set
+before the process starts (and passed into the container with `-e`).
+
+If the error persists, confirm the file is PEM (not DER) and contains the full
+chain up to the root, and check that the hostname in the certificate matches
+the host in `rpc.url`.
+
+---
+
+## RPC requests hang or time out
+
+Each RPC request has its own timeout, separate from the retry budget, so a
+single stalled request cannot block a stream indefinitely. The default is
+`rpc.requestTimeoutMs: 30000` (30 seconds).
+
+```json
+{
+  "rpc": {
+    "requestTimeoutMs": 15000
+  }
+}
+```
+
+When the timeout expires the request is aborted and treated as a retryable
+error, so the normal retry/backoff logic takes over. Lower it if your node is
+fast and you want failures detected sooner; raise it for slow or heavily loaded
+nodes. If you see repeated timeout warnings, the node is the usual culprit —
+check its load and whether a proxy is adding latency.
+
+---
+
+## Periodic summary log
+
+At `info` level the indexer logs one summary line per stream on a fixed
+interval, so you can tell at a glance that it is alive and how far behind it is:
+
+```
+stream CABC... summary: 42 events indexed, ledger 4697123, lag 12 ledgers
+```
+
+The interval is configurable (`log.summaryIntervalMinutes`, default 5 minutes).
+Set it to `0` to disable the summary. If the lag keeps growing, the indexer is
+not keeping up with the chain — see the RPC check above.
+
+---
+
 ## `Cannot find module 'node:sqlite'`
 
 Node is too old. soroban-lens needs **22.13+** — that is the version where

@@ -64,10 +64,11 @@ export function redactRpcUrl(raw: string): string {
 
 /** Ordered provider pool. A provider switch deliberately overlaps by ledger. */
 export class FailoverRpcClient {
-  readonly rpcUrl: string;
-  readonly #clients: PoolMember[];
-  readonly #urls: string[];
-  readonly #labels: string[];
+  rpcUrl: string;
+  readonly #options: RpcPoolOptions;
+  #clients: PoolMember[];
+  #urls: string[];
+  #labels: string[];
   readonly #threshold: number;
   readonly #recoveryMs: number;
   readonly #metrics?: RpcPoolMetrics;
@@ -84,18 +85,44 @@ export class FailoverRpcClient {
   #lagCheck: Promise<EndpointLag[]> | undefined;
   constructor(options: RpcPoolOptions & { metrics?: RpcPoolMetrics }) {
     if (options.rpcUrls.length === 0) throw new Error('at least one RPC URL is required');
+    this.#options = options;
     this.#urls = [...new Set(options.rpcUrls)];
     this.#labels = this.#urls.map(redactRpcUrl);
-    this.#clients = this.#urls.map((rpcUrl) =>
-      options.createClient ? options.createClient(rpcUrl) : new LensRpcClient({ ...options, rpcUrl }));
     this.#maxLag = Math.max(0, options.maxLagLedgers ?? DEFAULT_MAX_LAG_LEDGERS);
     this.#lagCheckMs = Math.max(0, options.lagCheckMs ?? DEFAULT_LAG_CHECK_MS);
     this.#warn = options.onWarning ?? (() => {});
     this.#now = options.now ?? Date.now;
+    const { rpcUrls: _rpcUrls, failureThreshold: _failureThreshold, recoveryCheckMs: _recoveryCheckMs, metrics: _metrics, ...clientOptions } = options;
+    this.#clients = this.#urls.map((rpcUrl) =>
+      options.createClient ? options.createClient(rpcUrl) : new LensRpcClient({ ...clientOptions, rpcUrl }));
     this.#threshold = Math.max(1, options.failureThreshold ?? 3);
     this.#recoveryMs = Math.max(0, options.recoveryCheckMs ?? 10_000);
     this.#metrics = options.metrics;
     this.rpcUrl = this.#urls.join(',');
+    this.#metrics?.setActiveProvider(this.#active, this.#labels[this.#active]!);
+  }
+  /**
+   * Rebuild the underlying clients with fresh URLs/headers and swap them in
+   * atomically. Used on SIGHUP to rotate RPC credentials without a restart.
+   * The active provider index is preserved where possible.
+   */
+  reload(options: { rpcUrls: string[]; headers?: Record<string, string> }): void {
+    if (options.rpcUrls.length === 0) throw new Error('at least one RPC URL is required');
+    const urls = [...new Set(options.rpcUrls)];
+    const labels = urls.map(redactRpcUrl);
+    const clients: PoolMember[] = urls.map((rpcUrl) =>
+      this.#options.createClient
+        ? this.#options.createClient(rpcUrl)
+        : new LensRpcClient({ ...this.#options, rpcUrl, headers: options.headers }));
+    // Preserve the active provider index where possible; clamp if the pool shrank.
+    const nextActive = Math.min(this.#active, clients.length - 1);
+    this.#urls = urls;
+    this.#labels = labels;
+    this.#clients = clients;
+    this.#active = nextActive;
+    this.#errors = 0;
+    this.#lastRecoveryCheck = 0;
+    this.rpcUrl = urls.join(',');
     this.#metrics?.setActiveProvider(this.#active, this.#labels[this.#active]!);
   }
   get providerUrl(): string { return this.#urls[this.#active]!; }
