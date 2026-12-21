@@ -51,6 +51,18 @@ export function assertContractId(value: string): string {
   return value;
 }
 
+export function assertLedgerSequence(value: string): number {
+  if (!/^\d+$/.test(value)) {
+    throw ApiError.badRequest(`"${value}" is not a ledger sequence. Expected a positive integer.`, 'sequence');
+  }
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 1) {
+    throw ApiError.badRequest(`"${value}" is not a ledger sequence. Expected a positive integer.`, 'sequence');
+  }
+  return n;
+}
+
+
 function intParam(params: URLSearchParams, name: string): number | undefined {
   const raw = params.get(name);
   if (raw === null || raw === '') return undefined;

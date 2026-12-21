@@ -31,6 +31,7 @@ import { wantsProblemJson, PROBLEM_CONTENT_TYPE } from './errors.js';
 import {
   assertAddress,
   assertContractId,
+  assertLedgerSequence,
   assertTxHash,
   parseActivityQuery,
   parseEventQuery,
@@ -409,6 +410,31 @@ const routes: Route[] = [
   },
   {
     method: 'GET',
+    pattern: /^\/ledgers\/(\d+)$/,
+    handler: async ({ params, query, accept, store, specs, options }) => {
+      const sequence = assertLedgerSequence(decodeURIComponent(params[0] as string));
+      const summary = await store.getLedgerSummary(sequence);
+      if (!summary) {
+        const stats = await store.getStats();
+        const min = stats.minLedger;
+        const max = stats.maxLedger;
+        const range = min !== null && max !== null ? ` Indexed range is ${min}-${max}.` : ' No ledgers are indexed yet.';
+        throw ApiError.notFound(`No indexed events for ledger ${sequence}.${range}`);
+      }
+      const fields = parseFields(query);
+      const eventQuery = { ...parseEventQuery(query), fromLedger: sequence, toLedger: sequence };
+      if (negotiatesNdjson(query, accept)) {
+        return { stream: ndjsonExport(store, specs, fields, eventQuery, options.ndjsonMaxRows ?? DEFAULT_NDJSON_MAX_ROWS) };
+      }
+      if (wantsCsv(query, accept)) {
+        return { stream: csvExport(store, eventQuery, `ledger-${sequence}-events.csv`) };
+      }
+      const page = await store.queryEvents(eventQuery);
+      return { body: { ...summary, ...page, events: selectFields(await specs.annotate(page.events), fields) } };
+    },
+  },
+  {
+    method: 'GET',
     pattern: /^\/contracts$/,
     handler: async ({ store, query, options }) => {
       const limit = parseLimit(query);
@@ -666,11 +692,13 @@ const routes: Route[] = [
       const filter = parseEventQuery(query);
       const contractId = query.get('contractId');
       const resumeFrom = lastEventId(req, query);
+      const key = clientKey(req, trustProxy, auth.presentedKey(req));
       await streams.subscribe(
         req,
         res,
         { ...filter, ...(contractId ? { contractId: assertContractId(contractId) } : {}) },
         resumeFrom,
+        key,
       );
       return { body: null, handled: true };
     },

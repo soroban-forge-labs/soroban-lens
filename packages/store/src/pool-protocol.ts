@@ -21,6 +21,7 @@ export const READ_METHODS = [
   'listContracts',
   'listContractsPage',
   'summarizeAddress',
+  'getLedgerSummary',
   'listTopics',
   'countByTopic',
   'countByTimeBucket',
