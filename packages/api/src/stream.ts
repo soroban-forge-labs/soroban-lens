@@ -9,6 +9,8 @@ export interface EventStreamOptions {
   heartbeatMs?: number;
   /** Open streams beyond this are refused with 503. @default 1000 */
   maxStreams?: number;
+  /** Open streams per client (IP or API key) beyond this are refused with 429. @default 5 */
+  maxStreamsPerClient?: number;
   /** Events written per query while catching a stream up. @default 100 */
   batchSize?: number;
   /**
@@ -42,6 +44,7 @@ interface Subscriber {
   /** The last event id this stream has passed, or ''. Everything after it is still owed. */
   lastId: string;
   draining: boolean;
+  key: string;
 }
 
 /**
@@ -61,9 +64,11 @@ export class EventStreamHub {
   readonly #pollIntervalMs: number;
   readonly #heartbeatMs: number;
   readonly #maxStreams: number;
+  readonly #maxStreamsPerClient: number;
   readonly #batchSize: number;
   readonly #maxReplayEvents: number;
   readonly #subscribers = new Set<Subscriber>();
+  readonly #counts = new Map<string, number>();
   #pollTimer: NodeJS.Timeout | undefined;
   #heartbeatTimer: NodeJS.Timeout | undefined;
   #polling = false;
@@ -80,6 +85,7 @@ export class EventStreamHub {
     this.#pollIntervalMs = options.pollIntervalMs ?? 1000;
     this.#heartbeatMs = options.heartbeatMs ?? 15_000;
     this.#maxStreams = options.maxStreams ?? 1000;
+    this.#maxStreamsPerClient = options.maxStreamsPerClient ?? 5;
     this.#batchSize = options.batchSize ?? 100;
     this.#maxReplayEvents = options.maxReplayEvents ?? 1000;
   }
@@ -98,9 +104,14 @@ export class EventStreamHub {
     query: EventQuery,
     after: string | undefined,
     format: SubscribeFormat = { frame: jsonFrame },
+    clientKey = 'unknown',
   ): Promise<void> {
     if (this.#subscribers.size >= this.#maxStreams) {
       throw ApiError.unavailable(`At most ${this.#maxStreams} event streams may be open at once.`, 5);
+    }
+    const current = this.#counts.get(clientKey) ?? 0;
+    if (current >= this.#maxStreamsPerClient) {
+      throw ApiError.tooManyRequests(`At most ${this.#maxStreamsPerClient} concurrent event streams are allowed per client.`, 5);
     }
 
     res.writeHead(200, {
@@ -138,11 +149,14 @@ export class EventStreamHub {
       lastId = after;
     }
 
-    const subscriber: Subscriber = { res, query, format, lastId, draining: false };
+    const subscriber: Subscriber = { res, query, format, lastId, draining: false, key: clientKey };
     this.#subscribers.add(subscriber);
+    this.#counts.set(clientKey, current + 1);
     this.#start();
     res.on('close', () => {
       this.#subscribers.delete(subscriber);
+      const n = (this.#counts.get(clientKey) ?? 1) - 1;
+      if (n <= 0) this.#counts.delete(clientKey); else this.#counts.set(clientKey, n);
       if (this.#subscribers.size === 0) this.#stop();
     });
 

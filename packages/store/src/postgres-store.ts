@@ -918,6 +918,17 @@ export class PostgresEventStore implements EventStore {
     };
   }
 
+  async getLedgerSummary(sequence: number): Promise<{ ledger: number; closedAt: string; eventCount: number } | null> {
+    const { rows } = await this.#pool.query(
+      `SELECT ledger, MIN(ledger_closed_at) AS closed_at, COUNT(*)::int AS event_count
+       FROM events WHERE ledger = $1`,
+      [sequence],
+    );
+    const row = rows[0];
+    if (!row || Number(row['event_count']) === 0 || row['closed_at'] == null) return null;
+    return { ledger: Number(row['ledger']), closedAt: String(row['closed_at']), eventCount: Number(row['event_count']) };
+  }
+
   async summarizeAddress(address: string): Promise<AddressContractSummary[]> {
     const muxedAddress = parseMuxedAddress(address);
     const { rows } = await this.#readPool.query(

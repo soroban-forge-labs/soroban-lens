@@ -136,6 +136,9 @@ export interface EventStore {
   /** Per-contract counts and first/last ledger for events mentioning `address`. */
   summarizeAddress(address: string): Promise<AddressContractSummary[]>;
 
+  /** Summary for one ledger, or null if no indexed events exist for it. */
+  getLedgerSummary(sequence: number): Promise<{ ledger: number; closedAt: string; eventCount: number } | null>;
+
   /**
    * Distinct values at one topic position for a contract, for building
    * filter UIs. A bare number keeps its old meaning (`limit`); an options

@@ -1787,7 +1787,7 @@
         ],
         "summary": "Register a webhook",
         "operationId": "createWebhook",
-        "description": "Matching events are POSTed as JSON `{ deliveryId, subscriptionId, event }` to `url`, in event order, starting with events indexed after registration. Each request carries `X-Lens-Timestamp: <unix seconds>` and `X-Lens-Signature: t=<the same timestamp>,v1=<hex HMAC-SHA256 of \"<t>.<raw body>\" keyed with the secret>`. Receivers should reject a `t` more than 300 seconds from their own clock (replay protection) and compare signatures in constant time; see docs/webhooks.md. It also carries `X-Lens-Delivery` (stable across retries — de-duplicate on it), `X-Lens-Event-Id` and `X-Lens-Attempt`. A non-2xx answer or a network error is retried with exponential backoff (up to 5 attempts; 4xx other than 408/429 is not retried); after that the event is recorded as a dead letter. Redirects are not followed. Delivery attempts are rate limited per webhook and per target host, and targets must be public hosts. Webhooks and dead letters are held in memory and are lost when the API restarts.",
+        "description": "Matching events are POSTed as JSON `{ deliveryId, subscriptionId, events, event }` to `url`. `events` is a batch (size/window configurable per subscription); `event` is the first event for backward compatibility. Each request carries `X-Lens-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of \"<t>.<raw body>\" keyed with the secret>`, plus `X-Lens-Delivery`, `X-Lens-Event-Id`, `X-Lens-Event-Count`, and `X-Lens-Attempt`. A non-2xx answer or a network error is retried with exponential backoff; after max attempts the batch is dead-lettered.",
         "requestBody": {
           "required": true,
           "content": {
@@ -2591,6 +2591,155 @@
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
+          }
+        }
+      }
+    },
+    "/ledgers/{sequence}": {
+      "get": {
+        "tags": [
+          "events"
+        ],
+        "summary": "List events in one ledger",
+        "description": "Returns ledger close time and paginated events across all contracts for a single ledger. 404 if the ledger is outside the indexed range.",
+        "operationId": "listLedgerEvents",
+        "parameters": [
+          {
+            "name": "sequence",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Ledger sequence number."
+          },
+          {
+            "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "$ref": "#/components/parameters/Cursor"
+          },
+          {
+            "$ref": "#/components/parameters/Direction"
+          },
+          {
+            "$ref": "#/components/parameters/Order"
+          },
+          {
+            "$ref": "#/components/parameters/Topic"
+          },
+          {
+            "$ref": "#/components/parameters/TopicType"
+          },
+          {
+            "$ref": "#/components/parameters/FromTime"
+          },
+          {
+            "$ref": "#/components/parameters/ToTime"
+          },
+          {
+            "$ref": "#/components/parameters/EventType"
+          },
+          {
+            "$ref": "#/components/parameters/ContractIdFilter"
+          },
+          {
+            "$ref": "#/components/parameters/ContractIds"
+          },
+          {
+            "$ref": "#/components/parameters/TxHash"
+          },
+          {
+            "$ref": "#/components/parameters/Address"
+          },
+          {
+            "$ref": "#/components/parameters/AddressPosition"
+          },
+          {
+            "$ref": "#/components/parameters/Search"
+          },
+          {
+            "$ref": "#/components/parameters/TransactionIndex"
+          },
+          {
+            "$ref": "#/components/parameters/OperationIndex"
+          },
+          {
+            "$ref": "#/components/parameters/TypedField"
+          },
+          {
+            "$ref": "#/components/parameters/TypedValue"
+          },
+          {
+            "$ref": "#/components/parameters/TypedGt"
+          },
+          {
+            "$ref": "#/components/parameters/TypedGte"
+          },
+          {
+            "$ref": "#/components/parameters/TypedLt"
+          },
+          {
+            "$ref": "#/components/parameters/TypedLte"
+          },
+          {
+            "$ref": "#/components/parameters/SuccessfulOnly"
+          },
+          {
+            "$ref": "#/components/parameters/Fields"
+          },
+          {
+            "$ref": "#/components/parameters/Format"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Ledger summary and a page of events",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LedgerEventsPage"
+                }
+              },
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/x-ndjson": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "description": "Ledger outside indexed range",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
           }
         }
       }
@@ -4611,6 +4760,91 @@
             ]
           }
         ]
+      },
+      "LedgerEventsPage": {
+        "type": "object",
+        "required": [
+          "ledger",
+          "closedAt",
+          "eventCount",
+          "events",
+          "nextCursor",
+          "prevCursor",
+          "total"
+        ],
+        "properties": {
+          "ledger": {
+            "type": "integer"
+          },
+          "closedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "eventCount": {
+            "type": "integer",
+            "description": "Total events in this ledger (all contracts)."
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Event"
+            }
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "prevCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "type": "integer"
+          },
+          "totalIsEstimate": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "WebhookSubscription": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          },
+          "filter": {
+            "type": "object"
+          },
+          "createdAt": {
+            "type": "string"
+          },
+          "delivered": {
+            "type": "integer"
+          },
+          "deadLettered": {
+            "type": "integer"
+          },
+          "maxAttempts": {
+            "type": "integer"
+          },
+          "retryBaseMs": {
+            "type": "integer"
+          },
+          "batchSize": {
+            "type": "integer"
+          },
+          "batchWindowMs": {
+            "type": "integer"
+          }
+        }
       }
     },
     "securitySchemes": {

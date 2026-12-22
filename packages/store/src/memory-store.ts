@@ -351,6 +351,12 @@ export class MemoryEventStore implements EventStore {
     return [];
   }
 
+  async getLedgerSummary(sequence: number): Promise<{ ledger: number; closedAt: string; eventCount: number } | null> {
+    const inLedger = [...this.events.values()].filter((e) => e.ledger === sequence);
+    if (inLedger.length === 0) return null;
+    return { ledger: sequence, closedAt: inLedger[0]!.ledgerClosedAt, eventCount: inLedger.length };
+  }
+
   async listContractSpecs(): Promise<Omit<ContractSpecRecord, 'entriesXdr'>[]> {
     return [...this.#specs.values()]
       .sort((a, b) => a.contractId.localeCompare(b.contractId))

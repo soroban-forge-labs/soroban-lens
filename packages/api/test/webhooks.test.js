@@ -87,6 +87,44 @@ async function withApi(webhooks, run, storeOptions = {}) {
   }
 }
 
+test('webhook registration validates per-subscription backoff/batch settings (issue #440)', async () => {
+  await withApi({ ...FAST, maxAllowedAttempts: 5, maxAllowedRetryBaseMs: 1000, maxBatchSize: 10, maxBatchWindowMs: 5000 }, async ({ call }) => {
+    const ok = await call('POST', '/webhooks', { url: 'http://127.0.0.1:9/x', maxAttempts: 2, retryBaseMs: 500, batchSize: 5, batchWindowMs: 100 });
+    assert.equal(ok.res.status, 201);
+    assert.equal(ok.body.maxAttempts, 2);
+    assert.equal(ok.body.retryBaseMs, 500);
+    assert.equal(ok.body.batchSize, 5);
+    assert.equal(ok.body.batchWindowMs, 100);
+
+    for (const [field, value] of [['maxAttempts', 6], ['retryBaseMs', 2000], ['batchSize', 11], ['batchWindowMs', 6000], ['maxAttempts', 0]]) {
+      const bad = await call('POST', '/webhooks', { url: 'http://127.0.0.1:9/x', [field]: value });
+      assert.equal(bad.res.status, 400, field);
+      assert.equal(bad.body.error.parameter, field);
+    }
+  });
+});
+
+test('webhook batches several events into one delivery (issue #439)', async () => {
+  await withReceiver(() => ({}), async ({ received, url }) => {
+    await withApi(FAST, async ({ store, call }) => {
+      const reg = await call('POST', '/webhooks', { url, filter: { contractId: SAC }, batchSize: 3, batchWindowMs: 1000 });
+      assert.equal(reg.res.status, 201);
+      await store.insertEvents(sacEvents);
+      await waitFor(() => received.length >= 1);
+      await new Promise((r) => setTimeout(r, 150));
+      assert.equal(received.length, 1);
+      const payload = received[0].json;
+      assert.ok(Array.isArray(payload.events));
+      assert.equal(payload.events.length, sacEvents.length);
+      assert.equal(payload.event.id, payload.events[0].id);
+      assert.equal(received[0].headers['x-lens-event-count'], String(sacEvents.length));
+      assert.ok(verifyWebhookSignature(reg.body.secret, received[0].headers['x-lens-signature'], received[0].body));
+      const hook = await call('GET', `/webhooks/${reg.body.id}`);
+      assert.equal(hook.body.delivered, sacEvents.length);
+    });
+  });
+});
+
 test('a registered webhook receives matching events, signed, in order', async () => {
   await withReceiver(() => ({}), async ({ received, url }) => {
     await withApi(FAST, async ({ store, call }) => {

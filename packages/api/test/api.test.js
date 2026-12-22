@@ -81,6 +81,28 @@ test('the documented deliverable works: GET /contracts/{id}/events?limit=50', as
   });
 });
 
+test('GET /ledgers/{sequence} returns ledger summary and paginated events (issue #426)', async () => {
+  await withServer(async ({ get }) => {
+    const ledger = fixture.events[0].ledger;
+    const { res, body } = await get(`/ledgers/${ledger}?limit=2`);
+    assert.equal(res.status, 200);
+    assert.equal(body.ledger, ledger);
+    assert.equal(typeof body.closedAt, 'string');
+    assert.ok(body.eventCount >= body.events.length);
+    assert.ok(body.events.every((e) => e.ledger === ledger));
+    assert.equal(typeof body.total, 'number');
+  });
+});
+
+test('GET /ledgers/{sequence} returns 404 for out-of-range ledger (issue #426)', async () => {
+  await withServer(async ({ get }) => {
+    const { res, body } = await get('/ledgers/999999999');
+    assert.equal(res.status, 404);
+    assert.equal(body.error.code, 'not_found');
+    assert.match(body.error.message, /Indexed range/);
+  });
+});
+
 test('events carry decoded topics and value alongside raw XDR', async () => {
   await withServer(async ({ get }) => {
     const { body } = await get(`/contracts/${SAC}/events?limit=1`);
@@ -99,6 +121,29 @@ test('i128 values are serialised as strings, not numbers', async () => {
     assert.ok(i128, 'fixture should contain an i128 event');
     assert.equal(typeof i128.value.value, 'string');
   });
+});
+
+test('GET /events/stream enforces per-client concurrent stream cap (issue #437)', async () => {
+  const store = new SqliteEventStore({ path: ':memory:' });
+  await store.insertEvents(fixture.events);
+  const server = createApiServer({ store, stream: { maxStreamsPerClient: 1, maxStreams: 10 } });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const ac = new AbortController();
+  const first = await fetch(`${base}/events/stream`, { signal: ac.signal });
+  assert.equal(first.status, 200);
+  // allow server to register
+  await new Promise((r) => setTimeout(r, 50));
+  const second = await fetch(`${base}/events/stream`);
+  assert.equal(second.status, 429);
+  const body = await second.json();
+  assert.equal(body.error.code, 'rate_limited');
+  ac.abort();
+  try { await first.body.cancel(); } catch {}
+  server.close();
+  await once(server, 'close');
+  await store.close();
 });
 
 test('CORS headers allow a browser UI on another origin', async () => {

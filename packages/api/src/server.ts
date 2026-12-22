@@ -36,6 +36,7 @@ import { DEFAULT_NDJSON_MAX_ROWS, NDJSON_CONTENT_TYPE, trailerLine, wantsNdjson 
 import {
   assertAddress,
   assertContractId,
+  assertLedgerSequence,
   assertTxHash,
   parseActivityQuery,
   parseEventQuery,
@@ -257,6 +258,8 @@ type Handler = (ctx: {
   req: IncomingMessage;
   res: ServerResponse;
   streams: EventStreamHub;
+  /** Who is asking, for the per-client stream cap: the API key when one is presented, else the client IP. */
+  streamKey: string;
 }) => Promise<HandlerResult>;
 
 /** Matches "/contracts/{id}/events" and friends. */
@@ -470,6 +473,33 @@ const routes: Route[] = [
           schemaVersion: stats.schemaVersion,
         },
       };
+    },
+  },
+  {
+    method: 'GET',
+    pattern: /^\/ledgers\/([^/]+)$/,
+    handler: async ({ params, query, accept, store, specs, options }) => {
+      const sequence = assertLedgerSequence(decodeURIComponent(params[0] as string));
+      const summary = await store.getLedgerSummary(sequence);
+      if (!summary) {
+        const stats = await store.getStats();
+        const min = stats.minLedger;
+        const max = stats.maxLedger;
+        const range = min !== null && max !== null ? ` Indexed range is ${min}-${max}.` : ' No ledgers are indexed yet.';
+        throw ApiError.notFound(`No indexed events for ledger ${sequence}.${range}`);
+      }
+      const fields = parseFields(query);
+      const eventQuery = { ...parseEventQuery(query), fromLedger: sequence, toLedger: sequence };
+      if (negotiatesNdjson(query, accept)) {
+        return {
+          stream: ndjsonExport(store, specs, fields, eventQuery, options.ndjsonMaxRows ?? DEFAULT_NDJSON_MAX_ROWS, parseEventShape(query)),
+        };
+      }
+      if (wantsCsv(query, accept)) {
+        return { stream: csvExport(store, eventQuery, `ledger-${sequence}-events.csv`) };
+      }
+      const page = await store.queryEvents(eventQuery);
+      return { body: { ...summary, ...page, events: selectFields(await specs.annotate(page.events), fields) } };
     },
   },
   {
@@ -818,7 +848,7 @@ const routes: Route[] = [
     // which would otherwise read "stream" as an event id.
     method: 'GET',
     pattern: /^\/events\/stream$/,
-    handler: async ({ query, req, res, streams, resolve }) => {
+    handler: async ({ query, req, res, streams, resolve, streamKey }) => {
       const filter = parseEventQuery(query, resolve);
       const contractId = query.get('contractId');
       const resumeFrom = lastEventId(req, query);
@@ -827,6 +857,8 @@ const routes: Route[] = [
         res,
         { ...filter, ...(contractId ? { contractId: assertContractId(resolve(contractId)) } : {}) },
         resumeFrom,
+        undefined,
+        streamKey,
       );
       return { body: null, handled: true };
     },
@@ -1595,6 +1627,7 @@ export function createApiServer(options: ApiServerOptions): Server {
         req,
         res,
         streams,
+        streamKey: clientKey(req, trustProxy, auth.presentedKey(req)),
       });
       const result = await (queryTimeoutMs ? withQueryTimeout(handled, queryTimeoutMs) : handled);
 
