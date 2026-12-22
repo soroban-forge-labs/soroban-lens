@@ -53,6 +53,30 @@ For bare-metal and systemd setups:
 
 ## 3. Database Retention by Size
 
+### Per-contract retention policies
+
+Global retention applies to every contract. To keep some contracts longer than others, set `retention` on each contract entry in `lens.config.json` (overriding the global policy for that contract):
+
+```json
+{
+  "retention": { "olderThanDays": 7 },
+  "contracts": [
+    { "id": "C...contract-to-keep-longer", "retention": { "olderThanDays": 90 } },
+    { "id": "C...contract-to-prune-aggressively", "retention": { "olderThanDays": 1 } },
+    "C...uses-global-retention"
+  ]
+}
+```
+
+Rules:
+
+- A per-contract `retention` overrides the global `retention` for that contract.
+- Contracts listed without a `retention` use the global policy.
+- `olderThanDays` prunes events whose ledger closed more than N days ago; `beforeLedger` prunes events below a ledger sequence. Both may be set.
+- Retention policies are applied by the indexer on its prune interval (`pruneIntervalMs` / `LENS_PRUNE_INTERVAL_MS`, default 60s). Manual pruning remains available via `lens prune`.
+
+## 3a. Database Retention by Size
+
 Pruning by ledger count only is often not enough: operators care about disk usage, not how many ledgers are stored. Soroban Lens supports an optional size target that prunes the oldest ledgers in chunks until the database fits within the configured budget.
 
 The target is compared against `sizeBytes + walSizeBytes` (the main database file plus the Write-Ahead Log). When the combined size exceeds the target, the indexer prunes the oldest ledgers in chunks until the size is under the target, then checkpoints the database to reclaim space. The prune is run on an interval from the indexer, and the number of removed ledgers and bytes is logged.

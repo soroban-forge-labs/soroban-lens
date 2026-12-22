@@ -6,13 +6,172 @@ import {
   type RpcReadClient,
 } from './rpc-client.js';
 import { assertContractIds } from './contract-id.js';
+import { MemoryFactoryChildStore, childFromEvent, type FactoryChild, type FactoryChildStore, type FactoryConfig } from './factory.js';
 import { MemoryCursorStore, type CursorState, type CursorStore } from './cursor.js';
 import { compareRetention, describeRetentionGap } from './retention.js';
 import { RetryExhaustedError, sleep as defaultSleep } from './retry.js';
 import type { EventBatch, EventFilter, PollerOptions, RawEvent, RetentionState } from './types.js';
 import type { IngestMetrics } from './metrics.js';
 import { AdaptivePageSize } from './page-size.js';
+import { logRpcPages } from './request-log.js';
 import { DEFAULT_REORG_DEPTH, describeReorg, diffLedgerWindow, isEmptyDiff, type ReorgStore } from './reorg.js';
+
+/**
+ * Default byte ceiling for a single in-memory batch (#370). Measured on the
+ * raw XDR size of the events (base64-decoded `value` plus each `topic`
+ * segment), so a handful of very large events cannot blow up memory even
+ * though the event count is still under the page limit.
+ */
+export const DEFAULT_MAX_BATCH_BYTES = 4 * 1024 * 1024;
+
+/** Default depth of the bounded fetch -> write queue (#371). */
+export const DEFAULT_QUEUE_DEPTH = 16;
+
+/**
+ * Raw XDR size of an event: the decoded byte length of its base64 `value`
+ * plus the decoded length of every `topic` segment. Cheap and allocation-free
+ * (base64 length is derived arithmetically), which is what makes it usable on
+ * every event of every poll.
+ */
+export function rawEventBytes(event: RawEvent): number {
+  let bytes = base64DecodedLength(event.value);
+  for (const topic of event.topic ?? []) bytes += base64DecodedLength(topic);
+  return bytes;
+}
+
+function base64DecodedLength(value: string | undefined): number {
+  if (!value) return 0;
+  let len = value.length;
+  if (len === 0) return 0;
+  let padding = 0;
+  if (value.charCodeAt(len - 1) === 61 /* '=' */) {
+    padding++;
+    if (len > 1 && value.charCodeAt(len - 2) === 61) padding++;
+  }
+  return Math.max(0, Math.floor((len * 3) / 4) - padding);
+}
+
+/**
+ * Splits events into batches bounded by both event count and raw byte size
+ * (#370). An event larger than the byte ceiling on its own is still emitted,
+ * alone, so a single oversized event can never stall the stream.
+ */
+export function batchByBytes(
+  events: readonly RawEvent[],
+  maxEvents: number,
+  maxBytes: number,
+): RawEvent[][] {
+  const batches: RawEvent[][] = [];
+  let current: RawEvent[] = [];
+  let currentBytes = 0;
+  for (const event of events) {
+    const size = rawEventBytes(event);
+    if (
+      current.length > 0 &&
+      (current.length >= maxEvents || currentBytes + size > maxBytes)
+    ) {
+      batches.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push(event);
+    currentBytes += size;
+  }
+  if (current.length > 0) batches.push(current);
+  return batches;
+}
+
+/** Result of diffing a new contract set against the running streams (#369). */
+export interface ContractStreamDiff {
+  added: string[];
+  removed: string[];
+  unchanged: string[];
+}
+
+/**
+ * Diffs a newly configured contract set against the currently running one.
+ * Order-insensitive; duplicates in the new set are ignored.
+ */
+export function diffContractStreams(
+  active: readonly string[],
+  next: readonly string[],
+): ContractStreamDiff {
+  const activeSet = new Set(active);
+  const nextSet = new Set(next);
+  const added: string[] = [];
+  const removed: string[] = [];
+  const unchanged: string[] = [];
+  for (const id of nextSet) {
+    if (activeSet.has(id)) unchanged.push(id);
+    else added.push(id);
+  }
+  for (const id of activeSet) {
+    if (!nextSet.has(id)) removed.push(id);
+  }
+  return { added, removed, unchanged };
+}
+
+/** Human-readable summary of a contract reload, for the log line (#369). */
+export function describeContractStreamDiff(diff: ContractStreamDiff): string {
+  const fmt = (ids: readonly string[]) => (ids.length === 0 ? 'none' : ids.join(', '));
+  return (
+    `contract reload: added [${fmt(diff.added)}], ` +
+    `removed [${fmt(diff.removed)}], ` +
+    `unchanged [${fmt(diff.unchanged)}]`
+  );
+}
+
+/**
+ * Bounded FIFO queue between fetch and store write (#371). `enqueue` awaits
+ * when the queue is at capacity, so a slow store applies backpressure to the
+ * poller instead of letting buffered batches grow without bound.
+ */
+export class BoundedQueue<T> {
+  readonly #capacity: number;
+  readonly #items: T[] = [];
+  readonly #waiters: Array<() => void> = [];
+  readonly #onDepth: ((depth: number) => void) | undefined;
+
+  constructor(capacity: number, onDepth?: (depth: number) => void) {
+    if (!Number.isFinite(capacity) || capacity < 1) {
+      throw new RangeError('queue capacity must be a finite number of at least 1');
+    }
+    this.#capacity = Math.floor(capacity);
+    this.#onDepth = onDepth;
+  }
+
+  get depth(): number {
+    return this.#items.length;
+  }
+
+  get capacity(): number {
+    return this.#capacity;
+  }
+
+  /** Adds an item, waiting for room when the queue is full. */
+  async enqueue(item: T): Promise<void> {
+    while (this.#items.length >= this.#capacity) {
+      await new Promise<void>((resolve) => this.#waiters.push(resolve));
+    }
+    this.#items.push(item);
+    this.#onDepth?.(this.#items.length);
+  }
+
+  /** Removes the oldest item, waking one waiting producer. */
+  dequeue(): T | undefined {
+    const item = this.#items.shift();
+    if (item !== undefined) {
+      this.#onDepth?.(this.#items.length);
+      const waiter = this.#waiters.shift();
+      if (waiter) waiter();
+    }
+    return item;
+  }
+
+  get size(): number {
+    return this.#items.length;
+  }
+}
 
 /**
  * The poller refuses to start when the node's passphrase does not match the
@@ -37,10 +196,19 @@ export class NetworkPassphraseMismatchError extends Error {
   }
 }
 
+import { PageRetry, type PageHandler, type PageRetryOptions } from './page-retry.js';
+
 export interface PollerDeps {
   /** Narrow read surface (#143): LensRpcClient, FailoverRpcClient, or a replay client. */
   client: RpcReadClient;
   cursors?: CursorStore;
+  /**
+   * Factory contracts to follow (#355): an announcement from one starts a
+   * stream for the deployed contract from the announcing ledger.
+   */
+  factories?: FactoryConfig[];
+  /** Where followed children are remembered across restarts. Defaults to memory. */
+  factoryChildren?: FactoryChildStore;
   /**
    * Base id for the stream's saved position. Every contract derives its own
    * key from this prefix (`<base>:<contractId>`), so adding or removing a
@@ -53,6 +221,12 @@ export interface PollerDeps {
   now?: () => number;
   signal?: AbortSignal;
   log?: (message: string) => void;
+  /**
+   * Debug-level log (#349): one line per `getEvents` page with the stream,
+   * latency, event count and ledger range. Off unless given; nothing it
+   * writes goes to `log`.
+   */
+  debug?: (message: string) => void;
   metrics?: IngestMetrics;
   /**
    * Where stored events are read back for reorg checks (#3). Without one there
@@ -60,11 +234,29 @@ export interface PollerDeps {
    */
   reorgStore?: ReorgStore;
   /**
+   * Stores each page before its cursor is saved (#364). When it throws, the
+   * stream backs off and fetches the same page again from its starting
+   * cursor, up to `pageRetry.retries` times, instead of failing out to the
+   * startup path. Without one, pages are only yielded, as before.
+   */
+  processPage?: PageHandler;
+  pageRetry?: PageRetryOptions;
+  /**
    * Called after every completed poll, including polls that yield no events
    * (#207). Lets a caller refresh a heartbeat on a quiet contract, where the
    * stream yields nothing for minutes at a time.
    */
   onPoll?: (progress: PollerPollProgress) => void;
+  /**
+   * Byte ceiling for a single in-memory batch (#370), measured on the raw XDR
+   * size of the events. Defaults to {@link DEFAULT_MAX_BATCH_BYTES} (4 MiB).
+   */
+  maxBatchBytes?: number;
+  /**
+   * Depth of the bounded fetch -> write queue (#371). When full, the poller
+   * waits instead of buffering more. Defaults to {@link DEFAULT_QUEUE_DEPTH}.
+   */
+  queueDepth?: number;
 }
 
 export const APPROX_LEDGER_SECONDS = 5;
@@ -72,6 +264,8 @@ export const DEFAULT_POLL_INTERVAL_MS = 2000;
 export const DEFAULT_MAX_POLL_INTERVAL_MS = 30_000;
 export const DEFAULT_STALLED_THRESHOLD_MS = 60_000;
 export const DEFAULT_CHUNK_CONCURRENCY = 4;
+/** How often a one-line-per-stream summary is logged (#380). */
+export const DEFAULT_SUMMARY_INTERVAL_MS = 60_000;
 
 export interface PollerProgress {
   cursor: string;
@@ -153,8 +347,10 @@ export function contractCursorKey(baseKey: string, contractId: string): string {
 }
 
 export class EventPoller {
-  readonly #client: RpcReadClient;
+  #client: RpcReadClient;
   readonly #cursors: CursorStore;
+  readonly #factories: FactoryConfig[];
+  readonly #factoryChildren: FactoryChildStore;
   readonly #key: string;
   readonly #sleep: (ms: number) => Promise<void>;
   readonly #now: () => number;
@@ -162,15 +358,25 @@ export class EventPoller {
   readonly #log: (message: string) => void;
   readonly #options: PollerOptions;
   readonly #metrics: IngestMetrics | undefined;
+  readonly #pageRetry: PageRetry | undefined;
   readonly #reorgStore: ReorgStore | undefined;
   readonly #onPoll: ((progress: PollerPollProgress) => void) | undefined;
   readonly #explicitCursorKey: boolean;
+  readonly #maxBatchBytes: number;
+  readonly #queueDepth: number;
+  /** Active per-contract streams, keyed by contract id, for SIGHUP reloads (#369). */
+  readonly #activeStreams = new Map<string, { contractId: string; filter: EventFilter; key: string; cursor: string | undefined; startLedger: number | undefined; done: boolean }>();
+  #streamsRef: Array<{ contractId: string; filter: EventFilter; key: string; cursor: string | undefined; startLedger: number | undefined; done: boolean }> = [];
+  #reloadPending: string[] | undefined;
+  #reloadWaiters: Array<() => void> = [];
 
   constructor(options: PollerOptions, deps: PollerDeps) {
     assertContractIds(options.contractIds);
     this.#options = options;
-    this.#client = deps.client;
+    this.#client = deps.debug ? logRpcPages(deps.client, deps.debug) : deps.client;
     this.#cursors = deps.cursors ?? new MemoryCursorStore();
+    this.#factories = deps.factories ?? [];
+    this.#factoryChildren = deps.factoryChildren ?? new MemoryFactoryChildStore();
     this.#explicitCursorKey = deps.cursorKey !== undefined;
     this.#key = deps.cursorKey ?? defaultCursorKey(deps.client.rpcUrl, options.contractIds, {
       eventType: options.eventType,
@@ -179,14 +385,127 @@ export class EventPoller {
     this.#sleep = deps.sleep ?? defaultSleep;
     this.#now = deps.now ?? Date.now;
     this.#signal = deps.signal;
+    this.#pageRetry = deps.processPage
+      ? new PageRetry(deps.processPage, deps.pageRetry ?? {}, {
+          sleep: deps.sleep ?? defaultSleep,
+          log: deps.log ?? (() => {}),
+          onRetry: () => deps.metrics?.pageRetried(),
+        })
+      : undefined;
     this.#log = deps.log ?? (() => {});
     this.#metrics = deps.metrics;
     this.#reorgStore = deps.reorgStore;
     this.#onPoll = deps.onPoll;
+    this.#maxBatchBytes = options.maxBatchBytes ?? DEFAULT_MAX_BATCH_BYTES;
+    if (!Number.isFinite(this.#maxBatchBytes) || this.#maxBatchBytes < 1) {
+      throw new RangeError('maxBatchBytes must be a finite number of at least 1');
+    }
+    this.#queueDepth = options.queueDepth ?? DEFAULT_QUEUE_DEPTH;
   }
 
   get cursorKey(): string {
     return this.#key;
+  }
+
+  /**
+   * Counts the events dedupe dropped from this round, per contract (#351). A
+   * sudden rise usually means a cursor that stopped advancing.
+   */
+  #countDuplicates(all: readonly RawEvent[], fresh: readonly RawEvent[]): void {
+    if (!this.#metrics || all.length === fresh.length) return;
+    // Counted, not matched: the same event object can appear twice in a page.
+    const dropped = new Map<string, number>();
+    for (const e of all) dropped.set(e.contractId, (dropped.get(e.contractId) ?? 0) + 1);
+    for (const e of fresh) dropped.set(e.contractId, dropped.get(e.contractId)! - 1);
+    for (const [contractId, n] of dropped) this.#metrics.eventsDeduplicated(n, contractId);
+  }
+
+  /**
+   * Swap the RPC client used for subsequent requests (#368). In-flight pages
+   * keep the client they started with; the next page fetch picks up the new
+   * one, so rotated credentials take effect without restarting the indexer.
+   */
+  setClient(client: RpcReadClient): void {
+    this.#client = client;
+  }
+
+  get maxBatchBytes(): number {
+    return this.#maxBatchBytes;
+  }
+
+  /**
+   * Reloads the contract list (#369): diffs `contractIds` against the running
+   * streams, starts streams for added contracts, stops streams for removed
+   * ones, and leaves unchanged streams untouched. Safe to call from a SIGHUP
+   * handler; the change is applied at the next poll boundary.
+   */
+  reloadContracts(contractIds: readonly string[]): ContractStreamDiff {
+    assertContractIds(contractIds);
+    const active = [...this.#activeStreams.keys()];
+    const diff = diffContractStreams(active, contractIds);
+    this.#log(describeContractStreamDiff(diff));
+    if (diff.added.length === 0 && diff.removed.length === 0) return diff;
+    this.#reloadPending = [...contractIds];
+    for (const waiter of this.#reloadWaiters.splice(0)) waiter();
+    return diff;
+  }
+
+  /** Applies a pending reload at a poll boundary, returning the new stream list. */
+  async #applyPendingReload(
+    streams: Array<{ contractId: string; filter: EventFilter; key: string; cursor: string | undefined; startLedger: number | undefined; done: boolean }>,
+  ): Promise<Array<{ contractId: string; filter: EventFilter; key: string; cursor: string | undefined; startLedger: number | undefined; done: boolean }>> {
+    if (!this.#reloadPending) return streams;
+    const nextIds = this.#reloadPending;
+    this.#reloadPending = undefined;
+    const eventType = this.#options.eventType ?? 'contract';
+    const filterOpts = { eventType, topics: this.#options.topics };
+    const activeById = new Map(streams.map((s) => [s.contractId, s]));
+    const nextSet = new Set(nextIds);
+    const nextStreams: typeof streams = [];
+    let anyNeedBackfill = false;
+    for (const id of nextIds) {
+      const existing = activeById.get(id);
+      if (existing) {
+        nextStreams.push(existing);
+        continue;
+      }
+      const key = this.#explicitCursorKey
+        ? contractCursorKey(this.#key, id)
+        : defaultCursorKey(this.#client.rpcUrl, [id], filterOpts);
+      const stream = {
+        contractId: id,
+        filter: buildFilters([id], this.#options.topics, eventType)[0]!,
+        key,
+        cursor: undefined as string | undefined,
+        startLedger: undefined as number | undefined,
+        done: false,
+      };
+      const saved = await this.#cursors.load(key);
+      if (saved) {
+        await this.#warnAboutRetentionGap(saved);
+        this.#log(`resuming from cursor ${saved.cursor} (ledger ${saved.ledger}) [${id}]`);
+        stream.cursor = saved.cursor;
+      } else {
+        anyNeedBackfill = true;
+      }
+      nextStreams.push(stream);
+    }
+    // Removed streams simply drop out; their cursors stay in the store so a
+    // later re-add resumes where it left off.
+    for (const id of activeById.keys()) {
+      if (!nextSet.has(id)) this.#log(`stopped stream for contract ${id}`);
+    }
+    if (anyNeedBackfill) {
+      const { latestLedger, oldestLedger } = await this.#client.retention();
+      const requested = this.#options.startLedger ?? oldestLedger;
+      const startLedger = Math.min(Math.max(requested, oldestLedger), latestLedger);
+      for (const s of nextStreams) {
+        if (!s.cursor && s.startLedger === undefined) s.startLedger = startLedger;
+      }
+    }
+    this.#activeStreams.clear();
+    for (const s of nextStreams) this.#activeStreams.set(s.contractId, s);
+    return nextStreams;
   }
 
   async #verifyNetworkPassphraseIfConfigured(): Promise<void> {
@@ -230,8 +549,13 @@ export class EventPoller {
     const baseIdleMs = this.#options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     const maxIdleMs = this.#options.maxPollIntervalMs ?? Math.max(baseIdleMs, DEFAULT_MAX_POLL_INTERVAL_MS);
     assertIdlePollingIntervals(baseIdleMs, maxIdleMs);
+    const summaryIntervalMs = this.#options.summaryIntervalMs ?? DEFAULT_SUMMARY_INTERVAL_MS;
+    if (!Number.isFinite(summaryIntervalMs) || summaryIntervalMs <= 0) {
+      throw new RangeError('summaryIntervalMs must be a finite, positive number');
+    }
     await this.#verifyNetworkPassphraseIfConfigured();
     let idleMs = baseIdleMs;
+    let lastSummaryAt = this.#now();
 
     const eventType = this.#options.eventType ?? 'contract';
     const contractIds = this.#options.contractIds;
@@ -244,10 +568,16 @@ export class EventPoller {
       startLedger: number | undefined;
       /** Bounded runs only: saw its short page, so it is never polled again. */
       done: boolean;
+      /** Events indexed since the last summary line (#380). */
+      eventsSinceSummary: number;
+      /** Last ledger this stream advanced to, for the summary line. */
+      lastLedger: number;
+      /** Lag in ledgers behind the node's tip, for the summary line. */
+      lagLedgers: number;
     }
 
     const filterOpts = { eventType, topics: this.#options.topics };
-    const streams: PerContractStream[] = contractIds.length > 0
+    let streams: PerContractStream[] = contractIds.length > 0
       ? contractIds.map((id) => ({
           contractId: id,
           filter: buildFilters([id], this.#options.topics, eventType)[0]!,
@@ -262,6 +592,9 @@ export class EventPoller {
           cursor: undefined as string | undefined,
           startLedger: undefined as number | undefined,
           done: false,
+          eventsSinceSummary: 0,
+          lastLedger: 0,
+          lagLedgers: 0,
         }))
       : [{
           contractId: '*',
@@ -270,7 +603,14 @@ export class EventPoller {
           cursor: undefined as string | undefined,
           startLedger: undefined as number | undefined,
           done: false,
+          eventsSinceSummary: 0,
+          lastLedger: 0,
+          lagLedgers: 0,
         }];
+
+    this.#activeStreams.clear();
+    for (const s of streams) this.#activeStreams.set(s.contractId, s);
+    this.#streamsRef = streams;
 
     let anyNeedBackfill = false;
     for (const s of streams) {
@@ -278,6 +618,11 @@ export class EventPoller {
       if (saved) {
         await this.#warnAboutRetentionGap(saved);
         this.#log(`resuming from cursor ${saved.cursor} (ledger ${saved.ledger}) [${s.contractId}]`);
+        if (this.#options.fromNow) {
+          this.#log(
+            `--from-now ignored for [${s.contractId}]: stream already has a saved cursor (ledger ${saved.ledger})`,
+          );
+        }
         s.cursor = saved.cursor;
       } else {
         anyNeedBackfill = true;
@@ -285,7 +630,12 @@ export class EventPoller {
     }
     if (anyNeedBackfill) {
       const { latestLedger, oldestLedger } = await this.#client.retention();
-      const requested = this.#options.startLedger ?? oldestLedger;
+      // --from-now: start streams with no cursor at the node's latest ledger
+      // instead of backfilling from retention. `startLedger`, when also set,
+      // wins — but the CLI rejects both together, so this is defence in depth
+      // for a programmatic caller.
+      const requested =
+        this.#options.startLedger ?? (this.#options.fromNow ? latestLedger : oldestLedger);
       const startLedger = Math.min(Math.max(requested, oldestLedger), latestLedger);
       if (startLedger !== requested) {
         this.#log(
@@ -295,6 +645,46 @@ export class EventPoller {
       }
       for (const s of streams) {
         if (!s.cursor) s.startLedger = startLedger;
+      }
+    }
+
+    // Factory children (#355). A child joins as one more per-contract stream,
+    // keyed and filtered like the configured ones, resuming from its own
+    // saved cursor or starting at the ledger its factory announced it in.
+    // An unfiltered stream already sees every contract, so it follows nothing.
+    const followed = new Set(streams.map((s) => s.contractId));
+    const follow = async (child: FactoryChild): Promise<boolean> => {
+      if (followed.has('*') || followed.has(child.contractId)) return false;
+      followed.add(child.contractId);
+      const key = this.#explicitCursorKey
+        ? contractCursorKey(this.#key, child.contractId)
+        : defaultCursorKey(this.#client.rpcUrl, [child.contractId], filterOpts);
+      const saved = await this.#cursors.load(key);
+      let start: number | undefined;
+      if (!saved) {
+        const { oldestLedger, latestLedger } = await this.#client.retention();
+        start = Math.min(Math.max(child.ledger, oldestLedger), latestLedger);
+      }
+      // Spread from a sibling so any per-stream state a stream carries is present.
+      streams.push({
+        ...streams[0]!,
+        contractId: child.contractId,
+        filter: buildFilters([child.contractId], this.#options.topics, eventType)[0]!,
+        key,
+        cursor: saved?.cursor,
+        startLedger: start,
+        done: false,
+      });
+      return true;
+    };
+    if (this.#factories.length > 0) {
+      for (const factory of this.#factories) {
+        if (!followed.has('*') && !followed.has(factory.contractId)) {
+          this.#log(`factory ${factory.contractId} is not among the indexed contracts, so its new contracts cannot be seen`);
+        }
+      }
+      for (const child of await this.#factoryChildren.list()) {
+        if (await follow(child)) this.#log(`following ${child.contractId}, deployed by factory ${child.factoryId} at ledger ${child.ledger}`);
       }
     }
 
@@ -310,7 +700,18 @@ export class EventPoller {
     let stallReported = false;
     const endLedger = this.#options.endLedger;
 
+    const queue = new BoundedQueue<EventBatch & { progress: PollerProgress }>(
+      this.#queueDepth,
+      (depth) => this.#metrics?.queueDepth(depth),
+    );
+    this.#metrics?.queueDepth(0);
+
     while (!this.#signal?.aborted) {
+      // Apply a SIGHUP contract reload at the poll boundary (#369).
+      if (this.#reloadPending) {
+        streams = await this.#applyPendingReload(streams);
+        this.#streamsRef = streams;
+      }
       // A bounded stream that already saw its short page is done: it is not
       // asked for another page, so a sibling's backfill does not make it
       // re-read anything (#142).
@@ -318,6 +719,9 @@ export class EventPoller {
       if (active.length === 0) return;
       // Fixed for this round of requests: `pager.size` may change once it is measured.
       const pageSize = pager.size;
+      // Read the client once per page so a swap between pages (#368) applies
+      // to every request in this round, while in-flight work is unaffected.
+      const client = this.#client;
       let results: Array<{ stream: PerContractStream; batch: EventBatch }>;
       const requestedAt = this.#now();
       try {
@@ -330,14 +734,14 @@ export class EventPoller {
               ? { cursor: s.cursor, ...(s.startLedger !== undefined ? { fallbackLedger: s.startLedger } : {}) }
               : { startLedger: s.startLedger! }),
           };
-          const batch = await this.#client.getEvents(args);
+          const batch = await client.getEvents(args);
           return { stream: s, batch };
         }));
         pager.recordPage(results.reduce((n, r) => n + r.batch.events.length, 0), this.#now() - requestedAt);
         if (pager.size !== pageSize) this.#log(`page size ${pageSize} -> ${pager.size}`);
       } catch (error) {
         if (isCursorOutOfRange(error) && streams.some((s) => s.cursor)) {
-          const { oldestLedger } = await this.#client.retention();
+          const { oldestLedger } = await client.retention();
           this.#log(
             `stored cursor is outside the retention window; restarting at ledger ${oldestLedger}. ` +
               'Events between the old cursor and that ledger are unrecoverable from this node.',
@@ -405,6 +809,7 @@ export class EventPoller {
       }
       const caughtUp = results.every((r) => r.batch.events.length < pageSize);
       const fresh = allEvents.filter((event) => seen.add(event.id));
+      this.#countDuplicates(allEvents, fresh);
       const lastLedger = allEvents.at(-1)?.ledger ?? 0;
 
       if (!caughtUp && pageSize >= MAX_PAGE_SIZE) {
@@ -419,33 +824,79 @@ export class EventPoller {
       // streams count because their last page was short by definition.
       const reachedEndLedger = endLedger !== undefined && streams.every((s) => s.done);
 
+      // #364: the page handler runs before any cursor moves. If it fails, every
+      // stream stays on this page's starting cursor and the page is fetched
+      // again; its ids leave the dedupe window first, or the retry would drop
+      // them as repeats and the page would never be stored.
+      if (fresh.length > 0 && this.#pageRetry) {
+        const handled = await this.#pageRetry.handle(
+          { events: fresh, cursor: results[0]?.batch.cursor ?? '', latestLedger, oldestLedger },
+          fresh[0]!.ledger,
+        );
+        if (!handled) {
+          for (const event of fresh) seen.forget(event.id);
+          for (const r of results) r.stream.done = false;
+          continue;
+        }
+      }
+
       if (fresh.length > 0) {
         const firstCursor = results[0]?.batch.cursor ?? '';
-        yield {
-          events: fresh,
-          cursor: firstCursor,
-          latestLedger,
-          oldestLedger,
-          progress: {
+        // Bound the batch by bytes as well as count (#370). Each chunk is
+        // enqueued on the bounded queue (#371), which waits when the store is
+        // behind instead of buffering without limit.
+        const chunks = batchByBytes(fresh, pageSize, this.#maxBatchBytes);
+        for (const chunk of chunks) {
+          const batch: EventBatch & { progress: PollerProgress } = {
+            events: chunk,
             cursor: firstCursor,
-            ledger: lastLedger,
             latestLedger,
-            caughtUp,
-            reachedEndLedger,
-            ...ingestionLag(lastLedger, latestLedger, allEvents.at(-1)?.ledgerClosedAt, this.#now()),
-          },
-        };
+            oldestLedger,
+            progress: {
+              cursor: firstCursor,
+              ledger: chunk.at(-1)?.ledger ?? lastLedger,
+              latestLedger,
+              caughtUp,
+              reachedEndLedger,
+              ...ingestionLag(
+                chunk.at(-1)?.ledger ?? lastLedger,
+                latestLedger,
+                chunk.at(-1)?.ledgerClosedAt,
+                this.#now(),
+              ),
+            },
+          };
+          await queue.enqueue(batch);
+          yield batch;
+        }
+      }
+
+      // Remember new factory children before the cursors move past their
+      // announcements (#355): a crash in between replays the announcement.
+      for (const event of this.#factories.length > 0 ? fresh : []) {
+        for (const factory of this.#factories) {
+          const contractId = childFromEvent(event, factory);
+          if (!contractId) continue;
+          const child: FactoryChild = { contractId, factoryId: factory.contractId, ledger: event.ledger, eventId: event.id };
+          if (!(await follow(child))) continue;
+          await this.#factoryChildren.add(child);
+          this.#log(`following ${contractId}, deployed by factory ${factory.contractId} at ledger ${event.ledger}`);
+        }
       }
 
       for (const r of results) {
+        const streamLedger = r.batch.events.at(-1)?.ledger ?? r.batch.latestLedger;
         await this.#cursors.save(r.stream.key, {
           cursor: r.batch.cursor,
-          ledger: r.batch.events.at(-1)?.ledger ?? r.batch.latestLedger,
+          ledger: streamLedger,
           updatedAt: new Date().toISOString(),
           retention: { latestLedger: r.batch.latestLedger, oldestLedger: r.batch.oldestLedger },
         });
         r.stream.cursor = r.batch.cursor;
         r.stream.startLedger = undefined;
+        r.stream.lastLedger = streamLedger;
+        r.stream.lagLedgers = Math.max(0, r.batch.latestLedger - streamLedger);
+        r.stream.eventsSinceSummary += r.batch.events.length;
       }
 
       if (this.#metrics) {
@@ -477,6 +928,20 @@ export class EventPoller {
         }
       }
 
+      // Periodic heartbeat (#380): one line per stream, even when quiet, so
+      // operators can tell indexing is alive without turning on debug logs.
+      const summaryNow = this.#now();
+      if (summaryNow - lastSummaryAt >= summaryIntervalMs) {
+        for (const s of streams) {
+          this.#log(
+            `summary [${s.contractId}] events=${s.eventsSinceSummary} ` +
+              `ledger=${s.lastLedger} lag=${s.lagLedgers}`,
+          );
+          s.eventsSinceSummary = 0;
+        }
+        lastSummaryAt = summaryNow;
+      }
+
       if (allEvents.length > 0) idleMs = baseIdleMs;
       if (reachedEndLedger) return;
 
@@ -501,6 +966,7 @@ export class EventPoller {
       }
 
       if (caughtUp) {
+        if (this.#reloadPending) continue;
         await this.#sleep(idleMs);
         if (allEvents.length === 0) idleMs = Math.min(maxIdleMs, Math.max(baseIdleMs, idleMs * 2));
       }
@@ -531,16 +997,17 @@ export class EventPoller {
     if (!store) return;
     const fromLedger = Math.max(oldestLedger, tip - depth + 1);
     try {
+      const client = this.#client;
       const truth: RawEvent[] = [];
       for (const filter of streamFilters) {
-        let page = await this.#client.getEvents({ filters: [filter], startLedger: fromLedger, limit });
+        let page = await client.getEvents({ filters: [filter], startLedger: fromLedger, limit });
         for (;;) {
           // The tip may have moved while paging; ledgers past it are the main
           // stream's business, and are not stored yet to compare against.
           truth.push(...page.events.filter((e) => e.ledger <= tip));
           const last = page.events.at(-1);
           if (page.events.length < limit || !last || last.ledger > tip) break;
-          page = await this.#client.getEvents({ filters: [filter], cursor: page.cursor, limit });
+          page = await client.getEvents({ filters: [filter], cursor: page.cursor, limit });
         }
       }
       const stored = await store.eventsInLedgers(fromLedger, tip);
@@ -608,6 +1075,11 @@ class RecentIds {
 
   constructor(capacity: number) {
     this.#capacity = Math.max(1, capacity);
+  }
+
+  /** Lets `id` through again: its page is being fetched again after a failure (#364). */
+  forget(id: string): void {
+    this.#ids.delete(id);
   }
 
   add(id: string): boolean {

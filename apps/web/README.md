@@ -166,15 +166,16 @@ pure and covered by `test/explorer.test.js`.
 
 1. the production build, which type-checks every component under `strict` with
    `noUnusedLocals`;
-2. `node --test` over the pure modules in `test/*.test.js`, compiled to
-   `.test-build/` by `tsconfig.test.json`;
-3. **component tests** (#62): Vitest with Testing Library in jsdom, under
+2. **component tests** (#62): Vitest with Testing Library in jsdom, under
    `test/components/`. `npm run test:components -w @soroban-lens/web` runs just
    these. They cover `summarise()`/`truncate()`, the topic-prefix query builder,
    row expansion and keyboard navigation, the request versioning that stops a
    slow response overwriting a newer one (`src/requests.ts`), the
    network-mismatch warning, the estimated-total count line, and the table's
-   windowing.
+   windowing;
+3. `node --test` over the pure modules in `test/*.test.js`, compiled to
+   `.test-build/` by `tsconfig.test.json`. It runs last so that arguments
+   after `npm test --` (CI's coverage flags) reach `node --test`, not Vitest.
 
 jsdom has no layout, so anything that depends on real heights is tested through
 the pure arithmetic in `src/virtual.ts` rather than through the DOM.

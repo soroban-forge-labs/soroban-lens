@@ -5,7 +5,8 @@ import {
   decodeAddressToMuxedAccount,
   extractBaseAddress,
 } from '@stellar/stellar-sdk';
-import type { DecodedValue, JsonValue, LensEvent, RawEventInput } from './types.js';
+import type { DecodedValue, JsonValue, LensEvent, RawEventInput, TypedScVal } from './types.js';
+import { Worker } from 'node:worker_threads';
 
 /**
  * Turn a base64 XDR `ScVal` into a JSON-safe `{ type, value }` pair.
@@ -21,6 +22,39 @@ import type { DecodedValue, JsonValue, LensEvent, RawEventInput } from './types.
  *    `{"0":46,"1":170,...}`), so both are normalised here.
  */
 /**
+ * Bounded memo of recent `decodeScVal` results, keyed by the raw base64
+ * input (#411).
+ *
+ * A batch of events routinely repeats the exact same ScVal many times over —
+ * the `transfer` topic symbol, a fixed decimals value, a recurring contract
+ * address — and re-walking the same XDR tree into the same JSON for each
+ * occurrence is wasted work. Capped rather than unbounded: an indexer runs
+ * for the life of the process, and an unbounded cache keyed by arbitrary
+ * incoming XDR is a slow memory leak waiting for a batch with no repeats.
+ * Simple insertion-order eviction (delete-then-reinsert on hit) keeps it an
+ * LRU without a second data structure.
+ */
+const DECODE_CACHE_LIMIT = 2000;
+const decodeCache = new Map<string, DecodedValue>();
+
+function cachedDecode(base64: string, decode: () => DecodedValue): DecodedValue {
+  const hit = decodeCache.get(base64);
+  if (hit !== undefined) {
+    // Refresh recency so a hot value survives eviction over a cold one.
+    decodeCache.delete(base64);
+    decodeCache.set(base64, hit);
+    return hit;
+  }
+  const value = decode();
+  decodeCache.set(base64, value);
+  if (decodeCache.size > DECODE_CACHE_LIMIT) {
+    const oldest = decodeCache.keys().next().value;
+    if (oldest !== undefined) decodeCache.delete(oldest);
+  }
+  return value;
+}
+
+/**
  * Marker stored in `topics_json`/`value_json` in place of the real decoded
  * form, for a row whose decode was dropped to save space (#413/#188). Both
  * columns are otherwise always an array or object, so this scalar string can
@@ -29,8 +63,33 @@ import type { DecodedValue, JsonValue, LensEvent, RawEventInput } from './types.
 export const COLD_MARKER = '__lens_cold__';
 
 export function decodeScVal(base64: string): DecodedValue {
-  const scv = xdr.ScVal.fromXDR(base64, 'base64');
-  return { type: scValTypeName(scv), value: scValToJson(scv) };
+  return cachedDecode(base64, () => {
+    const scv = xdr.ScVal.fromXDR(base64, 'base64');
+    return { type: scValTypeName(scv), value: scValToJson(scv) };
+  });
+}
+
+/**
+ * Decode a base64 XDR `ScVal` keeping the ScVal type of every nested value
+ * (#463). `decodeScVal` reports the type of the root only, so a symbol inside a
+ * vec and a string inside a vec both come out as plain JSON strings; this tree
+ * does not lose that. Scalars render exactly as `decodeScVal` renders them.
+ */
+export function decodeScValTyped(base64: string): TypedScVal {
+  return scValToTyped(xdr.ScVal.fromXDR(base64, 'base64'));
+}
+
+function scValToTyped(scv: unknown): TypedScVal {
+  const type = scValTypeName(scv);
+  if (type === 'vec') {
+    const elements = ((scv as xdr.ScValVec).value as unknown[] | null | undefined) ?? [];
+    return { type, value: elements.map(scValToTyped) };
+  }
+  if (type === 'map') {
+    const entries = ((scv as xdr.ScValMap).value as xdr.ScMapEntry[] | null | undefined) ?? [];
+    return { type, value: entries.map((entry) => ({ key: scValToTyped(entry.key), value: scValToTyped(entry.val) })) };
+  }
+  return { type, value: scValToJson(scv) };
 }
 
 /**
@@ -150,6 +209,18 @@ export function toJsonSafe(input: unknown): JsonValue {
 }
 
 /**
+ * Longest decode error stored with a row (#388). Long enough for every
+ * position's message; short enough that a contract emitting garbage cannot
+ * bloat the database or an API response through this one column.
+ */
+export const DECODE_ERROR_MAX_LENGTH = 500;
+
+/** Trim a decode error to DECODE_ERROR_MAX_LENGTH characters, marking the cut. */
+export function shortDecodeError(message: string): string {
+  return message.length <= DECODE_ERROR_MAX_LENGTH ? message : `${message.slice(0, DECODE_ERROR_MAX_LENGTH - 1)}…`;
+}
+
+/**
  * Decode a raw RPC event into a storable record.
  *
  * Never throws on bad XDR. A contract can emit anything, and one undecodable
@@ -190,7 +261,7 @@ export function decodeEvent(raw: RawEventInput, now = new Date()): LensEvent {
     topicsXdr: [...raw.topic],
     value,
     valueXdr: raw.value,
-    decodeError: errors.length > 0 ? errors.join('; ') : undefined,
+    decodeError: errors.length > 0 ? shortDecodeError(errors.join('; ')) : undefined,
     indexedAt: now.toISOString(),
   };
 }
@@ -297,4 +368,156 @@ function walkForAddresses(scv: unknown, out: Set<string>): void {
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Decode a batch of raw events on the current thread, preserving input order.
+ * This is the single-threaded path and the unit of work handed to each worker.
+ */
+export function decodeEvents(rawEvents: RawEventInput[], now = new Date()): LensEvent[] {
+  return rawEvents.map((raw) => decodeEvent(raw, now));
+}
+
+export interface DecodePoolOptions {
+  /** Number of worker threads. 0 or 1 disables the pool (single-threaded). */
+  size?: number;
+  /** Events per worker task. Larger batches amortise message-passing cost. */
+  batchSize?: number;
+}
+
+interface WorkerRequest {
+  id: number;
+  events: RawEventInput[];
+  nowIso: string;
+}
+
+interface WorkerResponse {
+  id: number;
+  events?: LensEvent[];
+  error?: string;
+}
+
+interface PendingTask {
+  resolve: (events: LensEvent[]) => void;
+  reject: (error: Error) => void;
+}
+
+const WORKER_SOURCE = `
+const { parentPort } = require('node:worker_threads');
+const { decodeEvents } = require(${JSON.stringify(new URL('./decode.js', import.meta.url).href)});
+parentPort.on('message', (req) => {
+  try {
+    const events = decodeEvents(req.events, new Date(req.nowIso));
+    parentPort.postMessage({ id: req.id, events });
+  } catch (error) {
+    parentPort.postMessage({ id: req.id, error: error && error.message ? error.message : String(error) });
+  }
+});
+`;
+
+/**
+ * A small pool of worker threads that decode raw events off the main thread.
+ *
+ * Results are reassembled in the original input order regardless of which
+ * worker finishes first. With `size` 0 or 1 the pool is bypassed entirely and
+ * decoding happens inline, so callers can disable it without changing code.
+ */
+export class DecodePool {
+  private readonly size: number;
+  private readonly batchSize: number;
+  private readonly workers: Worker[] = [];
+  private readonly pending = new Map<number, PendingTask>();
+  private nextId = 0;
+  private nextWorker = 0;
+  private closed = false;
+
+  constructor(options: DecodePoolOptions = {}) {
+    this.size = Math.max(0, Math.floor(options.size ?? 0));
+    this.batchSize = Math.max(1, Math.floor(options.batchSize ?? 64));
+    if (this.size > 1) {
+      for (let i = 0; i < this.size; i++) this.spawn();
+    }
+  }
+
+  /** True when work is actually dispatched to worker threads. */
+  get pooled(): boolean {
+    return this.size > 1;
+  }
+
+  private spawn(): void {
+    const worker = new Worker(WORKER_SOURCE, { eval: true });
+    worker.on('message', (msg: WorkerResponse) => {
+      const task = this.pending.get(msg.id);
+      if (!task) return;
+      this.pending.delete(msg.id);
+      if (msg.error !== undefined) task.reject(new Error(msg.error));
+      else task.resolve(msg.events ?? []);
+    });
+    worker.on('error', (error) => {
+      // Fail every task still queued on this worker; the pool stays usable for
+      // later batches by respawning a replacement.
+      for (const [id, task] of this.pending) {
+        task.reject(error instanceof Error ? error : new Error(String(error)));
+        this.pending.delete(id);
+      }
+      if (!this.closed) {
+        const index = this.workers.indexOf(worker);
+        if (index !== -1) this.workers[index] = this.spawn();
+      }
+    });
+    this.workers.push(worker);
+  }
+
+  private dispatch(events: RawEventInput[], nowIso: string): Promise<LensEvent[]> {
+    const id = this.nextId++;
+    const worker = this.workers[this.nextWorker % this.workers.length]!;
+    this.nextWorker++;
+    return new Promise<LensEvent[]>((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      const request: WorkerRequest = { id, events, nowIso };
+      worker.postMessage(request);
+    });
+  }
+
+  /**
+   * Decode `rawEvents`, returning results in the same order as the input.
+   * Falls back to inline decoding when the pool is disabled.
+   */
+  async decode(rawEvents: RawEventInput[], now = new Date()): Promise<LensEvent[]> {
+    if (!this.pooled || rawEvents.length === 0) return decodeEvents(rawEvents, now);
+    const nowIso = now.toISOString();
+    const batches: RawEventInput[][] = [];
+    for (let i = 0; i < rawEvents.length; i += this.batchSize) {
+      batches.push(rawEvents.slice(i, i + this.batchSize));
+    }
+    const results = await Promise.all(batches.map((batch) => this.dispatch(batch, nowIso)));
+    // Batches were sliced in input order, so concatenating them restores it.
+    return results.flat();
+  }
+
+  /** Terminate all workers. Safe to call more than once. */
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    for (const [, task] of this.pending) task.reject(new Error('DecodePool closed'));
+    this.pending.clear();
+    await Promise.all(this.workers.map((worker) => worker.terminate()));
+    this.workers.length = 0;
+  }
+}
+
+/**
+ * Convenience wrapper: decode `rawEvents` using a pool of `size` workers.
+ * With `size` 0 or 1 this is equivalent to `decodeEvents`.
+ */
+export async function decodeEventsPooled(
+  rawEvents: RawEventInput[],
+  options: DecodePoolOptions & { now?: Date } = {},
+): Promise<LensEvent[]> {
+  const pool = new DecodePool(options);
+  try {
+    return await pool.decode(rawEvents, options.now ?? new Date());
+  } finally {
+    await pool.close();
+  }
 }

@@ -110,6 +110,13 @@ lens spec refresh --only-missing  # only contracts with no spec or an errored fe
 Fetches run with a concurrency limit, and a summary of refreshed, skipped and
 failed contracts is printed at the end.
 
+A refresh that finds a contract on new Wasm keeps the old spec for the events
+emitted before the upgrade (#157). `lens spec versions -c <id>` lists each Wasm
+version and the ledger it starts at; `lens spec import -c <id> <wasm>
+--from-ledger <n>` records a version from a known ledger, for an upgrade whose
+ledger the store could only estimate. See
+[docs/typed-events.md](../../docs/typed-events.md#contract-upgrades).
+
 ## Configuration precedence
 
 Flags beat environment beats the config file beats defaults — so compose can set

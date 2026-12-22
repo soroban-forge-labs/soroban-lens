@@ -10,6 +10,7 @@ Owner: **Person E** (Module 5)
 | `Dockerfile.web` | The UI: Vite build stage, then a static nginx stage |
 | `web-nginx.conf` | nginx config for the UI — SPA fallback and cache headers |
 | `../docker-compose.yml` | All four services plus the data volume |
+| `../docker-compose.tracing.yml` | Overlay: Jaeger plus OpenTelemetry tracing on the API (#456) |
 
 ## Running
 
@@ -72,6 +73,53 @@ does not run as root.
 **Port 5173 is a common default.** If another Vite project is already running
 on your machine, set `LENS_WEB_PORT` to something else rather than fighting
 over it.
+
+## Behind a reverse proxy
+
+The API sees the proxy, not the client, as the direct peer. Without further
+settings, the rate limiter and the admin allowlist would treat every request as
+coming from the proxy. Tell the API which peers are proxies (#455):
+
+```bash
+# nginx / Caddy / Traefik on the same host:
+LENS_TRUSTED_PROXIES=loopback
+# Docker or Kubernetes: the proxy's network or pod CIDR, e.g.
+LENS_TRUSTED_PROXIES=172.16.0.0/12
+LENS_TRUSTED_PROXIES=10.0.0.0/8
+# A cloud load balancer in front of nginx: both hops.
+LENS_TRUSTED_PROXIES=10.0.0.0/8,loopback
+```
+
+`X-Forwarded-For` is read only when the direct peer is in that list, then
+from right to left past every trusted hop. The proxy must append the address
+it saw, not overwrite the header:
+
+```nginx
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+```
+
+Do not set `LENS_TRUST_PROXY=1` on an API that clients can reach directly. It
+trusts the header from anyone, so a client can pick its own address and get a
+fresh rate-limit bucket per request. When the API is reachable directly as
+well as through the proxy, `LENS_TRUSTED_PROXIES` is still safe: direct clients
+are identified by their socket address.
+
+To restrict the admin routes (`/webhooks`, `/admin/*`) to an operator network,
+add `LENS_ADMIN_ALLOWLIST`, e.g. `LENS_ADMIN_ALLOWLIST=10.20.0.0/16` (#454). It
+checks the address resolved above.
+
+## Tracing
+
+`docker-compose.tracing.yml` adds Jaeger and builds the API image with the
+optional OpenTelemetry packages (`--build-arg LENS_OTEL=1`):
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.tracing.yml up --build
+```
+
+Open http://localhost:16686 and pick the service `soroban-lens-api`. Anywhere
+else, set the standard `OTEL_EXPORTER_OTLP_ENDPOINT` on the API to your
+collector. See [packages/api/README.md](../packages/api/README.md#tracing-opentelemetry).
 
 ## Node version
 

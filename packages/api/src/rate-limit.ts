@@ -1,4 +1,5 @@
 import type { IncomingMessage } from 'node:http';
+import { resolveClientIp, type ProxyTrust } from './net.js';
 
 export interface RateLimitOptions {
   /** Steady-state refill rate, in requests per second per client. */
@@ -77,17 +78,12 @@ export class TokenBucketLimiter {
 /**
  * The address a request counts against.
  *
- * `X-Forwarded-For` is client-controlled, so it is only read when the operator
- * says a trusted proxy sets it (`trustProxy`); otherwise any caller could mint
- * a fresh bucket per request by sending a different value.
+ * `X-Forwarded-For` is client-controlled, so it is only read when the direct
+ * peer is a trusted proxy (#455). See `resolveClientIp`. A boolean keeps the
+ * old `trustProxy` meaning: `true` trusts every peer.
  */
-export function clientIp(req: IncomingMessage, trustProxy: boolean): string {
-  if (trustProxy) {
-    const forwarded = req.headers['x-forwarded-for'];
-    const first = (Array.isArray(forwarded) ? forwarded[0] : forwarded)?.split(',')[0]?.trim();
-    if (first) return first;
-  }
-  return req.socket.remoteAddress ?? 'unknown';
+export function clientIp(req: IncomingMessage, trust: ProxyTrust | boolean): string {
+  return resolveClientIp(req, trust === true ? 'all' : trust === false ? undefined : trust);
 }
 
 /**
@@ -98,7 +94,7 @@ export function clientIp(req: IncomingMessage, trustProxy: boolean): string {
  * across many addresses shares one. Anonymous requests fall back to the client
  * IP (see `clientIp`).
  */
-export function clientKey(req: IncomingMessage, trustProxy: boolean, apiKey?: string | null): string {
+export function clientKey(req: IncomingMessage, trustProxy: ProxyTrust | boolean, apiKey?: string | null): string {
   if (apiKey) return `key:${apiKey}`;
   return `ip:${clientIp(req, trustProxy)}`;
 }
