@@ -11,7 +11,9 @@
   "scripts": {
     "generate": "openapi-typescript ../api/openapi.json -o src/schema.d.ts",
     "check-version": "node scripts/check-version.mjs",
-    "build": "npm run generate && npm run check-version && tsc -p tsconfig.json"
+    "build": "npm run generate && npm run check-version && tsc -p tsconfig.json",
+    "typecheck": "npm run generate && tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test test/*.test.js"
   },
   "dependencies": { "openapi-fetch": "0.13.8" },
   "devDependencies": { "openapi-typescript": "7.8.0", "typescript": "^5.9.2" }

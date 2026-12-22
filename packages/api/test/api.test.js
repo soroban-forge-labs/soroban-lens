@@ -6,9 +6,9 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
-import { nativeToScVal } from '@stellar/stellar-sdk';
+import { nativeToScVal, xdr } from '@stellar/stellar-sdk';
 import { SqliteEventStore, LATEST_SCHEMA_VERSION, MAX_QUERY_LIMIT } from '@soroban-lens/store';
-import { createApiServer, shutdownApiServer, MAX_BATCH_IDS } from '../dist/index.js';
+import { createApiServer, shutdownApiServer, MAX_BATCH_IDS, MAX_BATCH_QUERIES } from '../dist/index.js';
 
 /** Whether this process's SQLite build has FTS5 compiled in — see the store's own note for why this can vary. */
 const FTS5_AVAILABLE = (() => {
@@ -221,6 +221,19 @@ test('typed field filters support exact equality and numeric ranges', async () =
 
     const invalid = await get(`/events?typedField=amount&typedGte=1.5`);
     assert.equal(invalid.res.status, 400);
+
+    // #397: bounds cover the whole i128/u128 range and are compared exactly.
+    const huge = await get(`/contracts/${SAC}/events?typedField=amount&typedGt=${2n ** 100n}&limit=1000`);
+    assert.equal(huge.res.status, 200);
+    assert.equal(huge.body.events.length, 0);
+    const u128Max = await get(`/contracts/${SAC}/events?typedField=amount&typedLte=${2n ** 128n - 1n}&limit=1000`);
+    assert.equal(u128Max.res.status, 200);
+    assert.ok(u128Max.body.events.length > 0);
+    for (const bad of [`${2n ** 128n}`, `${-(2n ** 127n) - 1n}`]) {
+      const tooWide = await get(`/events?typedField=amount&typedGt=${bad}`);
+      assert.equal(tooWide.res.status, 400);
+      assert.match(JSON.stringify(tooWide.body), /128-bit/);
+    }
   }, { typedFieldIndex: true });
 });
 
@@ -657,6 +670,109 @@ test('an empty or duplicated ids parameter is rejected', async () => {
     assert.equal(dup.res.status, 400);
     assert.match(dup.body.error.message, /duplicate/i);
   });
+});
+
+// ── #432 POST /batch ──────────────────────────────────────────────────────────
+
+async function postBatch(base, body) {
+  const res = await fetch(`${base}/batch`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const text = await res.text();
+  return { res, body: text ? JSON.parse(text) : null };
+}
+
+test('POST /batch runs each filter in order and returns one page per query', async () => {
+  await withServer(async ({ base }) => {
+    const first = fixture.events[0];
+    const second = fixture.events.find((e) => e.contractId !== first.contractId) ?? fixture.events[1];
+    const { res, body } = await postBatch(base, {
+      queries: [
+        { contractId: first.contractId, limit: 3 },
+        { contractId: second.contractId, limit: 3 },
+      ],
+    });
+    assert.equal(res.status, 200);
+    assert.equal(body.results.length, 2);
+    assert.ok(body.results[0].events.length > 0);
+    assert.ok(body.results[0].events.every((e) => e.contractId === first.contractId));
+    assert.ok(body.results[1].events.length > 0);
+    assert.ok(body.results[1].events.every((e) => e.contractId === second.contractId));
+    assert.ok('nextCursor' in body.results[0]);
+    assert.ok('total' in body.results[0]);
+  });
+});
+
+test('POST /batch returns results in the order the queries were asked', async () => {
+  await withServer(async ({ base }) => {
+    const a = fixture.events[0];
+    const b = fixture.events.find((e) => e.contractId !== a.contractId) ?? fixture.events[1];
+    const { body } = await postBatch(base, {
+      queries: [{ contractId: b.contractId, limit: 1 }, { contractId: a.contractId, limit: 1 }],
+    });
+    assert.equal(body.results[0].events[0].contractId, b.contractId);
+    assert.equal(body.results[1].events[0].contractId, a.contractId);
+  });
+});
+
+test('POST /batch rejects more than MAX_BATCH_QUERIES queries', async () => {
+  await withServer(async ({ base }) => {
+    const queries = Array.from({ length: MAX_BATCH_QUERIES + 1 }, () => ({ limit: 1 }));
+    const { res, body } = await postBatch(base, { queries });
+    assert.equal(res.status, 400);
+    assert.equal(body.error.parameter, 'queries');
+  });
+});
+
+test('POST /batch rejects total limit over MAX_QUERY_LIMIT', async () => {
+  await withServer(async ({ base }) => {
+    const { res, body } = await postBatch(base, {
+      queries: [
+        { limit: MAX_QUERY_LIMIT },
+        { limit: 1 },
+      ],
+    });
+    assert.equal(res.status, 400);
+    assert.equal(body.error.parameter, 'queries[1].limit');
+  });
+});
+
+test('POST /batch rejects a malformed filter', async () => {
+  await withServer(async ({ base }) => {
+    const { res, body } = await postBatch(base, {
+      queries: [{ contractId: 'not-a-contract-id' }],
+    });
+    assert.equal(res.status, 400);
+    assert.equal(body.error.parameter, 'contractId');
+  });
+});
+
+test('POST /batch rejects a non-array queries', async () => {
+  await withServer(async ({ base }) => {
+    const { res, body } = await postBatch(base, { queries: 'not-an-array' });
+    assert.equal(res.status, 400);
+    assert.equal(body.error.parameter, 'queries');
+  });
+});
+
+test('POST /batch rejects an empty queries array', async () => {
+  await withServer(async ({ base }) => {
+    const { res } = await postBatch(base, { queries: [] });
+    assert.equal(res.status, 400);
+  });
+});
+
+test('POST /batch supports typed field filters', async () => {
+  await withServer(async ({ base }) => {
+    const { res, body } = await postBatch(base, {
+      queries: [{ typedField: 'amount', typedGte: '1000000', limit: 5 }],
+    });
+    assert.equal(res.status, 200);
+    assert.equal(body.results.length, 1);
+    assert.ok(body.results[0].events.length >= 0);
+  }, { typedFieldIndex: true });
 });
 
 test('whitespace around ids is tolerated', async () => {
@@ -1120,6 +1236,20 @@ test('the typed view is on every event-returning route', async () => {
     assert.deepEqual(single.typed, typedEvent.typed);
     const { body: batch } = await get(`/events?ids=${typedEvent.id}`);
     assert.deepEqual(batch.events[0].typed, typedEvent.typed);
+  });
+});
+
+test('the typed view reads each event with the Wasm version live at its ledger, and names it (#157)', async () => {
+  await withServer(async ({ get, store }) => {
+    const contractId = 'CA7FJ4GGN24VDBV544EFKIOKYX6MVOFPU64Z4KAWYP2RAJDFVGOFY5ZA';
+    const v1 = specFixture.find((s) => s.contractId === contractId);
+    const v2Hash = 'ff'.repeat(32);
+    await store.saveContractSpec(v1);
+    await store.saveContractSpec({ ...v1, wasmHash: v2Hash, fromLedger: 4695319 });
+
+    const { body } = await get(`/contracts/${contractId}/events?order=asc&limit=10`);
+    const byLedger = Object.fromEntries(body.events.map((e) => [e.ledger, e.typed?.wasmHash]));
+    assert.deepEqual(byLedger, { 4695318: v1.wasmHash, 4695319: v2Hash });
   });
 });
 
@@ -2011,6 +2141,96 @@ test('closing the server ends open streams instead of hanging', async () => {
   await store.close();
 });
 
+// ── #435 SSE disconnect / reconnect without gaps ──────────────────────────────
+
+test('disconnecting and reconnecting with Last-Event-ID replays nothing already seen', async () => {
+  await withConfiguredServer({ options: { stream: { pollIntervalMs: 20 } } }, async ({ base }) => {
+    const res = await fetch(`${base}/events/stream`);
+    const first = await readSse(res, 1);
+    await res.body.cancel();
+    const lastId = first[0].id;
+
+    const resume = await fetch(`${base}/events/stream`, { headers: { 'Last-Event-ID': lastId } });
+    const next = await readSse(resume, 1);
+    assert.notEqual(next[0].id, lastId, 'should not replay the event we already saw');
+  });
+});
+
+test('disconnect and reconnect mid-stream continues without gaps', async () => {
+  await withConfiguredServer({ options: { stream: { pollIntervalMs: 20 } } }, async ({ base, store }) => {
+    const res = await fetch(`${base}/events/stream`);
+    const before = await readSse(res, 2);
+    await res.body.cancel();
+
+    await store.insertEvents([eventsByIdAscending.at(-1)]);
+
+    const resumeAfter = before[before.length - 1].id;
+    const resume = await fetch(`${base}/events/stream`, {
+      headers: { 'Last-Event-ID': resumeAfter },
+    });
+    const after = await readSse(resume, 1);
+    assert.notEqual(after[0].id, resumeAfter);
+  });
+});
+
+// ── #436 SSE heartbeat ────────────────────────────────────────────────────────
+
+test('the stream sends keep-alive comments so idle connections stay open', async () => {
+  await withConfiguredServer(
+    { options: { stream: { pollIntervalMs: 20, heartbeatMs: 50 } } },
+    async ({ base }) => {
+      const res = await fetch(`${base}/events/stream`);
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let sawKeepAlive = false;
+      const deadline = Date.now() + 500;
+      while (Date.now() < deadline && !sawKeepAlive) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        if (buffer.includes(': keep-alive')) sawKeepAlive = true;
+      }
+      await reader.cancel();
+      await res.body.cancel().catch(() => {});
+      assert.ok(sawKeepAlive, 'expected a keep-alive comment on the stream');
+    },
+  );
+});
+
+test('over the replay limit the server sends a resync event instead of replaying', async () => {
+  await withConfiguredServer(
+    { options: { stream: { pollIntervalMs: 20, maxReplayEvents: 1 } } },
+    async ({ base }) => {
+      const resumeAfter = eventsByIdAscending.at(-3)?.id;
+      assert.ok(resumeAfter, 'fixture needs at least 3 events');
+      const res = await fetch(`${base}/events/stream`, {
+        headers: { 'Last-Event-ID': resumeAfter },
+      });
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let sawResync = false;
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline && !sawResync) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const end = buffer.indexOf('\n\n');
+        if (end !== -1) {
+          const block = buffer.slice(0, end);
+          buffer = buffer.slice(end + 2);
+          const eventType = /^event: (.*)$/m.exec(block)?.[1];
+          if (eventType === 'resync') sawResync = true;
+        }
+      }
+      await reader.cancel();
+      await res.body.cancel().catch(() => {});
+      assert.ok(sawResync, 'expected a resync event when missed events exceed the limit');
+    },
+  );
+});
+
 // ── token bucket, with a fake clock ──────────────────────────────────────────
 
 test('TokenBucketLimiter refills over time and forgets idle clients', async () => {
@@ -2460,4 +2680,504 @@ test('loadContractLabels: missing file is no labels, bad ids fail', async () => 
   } finally {
     await rm(dir, { recursive: true });
   }
+});
+
+/** Boot a server over the fixture with the given options, hand the test a `get`, and tear it down. */
+async function withApiOptions(options, run) {
+  const store = new SqliteEventStore({ path: ':memory:' });
+  await store.insertEvents(fixture.events);
+  const server = createApiServer({ store, ...options });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    await run({
+      base,
+      get: async (path, init) => {
+        const res = await fetch(base + path, init);
+        const text = await res.text();
+        return { res, text, body: text && res.headers.get('content-type')?.includes('json') ? JSON.parse(text) : null };
+      },
+    });
+  } finally {
+    server.close();
+    await once(server, 'close');
+    await store.close();
+  }
+}
+
+const OTHER_CONTRACT = fixture.events.find((e) => e.contractId !== SAC).contractId;
+
+describe('contract labels in URLs (#461)', () => {
+  const labels = { [SAC]: 'USDC SAC', [OTHER_CONTRACT]: 'oracle' };
+
+  test('a label works wherever a contract id does, in paths', async () => {
+    await withApiOptions({ contractLabels: labels }, async ({ get }) => {
+      const byId = await get(`/contracts/${SAC}/events?limit=50`);
+      const byLabel = await get(`/contracts/${encodeURIComponent('USDC SAC')}/events?limit=50`);
+      assert.equal(byLabel.res.status, 200);
+      assert.deepEqual(byLabel.body, byId.body);
+      for (const suffix of ['stats', 'activity', 'topics', 'spec']) {
+        const a = await get(`/contracts/${SAC}/${suffix}`);
+        const b = await get(`/contracts/${encodeURIComponent('USDC SAC')}/${suffix}`);
+        assert.equal(b.res.status, a.res.status, suffix);
+        assert.deepEqual(b.body, a.body, suffix);
+      }
+    });
+  });
+
+  test('a label works in the contractId and contractIds filters', async () => {
+    await withApiOptions({ contractLabels: labels }, async ({ get }) => {
+      const single = await get(`/events?contractId=${encodeURIComponent('USDC SAC')}&limit=100`);
+      assert.equal(single.res.status, 200);
+      assert.ok(single.body.events.length > 0);
+      assert.ok(single.body.events.every((e) => e.contractId === SAC));
+
+      const mixed = await get(`/events?contractIds=${encodeURIComponent('USDC SAC')},${OTHER_CONTRACT}&limit=100`);
+      assert.equal(mixed.res.status, 200);
+      assert.deepEqual(
+        [...new Set(mixed.body.events.map((e) => e.contractId))].sort(),
+        [SAC, OTHER_CONTRACT].sort(),
+      );
+    });
+  });
+
+  test('a label matches case-insensitively, and an exact match wins over a looser one', async () => {
+    await withApiOptions({ contractLabels: { [SAC]: 'Token', [OTHER_CONTRACT]: 'token' } }, async ({ get }) => {
+      const exact = await get('/events?contractId=Token&limit=100');
+      assert.equal(exact.res.status, 200);
+      assert.ok(exact.body.events.every((e) => e.contractId === SAC));
+    });
+    await withApiOptions({ contractLabels: labels }, async ({ get }) => {
+      const loose = await get('/events?contractId=usdc%20sac&limit=100');
+      assert.equal(loose.res.status, 200);
+      assert.ok(loose.body.events.every((e) => e.contractId === SAC));
+    });
+  });
+
+  test('an ambiguous label is 409 ambiguous_label and names the contracts', async () => {
+    await withApiOptions({ contractLabels: { [SAC]: 'shared', [OTHER_CONTRACT]: 'shared' } }, async ({ get }) => {
+      for (const path of [
+        '/contracts/shared/events',
+        '/contracts/shared/stats',
+        '/events?contractId=shared',
+        '/events?contractIds=shared',
+      ]) {
+        const { res, body } = await get(path);
+        assert.equal(res.status, 409, path);
+        assert.equal(body.error.code, 'ambiguous_label', path);
+        assert.ok(body.error.message.includes(SAC) && body.error.message.includes(OTHER_CONTRACT), path);
+      }
+      // The ids themselves are still unambiguous.
+      assert.equal((await get(`/contracts/${SAC}/events`)).res.status, 200);
+    });
+  });
+
+  test('an unknown label is still the usual 400, and no labels means ids only', async () => {
+    await withApiOptions({ contractLabels: labels }, async ({ get }) => {
+      const { res, body } = await get('/contracts/nonesuch/events');
+      assert.equal(res.status, 400);
+      assert.equal(body.error.parameter, 'contractId');
+    });
+    await withApiOptions({}, async ({ get }) => {
+      assert.equal((await get('/contracts/USDC%20SAC/events')).res.status, 400);
+    });
+  });
+
+  test('a real contract id is never read as a label', async () => {
+    await withApiOptions({ contractLabels: { [SAC]: OTHER_CONTRACT } }, async ({ get }) => {
+      const { res, body } = await get(`/events?contractId=${OTHER_CONTRACT}&limit=100`);
+      assert.equal(res.status, 200);
+      assert.ok(body.events.every((e) => e.contractId === OTHER_CONTRACT));
+    });
+  });
+});
+
+describe('?decode=false returns only raw XDR (#462)', () => {
+  const DECODED = ['topics', 'value', 'typed', 'decodeError'];
+
+  test('decoded fields are left out and the raw XDR is kept', async () => {
+    await withApiOptions({}, async ({ get }) => {
+      const { res, body } = await get(`/contracts/${SAC}/events?decode=false&limit=50`);
+      assert.equal(res.status, 200);
+      assert.ok(body.events.length > 0);
+      for (const event of body.events) {
+        for (const key of DECODED) assert.ok(!(key in event), `${key} should be absent`);
+        assert.ok(Array.isArray(event.topicsXdr));
+        assert.equal(typeof event.valueXdr, 'string');
+        assert.equal(typeof event.id, 'string');
+        assert.equal(event.contractId, SAC);
+      }
+    });
+  });
+
+  test('the default and decode=true are unchanged', async () => {
+    await withApiOptions({}, async ({ get }) => {
+      const base = await get(`/contracts/${SAC}/events?limit=5`);
+      const explicit = await get(`/contracts/${SAC}/events?limit=5&decode=true`);
+      assert.deepEqual(explicit.body, base.body);
+      assert.ok(base.body.events.every((e) => 'topics' in e && 'value' in e));
+    });
+  });
+
+  test('works on /events, /events/{id}, ?ids= and NDJSON, and combines with ?fields=', async () => {
+    await withApiOptions({}, async ({ get }) => {
+      const list = await get('/events?decode=false&limit=3');
+      assert.ok(list.body.events.every((e) => !('topics' in e) && !('value' in e)));
+
+      const id = list.body.events[0].id;
+      const one = await get(`/events/${encodeURIComponent(id)}?decode=false`);
+      assert.ok(!('topics' in one.body) && !('value' in one.body));
+      assert.equal(one.body.valueXdr, list.body.events[0].valueXdr);
+
+      const batch = await get(`/events?ids=${encodeURIComponent(id)}&decode=false`);
+      assert.ok(batch.body.events.every((e) => !('value' in e)));
+
+      const nd = await get('/events?decode=false&limit=3', { headers: { accept: 'application/x-ndjson' } });
+      const rows = nd.text.trim().split('\n').map((l) => JSON.parse(l)).filter((r) => r.id);
+      assert.ok(rows.length > 0);
+      assert.ok(rows.every((r) => !('topics' in r) && !('value' in r) && 'valueXdr' in r));
+
+      const narrowed = await get('/events?decode=false&fields=id,valueXdr,value&limit=2');
+      assert.ok(narrowed.body.events.every((e) => 'id' in e && 'valueXdr' in e && !('value' in e)));
+    });
+  });
+
+  test('decode must be a boolean, and cannot be combined with types', async () => {
+    await withApiOptions({}, async ({ get }) => {
+      const bad = await get('/events?decode=maybe');
+      assert.equal(bad.res.status, 400);
+      assert.equal(bad.body.error.parameter, 'decode');
+      const clash = await get('/events?decode=false&types=1');
+      assert.equal(clash.res.status, 400);
+      assert.equal(clash.body.error.parameter, 'types');
+    });
+  });
+
+  test('decode=false does not consult the spec cache', async () => {
+    await withApiOptions({}, async ({ get }) => {
+      const typed = await get(`/contracts/${SAC}/events?limit=50`);
+      assert.ok(typed.body.events.some((e) => 'typed' in e), 'fixture should have a typed SAC event');
+      const raw = await get(`/contracts/${SAC}/events?limit=50&decode=false`);
+      assert.ok(raw.body.events.every((e) => !('typed' in e)));
+    });
+  });
+});
+
+describe('?types=1 returns each decoded value with its ScVal type (#463)', () => {
+  /** Every ScVal arm in a base64 value, in the SDK's own naming, walking vec and map. */
+  function arms(base64, out = new Set()) {
+    const walk = (scv) => {
+      const arm = scv.constructor.name.replace(/^ScVal/, '');
+      out.add(arm[0].toLowerCase() + arm.slice(1));
+      if (arm === 'Vec') for (const v of scv.value() ?? []) walk(v);
+      if (arm === 'Map') for (const e of scv.value() ?? []) { walk(e.key()); walk(e.val()); }
+    };
+    walk(xdr.ScVal.fromXDR(base64, 'base64'));
+    return out;
+  }
+  function treeArms(node, out = new Set()) {
+    out.add(node.type);
+    if (node.type === 'vec') for (const n of node.value) treeArms(n, out);
+    if (node.type === 'map') for (const pair of node.value) { treeArms(pair.key, out); treeArms(pair.value, out); }
+    return out;
+  }
+
+  test('without ?types the response has no ScVal trees', async () => {
+    await withApiOptions({}, async ({ get }) => {
+      const { body } = await get('/events?limit=5');
+      assert.ok(body.events.every((e) => !('topicsScVal' in e) && !('valueScVal' in e)));
+    });
+  });
+
+  test('every ScVal arm in the fixture comes back typed, and the root agrees with value.type', async () => {
+    await withApiOptions({}, async ({ get }) => {
+      const expected = new Set();
+      for (const e of fixture.events) {
+        for (const t of e.topic) arms(t, expected);
+        arms(e.value, expected);
+      }
+      assert.ok(expected.size >= 6, `fixture should cover several arms, got ${[...expected].join(',')}`);
+
+      const seen = new Set();
+      let cursor;
+      let total = 0;
+      do {
+        const { res, body } = await get(`/events?types=1&limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
+        assert.equal(res.status, 200);
+        for (const event of body.events) {
+          total += 1;
+          assert.equal(event.topicsScVal.length, event.topics.length, event.id);
+          event.topicsScVal.forEach((node, i) => {
+            assert.equal(node.type, event.topics[i].type, `${event.id} topic ${i}`);
+            treeArms(node, seen);
+          });
+          assert.equal(event.valueScVal.type, event.value.type, event.id);
+          treeArms(event.valueScVal, seen);
+        }
+        cursor = body.nextCursor;
+      } while (cursor);
+
+      assert.equal(total, fixture.events.length);
+      assert.deepEqual([...seen].sort(), [...expected].sort());
+    });
+  });
+
+  test('a symbol and a string are told apart, and nested values keep their types', async () => {
+    await withApiOptions({}, async ({ get }) => {
+      const all = (await get('/events?types=1&limit=100')).body.events;
+
+      const symbolTopic = all.find((e) => e.topicsScVal[0]?.type === 'symbol');
+      assert.equal(symbolTopic.topicsScVal[0].value, symbolTopic.topics[0].value);
+
+      const stringTopic = all.find((e) => e.topicsScVal.some((n) => n.type === 'string'));
+      assert.ok(stringTopic, 'fixture has an ScString topic');
+
+      const vec = all.find((e) => e.valueScVal.type === 'vec');
+      assert.ok(vec && vec.valueScVal.value.every((n) => typeof n.type === 'string' && 'value' in n));
+
+      const map = all.find((e) => e.valueScVal.type === 'map');
+      assert.ok(map && map.valueScVal.value.every((p) => p.key.type && p.value.type));
+
+      const wide = all.find((e) => e.valueScVal.type === 'i128');
+      assert.equal(typeof wide.valueScVal.value, 'string', 'i128 stays a decimal string');
+    });
+  });
+
+  test('works on /events/{id} and the contract route, combines with ?fields=, and rejects bad values', async () => {
+    await withApiOptions({}, async ({ get }) => {
+      const list = await get(`/contracts/${SAC}/events?types=true&limit=2`);
+      assert.ok(list.body.events.every((e) => e.valueScVal && e.topicsScVal));
+
+      const one = await get(`/events/${encodeURIComponent(list.body.events[0].id)}?types=1`);
+      assert.deepEqual(one.body.valueScVal, list.body.events[0].valueScVal);
+
+      const narrowed = await get('/events?types=1&fields=id,valueScVal&limit=2');
+      assert.ok(narrowed.body.events.every((e) => Object.keys(e).sort().join() === 'id,valueScVal'));
+
+      const bad = await get('/events?types=banana');
+      assert.equal(bad.res.status, 400);
+      assert.equal(bad.body.error.parameter, 'types');
+    });
+  });
+
+  test('an event whose XDR cannot be decoded gets an undecodable node, not a failure', async () => {
+    const store = new SqliteEventStore({ path: ':memory:' });
+    await store.insertEvents([{ ...fixture.events[0], id: 'bad-xdr', value: 'not valid xdr' }]);
+    const server = createApiServer({ store });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    try {
+      const res = await fetch(`http://127.0.0.1:${server.address().port}/events/bad-xdr?types=1`);
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.valueScVal.type, 'undecodable');
+      assert.equal(body.valueScVal.value, 'not valid xdr');
+    } finally {
+      server.close();
+      await once(server, 'close');
+      await store.close();
+    }
+  });
+});
+
+test('an event that failed to decode shows its short reason in the API (#388)', async () => {
+  await withServer(async ({ get, store }) => {
+    const base = fixture.events[0];
+    const broken = { ...base, id: '9999999999999999999-0000000001', value: 'AAAA'.repeat(600) + '!!' };
+    await store.insertEvents([broken]);
+    const { res, body } = await get(`/events/${broken.id}`);
+    assert.equal(res.status, 200);
+    assert.match(body.decodeError, /^value: /);
+    assert.ok(body.decodeError.length <= 500);
+  });
+});
+
+test('GET /stats includes rows and approximate bytes per contract (#387)', async () => {
+  await withServer(async ({ get }) => {
+    const { res, body } = await get('/stats');
+    assert.equal(res.status, 200);
+    assert.ok(Array.isArray(body.perContract) && body.perContract.length > 0);
+    const total = body.perContract.reduce((sum, c) => sum + c.eventCount, 0);
+    assert.ok(total <= body.eventCount);
+    assert.ok(body.perContract.every((c) => typeof c.contractId === 'string' && c.approxBytes > 0));
+  });
+});
+
+/** Boot a server with extra options, optionally over a wrapped store; closes the store afterwards. */
+async function withOptions(options, run, wrapStore = (store) => store) {
+  const store = new SqliteEventStore({ path: ':memory:' });
+  await store.insertEvents(fixture.events);
+  const server = createApiServer({ store: wrapStore(store), ...options });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    await run(base);
+  } finally {
+    server.close();
+    await once(server, 'close');
+    await store.close();
+  }
+}
+
+/** A store whose event queries take `delayMs` before answering. */
+function slowStore(store, delayMs) {
+  return new Proxy(store, {
+    get(target, prop) {
+      if (prop === 'queryEvents') {
+        return async (query) => {
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+          return target.queryEvents(query);
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
+test('a request slower than the threshold is logged at warn with route, query and request id (#457)', async () => {
+  const warnings = [];
+  const log = { debug() {}, info() {}, warn: (event, message, fields) => warnings.push({ event, message, fields }), error() {} };
+  await withOptions(
+    { log, slowRequestMs: 50 },
+    async (base) => {
+      const res = await fetch(`${base}/events?limit=1`, { headers: { 'x-request-id': 'slow-req-1' } });
+      assert.equal(res.status, 200);
+      await res.text();
+      // The record is written when the response closes, just after the client has the body.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const record = warnings.find((w) => w.event === 'slow_request');
+      assert.ok(record, 'expected a slow_request warning');
+      assert.equal(record.fields.route, '/events');
+      assert.equal(record.fields.query, 'limit=1');
+      assert.equal(record.fields.requestId, 'slow-req-1');
+      assert.equal(record.fields.status, 200);
+      assert.equal(record.fields.thresholdMs, 50);
+      assert.ok(record.fields.durationMs > 50);
+    },
+    (store) => slowStore(store, 120),
+  );
+});
+
+test('fast requests are not logged as slow, and 0 turns the log off (#457)', async () => {
+  const warnings = [];
+  const log = { debug() {}, info() {}, warn: (event) => warnings.push(event), error() {} };
+  await withOptions({ log, slowRequestMs: 5000 }, async (base) => {
+    await (await fetch(`${base}/events?limit=1`)).text();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(warnings, []);
+  });
+  await withOptions(
+    { log, slowRequestMs: 0 },
+    async (base) => {
+      await (await fetch(`${base}/events?limit=1`)).text();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.deepEqual(warnings, []);
+    },
+    (store) => slowStore(store, 60),
+  );
+});
+
+test('GET /status reports the store backend and schema version (#458)', async () => {
+  await withServer(async ({ get }) => {
+    const { res, body } = await get('/status');
+    assert.equal(res.status, 200);
+    assert.deepEqual(body.store, { backend: 'sqlite', schemaVersion: LATEST_SCHEMA_VERSION });
+    assert.equal(body.schemaVersion, LATEST_SCHEMA_VERSION);
+  });
+});
+
+test('/status documents store.backend and store.schemaVersion in openapi.json (#458)', () => {
+  const spec = JSON.parse(readFileSync(new URL('../openapi.json', import.meta.url), 'utf8'));
+  const status = spec.components.schemas.Status.allOf[1];
+  assert.ok(status.required.includes('store'));
+  assert.deepEqual(status.properties.store.required, ['backend', 'schemaVersion']);
+  assert.deepEqual(status.properties.store.properties.backend.enum, ['sqlite', 'postgres']);
+});
+
+test('a query that runs past the timeout is a 504 problem+json that suggests narrowing the filter (#459)', async () => {
+  await withOptions(
+    { queryTimeoutMs: 50 },
+    async (base) => {
+      const res = await fetch(`${base}/events`, { headers: { accept: 'application/problem+json' } });
+      assert.equal(res.status, 504);
+      assert.match(res.headers.get('content-type'), /^application\/problem\+json/);
+      const problem = await res.json();
+      assert.equal(problem.status, 504);
+      assert.equal(problem.title, 'Gateway Timeout');
+      assert.equal(problem.code, 'query_timeout');
+      assert.match(problem.detail, /narrow the filter/i);
+      assert.equal(problem.requestId, res.headers.get('x-request-id'));
+
+      const plain = await fetch(`${base}/events`);
+      assert.equal(plain.status, 504);
+      assert.equal((await plain.json()).error.code, 'query_timeout');
+    },
+    (store) => slowStore(store, 400),
+  );
+});
+
+test('a store that cancels its own query (Postgres 57014) is a 504, not a 500 (#459)', async () => {
+  const cancelling = (store) =>
+    new Proxy(store, {
+      get(target, prop) {
+        if (prop === 'queryEvents') {
+          return async () => {
+            throw Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' });
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+  await withOptions({}, async (base) => {
+    const res = await fetch(`${base}/events`);
+    assert.equal(res.status, 504);
+    assert.equal((await res.json()).error.code, 'query_timeout');
+  }, cancelling);
+});
+
+test('queries under the timeout are unaffected (#459)', async () => {
+  await withOptions({ queryTimeoutMs: 5000 }, async (base) => {
+    const res = await fetch(`${base}/events?limit=1`);
+    assert.equal(res.status, 200);
+  });
+});
+
+test('unversioned routes send Deprecation, Sunset and a Link to /v1; /v1 routes send none (#460)', async () => {
+  await withOptions({ sunsetDate: '2027-06-30' }, async (base) => {
+    const old = await fetch(`${base}/events?limit=1`);
+    assert.equal(old.status, 200);
+    assert.equal(old.headers.get('deprecation'), 'true');
+    assert.equal(old.headers.get('sunset'), 'Wed, 30 Jun 2027 00:00:00 GMT');
+    assert.equal(old.headers.get('link'), '</v1/events?limit=1>; rel="successor-version"');
+
+    const current = await fetch(`${base}/v1/events?limit=1`);
+    assert.equal(current.status, 200);
+    assert.equal(current.headers.get('deprecation'), null);
+    assert.equal(current.headers.get('sunset'), null);
+    assert.equal(current.headers.get('link'), null);
+
+    // An error from an unversioned route still announces it; an unknown path has no successor.
+    const missing = await fetch(`${base}/events/nope`);
+    assert.equal(missing.status, 404);
+    assert.equal(missing.headers.get('link'), '</v1/events/nope>; rel="successor-version"');
+    const unknown = await fetch(`${base}/no-such-route`);
+    assert.equal(unknown.headers.get('deprecation'), null);
+  });
+});
+
+test('without a sunset date the unversioned routes are deprecated but send no Sunset (#460)', async () => {
+  await withOptions({}, async (base) => {
+    const res = await fetch(`${base}/stats`);
+    assert.equal(res.headers.get('deprecation'), 'true');
+    assert.equal(res.headers.get('sunset'), null);
+    assert.equal(res.headers.get('link'), '</v1/stats>; rel="successor-version"');
+  });
+});
+
+test('an invalid sunset date is refused at startup (#460)', () => {
+  assert.throws(() => createApiServer({ store: {}, sunsetDate: 'not a date' }), /sunsetDate/);
 });

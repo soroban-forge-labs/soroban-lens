@@ -19,7 +19,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { EventStore } from './store.js';
-import type { RawEventInput } from './types.js';
+import type { ContractSpecRecord, RawEventInput } from './types.js';
+import { decodeEvent, topicKey } from './decode.js';
+import { decodeTypedFields, decoderFromRecord } from './typed-fields.js';
+import { nativeToScVal } from '@stellar/stellar-sdk';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { archiveAndPrune, importArchive, listArchiveFiles } from './archive.js';
+import { digestStore } from './copy.js';
 
 export interface EventStoreSuiteOptions {
   /** Human-readable name, used as the test suite's label. */
@@ -34,6 +42,21 @@ export interface EventStoreSuiteOptions {
    * failure. `fixtures/testnet-events.json` satisfies all of this.
    */
   fixtureEvents: RawEventInput[];
+  /**
+   * Opt-in typed-field coverage (#398, #399): a factory for a store with the
+   * typed field index on, the specs to load, and one contract/event/field
+   * combination in the fixture to exercise.
+   */
+  typed?: {
+    createStore: () => Promise<EventStore>;
+    specs: ContractSpecRecord[];
+    contractId: string;
+    eventName: string;
+    /** A field with repeated values, for distinct values and text-sort ties. */
+    valueField: string;
+    /** An integer field, for the numeric sort. */
+    numericField: string;
+  };
 }
 
 export function runEventStoreSuite(options: EventStoreSuiteOptions): void {
@@ -640,6 +663,50 @@ export function runEventStoreSuite(options: EventStoreSuiteOptions): void {
     await store.close();
   });
 
+  test(`[${name}] contract specs keep one version per Wasm hash (#157)`, async () => {
+    const store = await createStore();
+    const id = 'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC';
+    const v1 = {
+      contractId: id, source: 'wasm' as const, wasmHash: '11'.repeat(32), entriesXdr: ['AAAA'],
+      eventCount: 1, fetchedAt: '2026-01-01T00:00:00Z',
+    };
+    const v2 = { ...v1, wasmHash: '22'.repeat(32), entriesXdr: ['BBBB'], fetchedAt: '2026-01-02T00:00:00Z' };
+    assert.deepEqual(await store.listContractSpecVersions(id), []);
+
+    await store.saveContractSpec(v1);
+    await store.saveContractSpec(v1);
+    await store.saveContractSpec({ ...v2, fromLedger: 500 });
+    assert.deepEqual(
+      (await store.listContractSpecVersions(id)).map((v) => [v.fromLedger, v.wasmHash, v.entriesXdr]),
+      [[0, v1.wasmHash, ['AAAA']], [500, v2.wasmHash, ['BBBB']]],
+      'a re-save of the same Wasm adds nothing; a new hash starts a version',
+    );
+    assert.equal((await store.getContractSpec(id))?.wasmHash, v2.wasmHash);
+
+    // An older Wasm learned about later joins the history without becoming current.
+    await store.saveContractSpec({ ...v1, wasmHash: '33'.repeat(32), fromLedger: 100 });
+    assert.deepEqual((await store.listContractSpecVersions(id)).map((v) => v.fromLedger), [0, 100, 500]);
+    assert.equal((await store.getContractSpec(id))?.wasmHash, v2.wasmHash);
+    assert.equal((await store.listContractSpecs()).length, 1, 'still one current record per contract');
+    await store.close();
+  });
+
+  test(`[${name}] an upgrade saved with no ledger starts after the newest stored event (#157)`, async () => {
+    const store = await seeded();
+    const last = Math.max(...fixtureEvents.filter((e) => e.contractId === someContract).map((e) => e.ledger));
+    const v1 = {
+      contractId: someContract, source: 'wasm' as const, wasmHash: '44'.repeat(32), entriesXdr: [],
+      eventCount: 0, fetchedAt: '2026-01-01T00:00:00Z',
+    };
+    await store.saveContractSpec(v1);
+    await store.saveContractSpec({ ...v1, wasmHash: '55'.repeat(32) });
+    assert.deepEqual(
+      (await store.listContractSpecVersions(someContract)).map((v) => v.fromLedger),
+      [0, last + 1],
+    );
+    await store.close();
+  });
+
   test(`[${name}] checkIntegrity reports nothing on a freshly-inserted store`, async () => {
     const store = await seeded();
     assert.deepEqual(await store.checkIntegrity(), []);
@@ -826,6 +893,284 @@ export function runEventStoreSuite(options: EventStoreSuiteOptions): void {
     assert.ok(page.events.every((e) => second.has(e.id)));
     await store.close();
   });
+
+  test(`[${name}] the daily rollup equals a rebuild and a raw recount, through replays and prunes (#400)`, async () => {
+    const store = await createStore();
+    const half = Math.floor(fixtureEvents.length / 2);
+    await store.insertEvents(fixtureEvents.slice(0, half));
+    await store.insertEvents(fixtureEvents.slice(half));
+    await store.insertEvents(fixtureEvents.slice(0, 3)); // a replayed batch must not double count
+    const ledgers = [...new Set(fixtureEvents.map((e) => e.ledger))].sort((a, b) => a - b);
+    await store.pruneBefore(ledgers[1]!);
+
+    const incremental = await store.listDailyRollup();
+    assert.ok(incremental.length > 0);
+    const total = incremental.reduce((sum, row) => sum + row.count, 0);
+    assert.equal(total, (await store.getStats()).eventCount);
+
+    assert.equal(await store.rebuildDailyRollup(), incremental.length);
+    assert.deepEqual(await store.listDailyRollup(), incremental, 'rebuild gives the same rows as incremental updates');
+
+    for (const contractId of contractIds) {
+      // fromLedger: 0 matches everything but forces the raw-row path.
+      const raw = await store.countByTimeBucket({ contractId, fromLedger: 0 }, 'day');
+      assert.deepEqual(await store.countByTimeBucket({ contractId }, 'day'), raw);
+    }
+    const topics = await store.countByTopic(1000);
+    for (const { topic, count } of topics) {
+      const page = await store.queryEvents({ topics: [topic], limit: 1000 });
+      assert.equal(count, page.total, `countByTopic for ${topic}`);
+    }
+    await store.close();
+  });
+
+  test(`[${name}] every freshly inserted batch passes its checksum, including after a prune (#395)`, async () => {
+    const store = await seeded();
+    await store.insertEvents(fixtureEvents.slice(0, 2)); // replay: nothing new, no new batch
+    const ledgers = [...new Set(fixtureEvents.map((e) => e.ledger))].sort((a, b) => a - b);
+    await store.pruneBefore(ledgers[1]!);
+    const batchProblems = (await store.checkIntegrity()).filter((p) => p.kind === 'batch');
+    assert.deepEqual(batchProblems, []);
+    await store.close();
+  });
+
+  test(`[${name}] a hidden contract leaves lists and default queries, but keeps its rows (#389)`, async () => {
+    const store = await seeded();
+    const hidden = someContract;
+    const ownRows = fixtureEvents.filter((e) => e.contractId === hidden).length;
+    const before = await store.queryEvents({ limit: 1000 });
+
+    assert.equal(await store.hideContract(hidden), true);
+    assert.equal(await store.hideContract(hidden), false, 'hiding twice is a no-op');
+    assert.deepEqual((await store.listHiddenContracts()).map((h) => h.contractId), [hidden]);
+
+    assert.ok(!(await store.listContracts(1000)).some((c) => c.contractId === hidden));
+    assert.ok(!(await store.listContractsPage(1000)).contracts.some((c) => c.contractId === hidden));
+    const page = await store.queryEvents({ limit: 1000 });
+    assert.ok(page.events.every((e) => e.contractId !== hidden));
+    // Row counts, not `total`: a pooled store's workers cache totals briefly.
+    assert.equal(page.events.length, before.events.length - ownRows);
+    assert.equal(
+      (await store.countByTimeBucket({}, 'day')).reduce((sum, b) => sum + b.count, 0),
+      before.events.length - ownRows,
+      'day buckets leave it out too',
+    );
+
+    // Naming it, or asking for hidden contracts, still finds every row.
+    assert.equal((await store.queryEvents({ contractId: hidden, limit: 1000 })).events.length, ownRows);
+    assert.equal((await store.queryEvents({ includeHidden: true, limit: 1000 })).events.length, before.events.length);
+    assert.equal((await store.getStats()).eventCount, fixtureEvents.length, 'no rows were deleted');
+
+    assert.equal(await store.unhideContract(hidden), true);
+    assert.equal(await store.unhideContract(hidden), false);
+    assert.equal((await store.queryEvents({ limit: 1000 })).events.length, before.events.length);
+    assert.ok((await store.listContracts(1000)).some((c) => c.contractId === hidden));
+    await store.close();
+  });
+
+  test(`[${name}] archive, delete, import gives back exactly the same rows (#390)`, async () => {
+    const store = await seeded();
+    const original = await digestStore(store);
+    const ledgers = [...new Set(fixtureEvents.map((e) => e.ledger))].sort((a, b) => a - b);
+    const cutoff = ledgers[Math.floor(ledgers.length / 2)]!;
+    const older = fixtureEvents.filter((e) => e.ledger < cutoff);
+    assert.ok(older.length > 0);
+    await store.hideContract(older[0]!.contractId); // hidden rows are archived too
+
+    const dir = await mkdtemp(join(tmpdir(), 'lens-archive-'));
+    try {
+      const result = await archiveAndPrune(store, dir, { beforeLedger: cutoff }, { batchSize: 7 });
+      assert.equal(result.archived, older.length);
+      assert.equal(result.deleted, older.length);
+      assert.equal((await store.getStats()).eventCount, fixtureEvents.length - older.length);
+      const files = await listArchiveFiles(dir);
+      assert.deepEqual(files, result.files);
+      for (const contractId of new Set(older.map((e) => e.contractId))) {
+        const months = await readdir(join(dir, contractId));
+        assert.ok(months.every((m) => /^\d{4}-\d{2}\.ndjson\.gz$/.test(m)), 'one file per contract and month');
+      }
+
+      const imported = await importArchive(store, dir);
+      assert.equal(imported.read, older.length);
+      assert.equal(imported.inserted, older.length);
+      assert.deepEqual(await digestStore(store), original, 'row count and raw-XDR checksum match the original');
+      const again = await importArchive(store, dir);
+      assert.equal(again.inserted, 0, 'importing twice is harmless');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+      await store.close();
+    }
+  });
+
+  test(`[${name}] getStats({ perContract }) reports rows and approximate bytes per contract (#387)`, async () => {
+    const store = await seeded();
+    const plain = await store.getStats();
+    assert.equal(plain.perContract, undefined, 'only computed when asked for');
+    const stats = await store.getStats({ perContract: true });
+    assert.ok(stats.perContract && stats.perContract.length > 0);
+    assert.ok(stats.perContractComputedAt);
+    const expected = new Map<string, number>();
+    for (const e of fixtureEvents) expected.set(e.contractId, (expected.get(e.contractId) ?? 0) + 1);
+    assert.equal(stats.perContract.length, Math.min(expected.size, 50));
+    for (const row of stats.perContract) {
+      assert.equal(row.eventCount, expected.get(row.contractId), `row count for ${row.contractId}`);
+      assert.ok(row.approxBytes > 0);
+    }
+    for (let i = 1; i < stats.perContract.length; i++) {
+      assert.ok(stats.perContract[i - 1]!.approxBytes >= stats.perContract[i]!.approxBytes, 'largest first');
+    }
+    await store.close();
+  });
+
+  test(`[${name}] a row that failed to decode keeps a short reason (#388)`, async () => {
+    const store = await createStore();
+    const base = fixtureEvents[0]!;
+    const broken = { ...base, id: '9999999999999999999-0000000001', value: 'AAAA'.repeat(600) + '!!' };
+    await store.insertEvents([broken]);
+    const stored = await store.getEvent(broken.id);
+    assert.ok(stored?.decodeError, 'the reason is stored');
+    assert.match(stored.decodeError, /^value: /);
+    assert.ok(stored.decodeError.length <= 500, 'capped at 500 characters');
+    assert.equal((await store.getStats()).decodeErrorCount, 1);
+    await store.close();
+  });
+
+  const typed = options.typed;
+  if (typed) {
+    async function typedSeeded(): Promise<EventStore> {
+      const store = await typed!.createStore();
+      for (const spec of typed!.specs) await store.saveContractSpec(spec);
+      await store.insertEvents(fixtureEvents);
+      return store;
+    }
+
+    test(`[${name}] listTypedFieldValues returns capped, paginated distinct values with counts (#399)`, async () => {
+      const record = typed.specs.find((spec) => spec.contractId === typed.contractId)!;
+      const decoder = decoderFromRecord(record);
+      const expected = new Map<string, number>();
+      for (const raw of fixtureEvents) {
+        if (raw.contractId !== typed.contractId) continue;
+        const event = decodeEvent(raw);
+        if (topicKey(event.topics[0]) !== typed.eventName) continue;
+        for (const field of decodeTypedFields(decoder, event)) {
+          if (field.name === typed.valueField) expected.set(field.textValue, (expected.get(field.textValue) ?? 0) + 1);
+        }
+      }
+      assert.ok(expected.size >= 2, 'fixture needs at least two distinct values');
+
+      const store = await typedSeeded();
+      const seen: { value: string; count: number }[] = [];
+      let cursor: string | undefined;
+      do {
+        const page = await store.listTypedFieldValues({
+          contractId: typed.contractId,
+          eventName: typed.eventName,
+          field: typed.valueField,
+          limit: 1,
+          cursor,
+        });
+        assert.ok(page.values.length <= 1);
+        seen.push(...page.values);
+        cursor = page.nextCursor ?? undefined;
+      } while (cursor);
+      assert.deepEqual(new Map(seen.map((v) => [v.value, v.count])), expected);
+      for (let i = 1; i < seen.length; i++) {
+        assert.ok(seen[i - 1]!.count >= seen[i]!.count, 'most common first');
+      }
+      const all = await store.listTypedFieldValues({
+        contractId: typed.contractId,
+        eventName: typed.eventName,
+        field: typed.valueField,
+        limit: 10_000,
+      });
+      assert.ok(all.values.length <= 100, 'limit is capped');
+      await store.close();
+    });
+
+    test(`[${name}] i128 amounts round-trip exactly and range filters hold at the boundaries (#396, #397)`, async () => {
+      const TRANSFER = 'AAAADwAAAAh0cmFuc2Zlcg==';
+      const template = fixtureEvents.find(
+        (e) => e.contractId === typed.contractId && e.topic[0] === TRANSFER && e.value.startsWith('AAAACg'),
+      );
+      assert.ok(template, 'fixture needs an i128 SAC transfer');
+      const MAX = (1n << 127n) - 1n;
+      const MIN = -(1n << 127n);
+      const amounts = [MIN, MIN + 1n, -1n, 0n, 1n, 1n << 63n, MAX - 1n, MAX];
+      const events = amounts.map((amount, i) => ({
+        ...template,
+        id: `0099000000000000000-${String(i).padStart(10, '0')}`,
+        value: nativeToScVal(amount, { type: 'i128' }).toXDR('base64'),
+      }));
+      const store = await typed.createStore();
+      for (const spec of typed.specs) await store.saveContractSpec(spec);
+      await store.insertEvents(events);
+
+      const idsOf = async (bounds: Record<string, string>): Promise<bigint[]> => {
+        const page = await store.queryEvents({ contractId: typed.contractId, typedField: 'amount', ...bounds, limit: 100, order: 'asc' });
+        return page.events.map((e) => amounts[Number(e.id.slice(-10))]!);
+      };
+      // Round trip: the stored exact value finds exactly its event.
+      for (const amount of [MIN, MAX, 1n << 63n]) {
+        assert.deepEqual(await idsOf({ typedValue: amount.toString() }), [amount]);
+        assert.deepEqual(await idsOf({ typedGte: amount.toString(), typedLte: amount.toString() }), [amount]);
+      }
+      assert.deepEqual(await idsOf({ typedGt: (MAX - 1n).toString() }), [MAX]);
+      assert.deepEqual(await idsOf({ typedGte: (MAX - 1n).toString() }), [MAX - 1n, MAX]);
+      assert.deepEqual(await idsOf({ typedLt: (MIN + 1n).toString() }), [MIN]);
+      assert.deepEqual(await idsOf({ typedLte: (MIN + 1n).toString() }), [MIN, MIN + 1n]);
+      assert.deepEqual(await idsOf({ typedGt: '-1', typedLt: '1' }), [0n]);
+      assert.deepEqual(await idsOf({ typedGte: (1n << 63n).toString() }), [1n << 63n, MAX - 1n, MAX], 'past 64 bits');
+      assert.deepEqual(await idsOf({ typedLt: '0' }), [MIN, MIN + 1n, -1n]);
+      assert.deepEqual(await idsOf({ typedLte: ((1n << 128n) - 1n).toString() }), amounts, 'u128 max is a valid bound');
+      await assert.rejects(() => idsOf({ typedGt: (1n << 128n).toString() }), /128-bit/);
+      await assert.rejects(() => idsOf({ typedLt: (MIN - 1n).toString() }), /128-bit/);
+      await store.close();
+    });
+
+    for (const [label, field, sortTypedAs] of [
+      ['numeric', typed.numericField, 'numeric'],
+      ['text', typed.valueField, 'text'],
+    ] as const) {
+      test(`[${name}] sorting by a ${label} typed field pages stably through ties (#398)`, async () => {
+        const store = await typedSeeded();
+        for (const order of ['asc', 'desc'] as const) {
+          const whole = await store.queryEvents({ sortTypedField: field, sortTypedAs, order, limit: 1000 });
+          assert.ok(whole.events.length > 3);
+          const walked: string[] = [];
+          let cursor: string | undefined;
+          do {
+            const page = await store.queryEvents({ sortTypedField: field, sortTypedAs, order, limit: 3, cursor });
+            walked.push(...page.events.map((e) => e.id));
+            cursor = page.nextCursor ?? undefined;
+          } while (cursor);
+          assert.deepEqual(walked, whole.events.map((e) => e.id), 'paging visits every row once, in order');
+
+          const record = new Map(typed.specs.map((spec) => [spec.contractId, decoderFromRecord(spec)]));
+          const keyOf = (id: string): string => {
+            const event = whole.events.find((e) => e.id === id)!;
+            const row = decodeTypedFields(record.get(event.contractId) ?? null, event).find((f) => f.name === field)!;
+            return sortTypedAs === 'numeric' ? row.numericValue! : row.textValue;
+          };
+          let ties = 0;
+          for (let i = 1; i < walked.length; i++) {
+            const a = keyOf(walked[i - 1]!);
+            const b = keyOf(walked[i]!);
+            if (a !== b) {
+              if (sortTypedAs === 'numeric') {
+                assert.ok(order === 'asc' ? BigInt(a) < BigInt(b) : BigInt(a) > BigInt(b), 'ordered by value');
+              }
+              continue;
+            }
+            ties++;
+            assert.ok(order === 'asc' ? walked[i - 1]! < walked[i]! : walked[i - 1]! > walked[i]!, 'ties by event id');
+          }
+          if (sortTypedAs === 'text') assert.ok(ties > 0, 'the fixture has tied values to page through');
+        }
+        await assert.rejects(() => store.queryEvents({ sortTypedField: field, cursor: 'not-a-cursor' }));
+        await store.close();
+      });
+    }
+  }
 
   test(`[${name}] close() does not throw`, async () => {
     const store = await createStore();

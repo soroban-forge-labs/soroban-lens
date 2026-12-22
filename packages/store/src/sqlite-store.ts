@@ -1,21 +1,49 @@
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { decodeContractCursor, encodeContractCursor } from './contract-cursor.js';
-import { existsSync, mkdirSync, statSync, createWriteStream } from 'node:fs';
+import { existsSync, mkdirSync, statSync, createWriteStream, createReadStream } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
-import { createReadStream } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { decodeEvent, topicKey, topicType, extractAddresses, parseMuxedAddress, transferToMuxedId } from './decode.js';
-import { decodeTypedFields, decoderFromRecord, validateTypedFieldQuery } from './typed-fields.js';
-import { encodeXdrColumn, decompressXdrColumn } from './xdr-compression.js';
+import { decodeTypedFields, validateTypedFieldQuery, decoderFromRecord, encodeSortableDecimal } from './typed-fields.js';
+import { ContractSpecTimeline, executableUpdateWasmHash } from './spec.js';
+import {
+  isVersionedSpec,
+  planSpecVersion,
+  redundantSpecVersions,
+  specVersionFromRow,
+  upgradeStartLedger,
+  type StoredSpecVersion,
+} from './spec-versions.js';
+import { encodeXdrColumn, decompressXdrColumn, compressionRatioOf } from './xdr-compression.js';
+import { LENS_VERSION } from './lens-version.js';
+import { PER_CONTRACT_STATS_LIMIT, PER_CONTRACT_STATS_TTL_MS, type PruneOptions, type VacuumResult } from './store.js';
+import {
+  ROLLUP_DAY_SECONDS,
+  batchChecksum,
+  decodeTypedSortCursor,
+  decodeValuesCursor,
+  encodeTypedSortCursor,
+  encodeValuesCursor,
+  rollupFilter,
+  typedFieldValuesLimit,
+  typedSortIsNumeric,
+  validateTypedFieldValuesQuery,
+  validateTypedSort,
+  type DailyRollupRow,
+  type IntegrityProblem,
+  type TypedFieldValuesPage,
+  type TypedFieldValuesQuery,
+} from './analytics.js';
 import type { Logger } from './logger.js';
 import { LATEST_SCHEMA_VERSION, MIGRATIONS } from './schema.js';
 import {
   normaliseLimit,
   MAX_QUERY_CONTRACT_IDS,
   resolvePruneFilter,
+  streamEventsViaPaging,
   type EventStore,
   type PruneFilter,
   type PruneToSizeResult,
@@ -23,6 +51,7 @@ import {
 } from './store.js';
 import type {
   ContractSpecRecord,
+  ContractSpecVersion,
   AddressContractSummary,
   ContractPage,
   ContractSummary,
@@ -37,6 +66,8 @@ import type {
   TimeBucket,
   TimeBucketCount,
   TopicCount,
+  ContractStorageStats,
+  StoreStatsOptions,
 } from './types.js';
 
 export interface SqliteStoreOptions {
@@ -112,6 +143,29 @@ export interface SqliteStoreOptions {
    * adds per-event decoding and side-table writes.
    */
   typedFieldIndex?: boolean;
+  /**
+   * `PRAGMA busy_timeout` in milliseconds — how long a connection waits for
+   * a write lock held by another connection (e.g. the indexer and the API
+   * sharing one file) before giving up with `SQLITE_BUSY`. Defaults to 5000.
+   */
+  busyTimeoutMs?: number;
+  /**
+   * SQLite page cache size, forwarded to `PRAGMA cache_size`. Positive values
+   * are a page count; negative values are a KiB budget (SQLite's own
+   * convention). Defaults to -8000 (~8MB), SQLite's historical default,
+   * which is too small for a multi-GB events database doing filtered scans.
+   * A larger cache (e.g. -64000 for ~64MB) trades process memory for fewer
+   * disk reads on repeated queries.
+   */
+  cacheSizeKb?: number;
+  /**
+   * SQLite memory-mapped I/O window, forwarded to `PRAGMA mmap_size`, in
+   * bytes. 0 disables mmap. Letting the OS page cache serve reads via mmap
+   * can reduce syscall overhead on read-heavy workloads against a large
+   * file. Defaults to 0 (disabled) to match prior behavior; set it to the
+   * expected database size (or a fixed budget like 256MB) to enable it.
+   */
+  mmapSizeBytes?: number;
 }
 
 const noopLogger: Logger = { debug() {}, info() {}, warn() {}, error() {} };
@@ -126,7 +180,10 @@ const noopLogger: Logger = { debug() {}, info() {}, warn() {}, error() {} };
 /** Ids per DELETE in `deleteEvents`, well under SQLite's 32 766 bound-parameter ceiling. */
 const DELETE_CHUNK = 500;
 
+import { assertTransactionSources, type TransactionSource } from './transaction-sources.js';
+
 export class SqliteEventStore implements EventStore {
+  readonly backend = 'sqlite' as const;
   readonly #db: DatabaseSync;
   readonly #path: string;
   readonly #log: Logger;
@@ -136,6 +193,9 @@ export class SqliteEventStore implements EventStore {
   readonly #typedFieldIndex: boolean;
   readonly #readOnly: boolean;
   readonly #countCache = new Map<string, { total: number; expiresAt: number }>();
+  #perContractCache:
+    | { value: { perContract: ContractStorageStats[]; perContractComputedAt: string }; expiresAt: number }
+    | undefined;
   #statements: Statements | null = null;
   #checkpointTimer: ReturnType<typeof setInterval> | undefined;
   #searchAvailable = false;
@@ -148,6 +208,7 @@ export class SqliteEventStore implements EventStore {
     this.#now = options.now ?? Date.now;
     this.#sizeTargetBytes = options.sizeTargetBytes;
     this.#typedFieldIndex = options.typedFieldIndex ?? false;
+    const busyTimeoutMs = options.busyTimeoutMs ?? 5000;
     const readOnly = options.readOnly === true && options.path !== ':memory:';
     this.#readOnly = readOnly;
     if (options.path !== ':memory:' && !readOnly) mkdirSync(dirname(options.path), { recursive: true });
@@ -161,7 +222,7 @@ export class SqliteEventStore implements EventStore {
       if (!readOnly) this.#db.exec('PRAGMA synchronous = NORMAL');
       this.#db.exec('PRAGMA foreign_keys = ON');
       // Wait rather than fail when the indexer holds the write lock.
-      this.#db.exec('PRAGMA busy_timeout = 5000');
+      this.#db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
 
       // WAL lets the API read while the indexer writes, which is the whole point
       // of running both against one file. NORMAL trades an fsync per commit for
@@ -174,7 +235,15 @@ export class SqliteEventStore implements EventStore {
       // releases file locks less eagerly than POSIX, so a reader closing a
       // statement can still briefly block a writer; a generous timeout plus the
       // retry helper below is what keeps that from surfacing as a test failure.
-      this.#db.exec('PRAGMA busy_timeout = 5000');
+      this.#db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
+
+      // #404: configurable cache/mmap size for larger databases. Applied to
+      // every connection, including read-only ones — a reader scanning a
+      // large file benefits from both just as much as the writer.
+      const cacheSizeKb = options.cacheSizeKb ?? -8000;
+      this.#db.exec(`PRAGMA cache_size = ${cacheSizeKb}`);
+      const mmapSizeBytes = options.mmapSizeBytes ?? 0;
+      if (mmapSizeBytes > 0) this.#db.exec(`PRAGMA mmap_size = ${mmapSizeBytes}`);
 
       this.#searchAvailable = options.forceDisableFts5 ? false : this.#hasFts5();
       if (options.migrateOnOpen !== false && !readOnly) this.#migrateSync();
@@ -345,7 +414,7 @@ export class SqliteEventStore implements EventStore {
     this.#ensureWritable('insertDecoded');
     if (events.length === 0) return 0;
     const stmt = this.#prepared().insert;
-    const decoders = new Map<string, ReturnType<typeof decoderFromRecord>>();
+    const timelines = new Map<string, ContractSpecTimeline>();
 
     // One transaction per batch: an interrupted batch leaves no partial page,
     // and Module 1 replays it on restart.
@@ -364,10 +433,12 @@ export class SqliteEventStore implements EventStore {
         string,
         { contractId: string; eventCount: number; firstLedger: number; lastLedger: number; lastSeenAt: string }
       >();
+      const insertedEvents: LensEvent[] = [];
       for (const e of events) {
         const result = stmt.run(...insertParams(e));
         const changed = Number(result.changes ?? 0);
         inserted += changed;
+        if (changed > 0) insertedEvents.push(e);
         // Only for a row that was actually new: a replayed duplicate is
         // already fully indexed, and re-running extraction on it would be
         // wasted work, not a correctness issue — INSERT OR IGNORE on the
@@ -390,12 +461,13 @@ export class SqliteEventStore implements EventStore {
           }
           this.#insertAddresses(e.id, e);
           if (this.#typedFieldIndex) {
-            let decoder = decoders.get(e.contractId);
-            if (!decoders.has(e.contractId)) {
-              decoder = this.#typedDecoder(await this.getContractSpec(e.contractId));
-              decoders.set(e.contractId, decoder);
+            // #157: the spec live at this event's ledger, not the newest one.
+            let timeline = timelines.get(e.contractId);
+            if (!timeline) {
+              timeline = this.#specTimeline(e.contractId);
+              timelines.set(e.contractId, timeline);
             }
-            const fields = decodeTypedFields(decoder ?? null, e);
+            const fields = decodeTypedFields(timeline.at(e.ledger), e);
             for (const field of fields) {
               this.#prepared().insertTypedField.run(
                 e.id,
@@ -403,6 +475,7 @@ export class SqliteEventStore implements EventStore {
                 field.type,
                 field.textValue,
                 field.numericValue,
+                field.decimalValue === null ? null : encodeSortableDecimal(BigInt(field.decimalValue)),
               );
             }
           }
@@ -430,6 +503,20 @@ export class SqliteEventStore implements EventStore {
               delta.lastLedger,
               delta.lastSeenAt,
             ]),
+          );
+      }
+      // #395: checksum the raw XDR this batch actually wrote, in the same
+      // transaction, so `lens verify` can catch a later disk fault or edit.
+      if (insertedEvents.length > 0) {
+        this.#db
+          .prepare(
+            'INSERT INTO insert_batches (event_ids_json, event_count, checksum, created_at) VALUES (?, ?, ?, ?)',
+          )
+          .run(
+            JSON.stringify(insertedEvents.map((e) => e.id)),
+            insertedEvents.length,
+            batchChecksum(insertedEvents),
+            new Date().toISOString(),
           );
       }
       this.#db.exec('COMMIT');
@@ -466,16 +553,19 @@ export class SqliteEventStore implements EventStore {
     });
   }
 
-  #typedDecoder(record: ContractSpecRecord | null): ReturnType<typeof decoderFromRecord> {
-    try {
-      return decoderFromRecord(record);
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      this.#log.warn('typed_field_spec_invalid', `could not index typed fields: ${reason}`, {
-        contractId: record?.contractId ?? 'unknown',
-      });
-      return null;
-    }
+  /** Every spec the contract has had, for typed-field indexing (#156, #157). */
+  #specTimeline(contractId: string): ContractSpecTimeline {
+    return ContractSpecTimeline.build(
+      this.#readContractSpec(contractId),
+      this.#readSpecVersions(contractId),
+      (error, wasmHash) => {
+        const reason = error instanceof Error ? error.message : String(error);
+        this.#log.warn('typed_field_spec_invalid', `could not index typed fields: ${reason}`, {
+          contractId,
+          ...(wasmHash !== undefined ? { wasmHash } : {}),
+        });
+      },
+    );
   }
 
   async getEvent(id: string): Promise<LensEvent | null> {
@@ -491,6 +581,7 @@ export class SqliteEventStore implements EventStore {
           'Everything else in this query would have worked fine without `search`.',
       );
     }
+    validateTypedSort(query);
     const limit = normaliseLimit(query.limit);
     const order = query.order === 'asc' ? 'ASC' : 'DESC';
     const backward = query.direction === 'backward';
@@ -498,6 +589,9 @@ export class SqliteEventStore implements EventStore {
     const { total, isEstimate } = query.skipTotal
       ? { total: 0, isEstimate: false }
       : this.#countCached(where);
+    if (query.sortTypedField !== undefined) {
+      return this.#queryByTypedField(query, where, limit, order, total, isEstimate);
+    }
 
     // Keyset pagination. The cursor is an event id; because ids are fixed-width
     // and sort chronologically, a plain string comparison is the whole
@@ -545,6 +639,53 @@ export class SqliteEventStore implements EventStore {
       events: page.map(rowToEvent),
       nextCursor,
       prevCursor,
+      total,
+      ...(isEstimate ? { totalIsEstimate: true as const } : {}),
+    };
+  }
+
+  /**
+   * #398: a page ordered by one typed field, then by event id for ties. Driven
+   * from typed_event_fields so the (field_name, value, event_id) index serves
+   * both the filter and the ORDER BY; the cursor is the last (value, id).
+   */
+  #queryByTypedField(
+    query: EventQuery,
+    where: { clause: string; values: SqlParam[] },
+    limit: number,
+    order: 'ASC' | 'DESC',
+    total: number,
+    isEstimate: boolean,
+  ): EventPage {
+    const numeric = typedSortIsNumeric(query);
+    const column = numeric ? 'f.numeric_value' : 'f.text_value';
+    const conditions = where.clause ? [where.clause.replace(/^\s*WHERE\s+/i, '')] : [];
+    const values: SqlParam[] = [...where.values];
+    conditions.push('f.field_name = ?');
+    values.push(query.sortTypedField as string);
+    if (numeric) conditions.push('f.numeric_value IS NOT NULL');
+    if (query.cursor) {
+      const cursor = decodeTypedSortCursor(query.cursor, numeric);
+      const op = order === 'DESC' ? '<' : '>';
+      conditions.push(`(${column}, f.event_id) ${op} (?, ?)`);
+      values.push(numeric ? BigInt(cursor.value) : cursor.value, cursor.id);
+    }
+    const rows = this.#db
+      .prepare(
+        `SELECT e.*, CAST(${column} AS TEXT) AS sort_value
+         FROM typed_event_fields f JOIN events e ON e.id = f.event_id
+         WHERE ${conditions.join(' AND ')}
+         ORDER BY ${column} ${order}, f.event_id ${order}
+         LIMIT ?`,
+      )
+      .all(...values, limit + 1) as unknown as (EventRow & { sort_value: string })[];
+    const hasMore = rows.length > limit;
+    const page = hasMore ? rows.slice(0, limit) : rows;
+    const last = page.at(-1);
+    return {
+      events: page.map(rowToEvent),
+      nextCursor: hasMore && last ? encodeTypedSortCursor(last.sort_value, last.id) : null,
+      prevCursor: null,
       total,
       ...(isEstimate ? { totalIsEstimate: true as const } : {}),
     };
@@ -598,6 +739,7 @@ export class SqliteEventStore implements EventStore {
                 last_ledger,
                 last_seen_at
          FROM contract_summaries
+         WHERE contract_id NOT IN (SELECT contract_id FROM hidden_contracts)
          ORDER BY last_ledger DESC
          LIMIT ?`,
       )
@@ -644,7 +786,8 @@ export class SqliteEventStore implements EventStore {
          )
          SELECT contract_id, event_count, first_ledger, last_ledger, last_seen_at
            FROM snapshot_summaries
-         ${c ? 'WHERE last_ledger < ? OR (last_ledger = ? AND contract_id > ?)' : ''}
+          WHERE contract_id NOT IN (SELECT contract_id FROM hidden_contracts)
+         ${c ? 'AND (last_ledger < ? OR (last_ledger = ? AND contract_id > ?))' : ''}
          ORDER BY last_ledger DESC, contract_id ASC
          LIMIT ?`,
       )
@@ -728,10 +871,11 @@ export class SqliteEventStore implements EventStore {
   async countByTopic(limit = 50): Promise<TopicCount[]> {
     const rows = this.#db
       .prepare(
-        `SELECT topic0 AS topic, COUNT(*) AS count
-         FROM events
-         WHERE topic0 IS NOT NULL
-         GROUP BY topic0
+        // #400: summed from the daily rollup rather than recounted from events.
+        `SELECT topic, SUM(event_count) AS count
+         FROM event_daily_counts
+         WHERE topic <> ''
+         GROUP BY topic
          ORDER BY count DESC, topic ASC
          LIMIT ?`,
       )
@@ -752,6 +896,8 @@ export class SqliteEventStore implements EventStore {
 
   async countByTimeBucket(query: EventQuery, bucket: TimeBucket): Promise<TimeBucketCount[]> {
     const width = BUCKET_SECONDS[bucket];
+    const rollup = bucket === 'day' ? rollupFilter(query) : null;
+    if (rollup) return this.#countByDayFromRollup(rollup);
     const where = buildWhere(query);
     const rows = this.#db
       .prepare(
@@ -776,6 +922,145 @@ export class SqliteEventStore implements EventStore {
     }));
   }
 
+  /** #400: day buckets read from event_daily_counts instead of the events table. */
+  #countByDayFromRollup(filter: { contractIds: string[] | null; topic: string | null }): TimeBucketCount[] {
+    const conditions: string[] = [];
+    const values: SqlParam[] = [];
+    if (filter.contractIds !== null) {
+      if (filter.contractIds.length === 0) return [];
+      conditions.push(`contract_id IN (${filter.contractIds.map(() => '?').join(', ')})`);
+      values.push(...filter.contractIds);
+    } else {
+      conditions.push('contract_id NOT IN (SELECT contract_id FROM hidden_contracts)');
+    }
+    if (filter.topic !== null) {
+      conditions.push('topic = ?');
+      values.push(filter.topic);
+    }
+    const rows = this.#db
+      .prepare(
+        `SELECT day * ${ROLLUP_DAY_SECONDS} AS start, SUM(event_count) AS count,
+                MIN(first_ledger) AS first_ledger, MAX(last_ledger) AS last_ledger
+         FROM event_daily_counts
+         ${conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : ''}
+         GROUP BY day
+         ORDER BY day ASC`,
+      )
+      .all(...values) as { start: number; count: number; first_ledger: number; last_ledger: number }[];
+    return rows.map((r) => ({
+      start: r.start,
+      count: r.count,
+      firstLedger: r.first_ledger,
+      lastLedger: r.last_ledger,
+    }));
+  }
+
+  /**
+   * #399: the most common values of one typed field for one contract and
+   * event name, with counts. Capped at MAX_TYPED_FIELD_VALUES_LIMIT per page
+   * and paged by (count, value).
+   */
+  async listTypedFieldValues(query: TypedFieldValuesQuery): Promise<TypedFieldValuesPage> {
+    validateTypedFieldValuesQuery(query);
+    const limit = typedFieldValuesLimit(query.limit);
+    const values: SqlParam[] = [query.contractId, query.eventName, query.field];
+    let having = '';
+    if (query.cursor) {
+      const cursor = decodeValuesCursor(query.cursor);
+      having = 'HAVING COUNT(*) < ? OR (COUNT(*) = ? AND f.text_value > ?)';
+      values.push(cursor.count, cursor.count, cursor.value);
+    }
+    const rows = this.#db
+      .prepare(
+        `SELECT f.text_value AS value, COUNT(*) AS count
+         FROM typed_event_fields f JOIN events e ON e.id = f.event_id
+         WHERE e.contract_id = ? AND e.topic0 = ? AND f.field_name = ?
+         GROUP BY f.text_value
+         ${having}
+         ORDER BY count DESC, value ASC
+         LIMIT ?`,
+      )
+      .all(...values, limit + 1) as { value: string; count: number }[];
+    const hasMore = rows.length > limit;
+    const page = (hasMore ? rows.slice(0, limit) : rows).map((r) => ({ value: r.value, count: Number(r.count) }));
+    const last = page.at(-1);
+    return { values: page, nextCursor: hasMore && last ? encodeValuesCursor(last.count, last.value) : null };
+  }
+
+  /** #389: hide a contract from lists and default queries. Its rows are kept. Returns false if already hidden. */
+  async hideContract(contractId: string): Promise<boolean> {
+    this.#ensureWritable('hideContract');
+    if (!contractId) throw new RangeError('contractId is required');
+    const result = this.#db
+      .prepare('INSERT OR IGNORE INTO hidden_contracts (contract_id, hidden_at) VALUES (?, ?)')
+      .run(contractId, new Date(this.#now()).toISOString());
+    this.#countCache.clear();
+    return Number(result.changes) > 0;
+  }
+
+  /** #389: undo hideContract. Returns false if it was not hidden. */
+  async unhideContract(contractId: string): Promise<boolean> {
+    this.#ensureWritable('unhideContract');
+    const result = this.#db.prepare('DELETE FROM hidden_contracts WHERE contract_id = ?').run(contractId);
+    this.#countCache.clear();
+    return Number(result.changes) > 0;
+  }
+
+  async listHiddenContracts(): Promise<{ contractId: string; hiddenAt: string }[]> {
+    const rows = this.#db
+      .prepare('SELECT contract_id, hidden_at FROM hidden_contracts ORDER BY contract_id')
+      .all() as { contract_id: string; hidden_at: string }[];
+    return rows.map((r) => ({ contractId: r.contract_id, hiddenAt: r.hidden_at }));
+  }
+
+  /** #400: the rollup rows, optionally for one contract, oldest day first. */
+  async listDailyRollup(contractId?: string): Promise<DailyRollupRow[]> {
+    const rows = this.#db
+      .prepare(
+        `SELECT contract_id, topic, day, event_count, first_ledger, last_ledger
+         FROM event_daily_counts
+         ${contractId !== undefined ? 'WHERE contract_id = ?' : ''}
+         ORDER BY contract_id, topic, day`,
+      )
+      .all(...(contractId !== undefined ? [contractId] : [])) as {
+      contract_id: string;
+      topic: string;
+      day: number;
+      event_count: number;
+      first_ledger: number;
+      last_ledger: number;
+    }[];
+    return rows.map((r) => ({
+      contractId: r.contract_id,
+      topic: r.topic,
+      day: r.day,
+      count: r.event_count,
+      firstLedger: r.first_ledger,
+      lastLedger: r.last_ledger,
+    }));
+  }
+
+  /** #400: recompute the whole rollup from the events table. Returns the row count. */
+  async rebuildDailyRollup(): Promise<number> {
+    this.#ensureWritable('rebuildDailyRollup');
+    this.#db.exec('BEGIN');
+    try {
+      this.#db.exec('DELETE FROM event_daily_counts');
+      this.#db.exec(
+        `INSERT INTO event_daily_counts (contract_id, topic, day, event_count, first_ledger, last_ledger)
+         SELECT contract_id, COALESCE(topic0, ''), closed_at_unix / ${ROLLUP_DAY_SECONDS}, COUNT(*), MIN(ledger), MAX(ledger)
+           FROM events
+          GROUP BY contract_id, COALESCE(topic0, ''), closed_at_unix / ${ROLLUP_DAY_SECONDS}`,
+      );
+      const row = this.#db.prepare('SELECT COUNT(*) AS n FROM event_daily_counts').get() as { n: number };
+      this.#db.exec('COMMIT');
+      return row.n;
+    } catch (error) {
+      this.#db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
   /**
    * Bytes on disk for the database and its write-ahead log.
    *
@@ -788,7 +1073,7 @@ export class SqliteEventStore implements EventStore {
     return { sizeBytes: fileSize(this.#path), walSizeBytes: fileSize(`${this.#path}-wal`) };
   }
 
-  async getStats(): Promise<StoreStats> {
+  async getStats(options: StoreStatsOptions = {}): Promise<StoreStats> {
     const row = this.#db
       .prepare(
         `SELECT COUNT(*) AS event_count,
@@ -809,6 +1094,17 @@ export class SqliteEventStore implements EventStore {
       .prepare('SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations')
       .get() as { v: number };
 
+    // Sample the most recent rows rather than every row: decompressing the
+    // whole table on every `getStats()` call would make the one cheap
+    // diagnostic query in this method an O(n) scan.
+    const sample = this.#db
+      .prepare('SELECT value_xdr, topics_xdr_json FROM events ORDER BY id DESC LIMIT 500')
+      .all() as Array<{ value_xdr: string | Uint8Array; topics_xdr_json: string | Uint8Array }>;
+    const xdrValues: Array<string | Uint8Array> = [];
+    for (const r of sample) {
+      xdrValues.push(r.value_xdr, r.topics_xdr_json);
+    }
+
     return {
       eventCount: row.event_count,
       contractCount: row.contract_count,
@@ -816,54 +1112,118 @@ export class SqliteEventStore implements EventStore {
       maxLedger: row.max_ledger,
       schemaVersion: version.v,
       decodeErrorCount: row.decode_error_count,
+      xdrCompressionRatio: compressionRatioOf(xdrValues),
       ...this.#sizes(),
+      ...(options.perContract ? this.#perContractStats() : {}),
     };
+  }
+
+  /**
+   * In-memory cache of `getContractSpec` lookups (#195). Spec records are
+   * read far more often than they change — every typed-field decode call
+   * goes through `getContractSpec` — so caching them avoids a round trip to
+   * SQLite on the hot decode path. Invalidated eagerly by `saveContractSpec`,
+   * never left to go stale.
+   */
+  #specCache = new Map<string, ContractSpecRecord | null>();
+
+  /** #387: one grouped scan over events, cached for PER_CONTRACT_STATS_TTL_MS. */
+  #perContractStats(): { perContract: ContractStorageStats[]; perContractComputedAt: string } {
+    const now = this.#now();
+    if (this.#perContractCache && this.#perContractCache.expiresAt > now) return this.#perContractCache.value;
+    const rows = this.#db
+      .prepare(
+        `SELECT contract_id, COUNT(*) AS event_count,
+                SUM(length(CAST(topics_xdr_json AS BLOB)) + length(CAST(value_xdr AS BLOB))
+                    + length(CAST(topics_json AS BLOB)) + length(CAST(value_json AS BLOB))) AS approx_bytes
+         FROM events
+         GROUP BY contract_id
+         ORDER BY approx_bytes DESC, contract_id ASC
+         LIMIT ?`,
+      )
+      .all(PER_CONTRACT_STATS_LIMIT) as { contract_id: string; event_count: number; approx_bytes: number }[];
+    const value = {
+      perContract: rows.map((r) => ({
+        contractId: r.contract_id,
+        eventCount: Number(r.event_count),
+        approxBytes: Number(r.approx_bytes),
+      })),
+      perContractComputedAt: new Date(now).toISOString(),
+    };
+    this.#perContractCache = { value, expiresAt: now + PER_CONTRACT_STATS_TTL_MS };
+    return value;
+  }
+
+  /** #386: VACUUM and truncate the WAL so the file on disk shrinks. */
+  async vacuum(): Promise<VacuumResult> {
+    this.#ensureWritable('vacuum');
+    const size = (): number | null => {
+      const { sizeBytes, walSizeBytes } = this.#sizes();
+      return sizeBytes === null ? null : sizeBytes + (walSizeBytes ?? 0);
+    };
+    const beforeBytes = size();
+    if (this.#path !== ':memory:') {
+      this.#db.exec('VACUUM');
+      this.#db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    }
+    this.#perContractCache = undefined;
+    return { beforeBytes, afterBytes: size() };
   }
 
   async saveContractSpec(record: ContractSpecRecord): Promise<void> {
     this.#ensureWritable('saveContractSpec');
+    this.#specCache.delete(record.contractId);
     this.#db.exec('BEGIN');
     try {
-      this.#db
-        .prepare(
-          `INSERT INTO contract_specs (contract_id, source, wasm_hash, entries_xdr, event_count, error, fetched_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(contract_id) DO UPDATE SET source = excluded.source,
-                                                wasm_hash = excluded.wasm_hash,
-                                                entries_xdr = excluded.entries_xdr,
-                                                event_count = excluded.event_count,
-                                                error = excluded.error,
-                                                fetched_at = excluded.fetched_at`,
-        )
-        .run(
-          record.contractId,
-          record.source,
-          record.wasmHash ?? null,
-          JSON.stringify(record.entriesXdr),
-          record.eventCount,
-          record.error ?? null,
-          record.fetchedAt,
-        );
+      // #157: a Wasm spec joins the contract's history first; the current
+      // record moves only when this Wasm is now the contract's newest.
+      const isCurrent = isVersionedSpec(record) ? this.#saveSpecVersion(record) : true;
+      if (isCurrent) {
+        this.#db
+          .prepare(
+            `INSERT INTO contract_specs (contract_id, source, wasm_hash, entries_xdr, event_count, error, fetched_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(contract_id) DO UPDATE SET source = excluded.source,
+                                                  wasm_hash = excluded.wasm_hash,
+                                                  entries_xdr = excluded.entries_xdr,
+                                                  event_count = excluded.event_count,
+                                                  error = excluded.error,
+                                                  fetched_at = excluded.fetched_at`,
+          )
+          .run(
+            record.contractId,
+            record.source,
+            record.wasmHash ?? null,
+            JSON.stringify(record.entriesXdr),
+            record.eventCount,
+            record.error ?? null,
+            record.fetchedAt,
+          );
+      }
       if (this.#typedFieldIndex) {
-        const decoder = this.#typedDecoder(record);
+        // Backfill (#156) with each event's own version (#157): a new spec
+        // can change which fields older events have, so every row of the
+        // contract is re-read rather than only the new version's range.
+        const timeline = this.#specTimeline(record.contractId);
         this.#db
           .prepare(
             'DELETE FROM typed_event_fields WHERE event_id IN (SELECT id FROM events WHERE contract_id = ?)',
           )
           .run(record.contractId);
-        if (decoder) {
+        if (timeline.hasDecoder()) {
           const rows = this.#db
             .prepare('SELECT * FROM events WHERE contract_id = ?')
             .all(record.contractId) as unknown as EventRow[];
           for (const row of rows) {
             const event = rowToEvent(row);
-            for (const field of decodeTypedFields(decoder, event)) {
+            for (const field of decodeTypedFields(timeline.at(event.ledger), event)) {
               this.#prepared().insertTypedField.run(
                 event.id,
                 field.name,
                 field.type,
                 field.textValue,
                 field.numericValue,
+                field.decimalValue === null ? null : encodeSortableDecimal(BigInt(field.decimalValue)),
               );
             }
           }
@@ -876,11 +1236,108 @@ export class SqliteEventStore implements EventStore {
     }
   }
 
+  /**
+   * Store a Wasm's spec by hash and place it in the contract's history (see
+   * `EventStore.saveContractSpec` for where a new version starts). Runs inside
+   * the caller's transaction. Returns whether this Wasm is now the contract's
+   * newest version.
+   */
+  #saveSpecVersion(record: ContractSpecRecord & { wasmHash: string }): boolean {
+    this.#db
+      .prepare(
+        `INSERT INTO wasm_specs (wasm_hash, entries_xdr, event_count, fetched_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(wasm_hash) DO UPDATE SET entries_xdr = excluded.entries_xdr,
+                                              event_count = excluded.event_count`,
+      )
+      .run(record.wasmHash, JSON.stringify(record.entriesXdr), record.eventCount, record.fetchedAt);
+
+    const versions = this.#storedSpecVersions(record.contractId);
+    const plan = planSpecVersion(versions, record.wasmHash, record.fromLedger);
+    if (plan !== 'unchanged') {
+      const fromLedger =
+        plan === 'upgrade'
+          ? upgradeStartLedger(
+              versions,
+              this.#upgradeEventLedger(record.contractId, record.wasmHash),
+              this.#lastEventLedger(record.contractId),
+            )
+          : plan;
+      this.#db
+        .prepare(
+          `INSERT INTO contract_spec_versions (contract_id, from_ledger, wasm_hash) VALUES (?, ?, ?)
+           ON CONFLICT(contract_id, from_ledger) DO UPDATE SET wasm_hash = excluded.wasm_hash`,
+        )
+        .run(record.contractId, fromLedger, record.wasmHash);
+      const remove = this.#db.prepare('DELETE FROM contract_spec_versions WHERE contract_id = ? AND from_ledger = ?');
+      for (const redundant of redundantSpecVersions(this.#storedSpecVersions(record.contractId))) {
+        remove.run(record.contractId, redundant);
+      }
+    }
+    return this.#storedSpecVersions(record.contractId).at(-1)?.wasmHash === record.wasmHash;
+  }
+
+  #storedSpecVersions(contractId: string): StoredSpecVersion[] {
+    const rows = this.#db
+      .prepare('SELECT from_ledger, wasm_hash FROM contract_spec_versions WHERE contract_id = ? ORDER BY from_ledger')
+      .all(contractId) as { from_ledger: number; wasm_hash: string }[];
+    return rows.map((row) => ({ fromLedger: Number(row.from_ledger), wasmHash: row.wasm_hash }));
+  }
+
+  /** The ledger of a stored `executable_update` event that switched the contract to `wasmHash`. */
+  #upgradeEventLedger(contractId: string, wasmHash: string): number | null {
+    const rows = this.#db
+      .prepare(
+        `SELECT * FROM events
+         WHERE contract_id = ? AND type = 'system' AND topic0 = 'executable_update'
+         ORDER BY id DESC`,
+      )
+      .all(contractId) as unknown as EventRow[];
+    for (const row of rows) {
+      const event = rowToEvent(row);
+      if (executableUpdateWasmHash(event) === wasmHash) return event.ledger;
+    }
+    return null;
+  }
+
+  #lastEventLedger(contractId: string): number | null {
+    const row = this.#db
+      .prepare('SELECT last_ledger FROM contract_summaries WHERE contract_id = ?')
+      .get(contractId) as { last_ledger: number } | undefined;
+    return row ? Number(row.last_ledger) : null;
+  }
+
   async getContractSpec(contractId: string): Promise<ContractSpecRecord | null> {
+    return this.#readContractSpec(contractId);
+  }
+
+  #readContractSpec(contractId: string): ContractSpecRecord | null {
+    if (this.#specCache.has(contractId)) {
+      return this.#specCache.get(contractId) ?? null;
+    }
     const row = this.#db.prepare('SELECT * FROM contract_specs WHERE contract_id = ?').get(contractId) as
       | SpecRow
       | undefined;
-    return row ? { ...specSummary(row), entriesXdr: JSON.parse(row.entries_xdr) as string[] } : null;
+    const result = row ? { ...specSummary(row), entriesXdr: JSON.parse(row.entries_xdr) as string[] } : null;
+    this.#specCache.set(contractId, result);
+    return result;
+  }
+
+  async listContractSpecVersions(contractId: string): Promise<ContractSpecVersion[]> {
+    return this.#readSpecVersions(contractId);
+  }
+
+  #readSpecVersions(contractId: string): ContractSpecVersion[] {
+    const rows = this.#db
+      .prepare(
+        `SELECT v.contract_id, v.from_ledger, v.wasm_hash, w.entries_xdr, w.event_count, w.fetched_at
+         FROM contract_spec_versions v
+         JOIN wasm_specs w ON w.wasm_hash = v.wasm_hash
+         WHERE v.contract_id = ?
+         ORDER BY v.from_ledger`,
+      )
+      .all(contractId) as unknown as Parameters<typeof specVersionFromRow>[0][];
+    return rows.map(specVersionFromRow);
   }
 
   async listContractSpecs(): Promise<Omit<ContractSpecRecord, 'entriesXdr'>[]> {
@@ -1005,12 +1462,47 @@ export class SqliteEventStore implements EventStore {
     return removed;
   }
 
+  async saveTransactionSources(sources: TransactionSource[]): Promise<number> {
+    this.#ensureWritable('saveTransactionSources');
+    assertTransactionSources(sources);
+    if (sources.length === 0) return 0;
+    const insert = this.#db.prepare(
+      'INSERT OR IGNORE INTO transaction_sources (tx_hash, source_account, ledger) VALUES (?, ?, ?)',
+    );
+    let added = 0;
+    this.#db.exec('BEGIN');
+    try {
+      for (const s of sources) added += Number(insert.run(s.txHash, s.sourceAccount, s.ledger).changes);
+      this.#db.exec('COMMIT');
+    } catch (error) {
+      this.#db.exec('ROLLBACK');
+      throw error;
+    }
+    return added;
+  }
+
+  async getTransactionSources(txHashes: string[]): Promise<Map<string, string>> {
+    const found = new Map<string, string>();
+    const unique = [...new Set(txHashes)];
+    // Bound the placeholder count per statement.
+    for (let i = 0; i < unique.length; i += 500) {
+      const chunk = unique.slice(i, i + 500);
+      const rows = this.#db
+        .prepare(
+          `SELECT tx_hash, source_account FROM transaction_sources WHERE tx_hash IN (${chunk.map(() => '?').join(', ')})`,
+        )
+        .all(...chunk) as { tx_hash: string; source_account: string }[];
+      for (const row of rows) found.set(row.tx_hash, row.source_account);
+    }
+    return found;
+  }
+
   async pruneBefore(ledger: number): Promise<number> {
     this.#ensureWritable('pruneBefore');
     return this.prune({ beforeLedger: ledger });
   }
 
-  async prune(filter: PruneFilter): Promise<number> {
+  async prune(filter: PruneFilter, options: PruneOptions = {}): Promise<number> {
     this.#ensureWritable('prune');
     const where = pruneWhere(resolvePruneFilter(filter, this.#now()));
 
@@ -1061,7 +1553,8 @@ export class SqliteEventStore implements EventStore {
     // truncating the main file directly -- the file on disk does not actually
     // shrink until a checkpoint flushes and truncates that WAL, so both run
     // together here.
-    if (removed > 0 && this.#path !== ':memory:') {
+    this.#perContractCache = undefined;
+    if (removed > 0 && options.vacuum !== false && this.#path !== ':memory:') {
       this.#db.exec('VACUUM');
       this.#db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
     }
@@ -1163,7 +1656,7 @@ export class SqliteEventStore implements EventStore {
     return rows.length;
   }
 
-  async checkIntegrity(): Promise<{ kind: 'event' | 'contract_summary'; id: string; problems: string[] }[]> {
+  async checkIntegrity(): Promise<IntegrityProblem[]> {
     const rows = this.#db
       .prepare(
         `SELECT id, topics_json, topics_xdr_json, value_json, topic_count,
@@ -1182,7 +1675,7 @@ export class SqliteEventStore implements EventStore {
       topic3: string | null;
     }[];
 
-    const results: { kind: 'event' | 'contract_summary'; id: string; problems: string[] }[] = [];
+    const results: IntegrityProblem[] = [];
     for (const row of rows) {
       const problems: string[] = [];
 
@@ -1220,7 +1713,63 @@ export class SqliteEventStore implements EventStore {
       if (problems.length > 0) results.push({ kind: 'event', id: row.id, problems });
     }
     results.push(...this.#contractSummaryProblems());
+    results.push(...this.#batchProblems());
     return results;
+  }
+
+  /**
+   * #395: recompute each batch's checksum over the raw XDR now stored. A batch
+   * with rows that have since been pruned is skipped, since the checksum covers
+   * the batch as a whole and a legitimate prune is not corruption.
+   */
+  #batchProblems(): IntegrityProblem[] {
+    const batches = this.#db
+      .prepare('SELECT id, event_ids_json, checksum FROM insert_batches ORDER BY id')
+      .all() as { id: number; event_ids_json: string; checksum: string }[];
+    const problems: IntegrityProblem[] = [];
+    for (const batch of batches) {
+      let ids: string[];
+      try {
+        ids = JSON.parse(batch.event_ids_json) as string[];
+      } catch {
+        problems.push({ kind: 'batch', id: String(batch.id), problems: ['event_ids_json is not valid JSON'] });
+        continue;
+      }
+      const rows: EventRow[] = [];
+      for (let i = 0; i < ids.length; i += DELETE_CHUNK) {
+        const chunk = ids.slice(i, i + DELETE_CHUNK);
+        rows.push(
+          ...(this.#db
+            .prepare(`SELECT * FROM events WHERE id IN (${chunk.map(() => '?').join(', ')})`)
+            .all(...chunk) as unknown as EventRow[]),
+        );
+      }
+      if (rows.length < ids.length) continue;
+      let actual: string;
+      try {
+        // Raw XDR only: a broken decoded column is an event problem, not a checksum one.
+        actual = batchChecksum(
+          rows.map((row) => ({
+            id: row.id,
+            topicsXdr: JSON.parse(decompressXdrColumn(row.topics_xdr_json)) as string[],
+            valueXdr: decompressXdrColumn(row.value_xdr),
+          })),
+        );
+      } catch {
+        actual = 'unreadable';
+      }
+      if (actual !== batch.checksum) {
+        problems.push({
+          kind: 'batch',
+          id: String(batch.id),
+          problems: [
+            `checksum mismatch over the raw XDR of ${ids.length} event(s) (${ids[0]} .. ${ids.at(-1)}): ` +
+              `stored ${batch.checksum.slice(0, 12)}, recomputed ${actual.slice(0, 12)}`,
+          ],
+        });
+      }
+    }
+    return problems;
   }
 
   #contractSummaryProblems(): { kind: 'contract_summary'; id: string; problems: string[] }[] {
@@ -1444,7 +1993,7 @@ export class SqliteEventStore implements EventStore {
       // #155: a subset export reuses the queryEvents WHERE builder verbatim —
       // the snapshot has the same schema, so a filter means exactly the same
       // thing here as it does on a live query.
-      const { clause, values } = filter ? buildWhere(filter) : { clause: '', values: [] as SqlParam[] };
+      const { clause, values } = filter ? buildWhere({ ...filter, includeHidden: true }) : { clause: '', values: [] as SqlParam[] };
       const rows = snapshot
         .prepare(`SELECT * FROM events ${clause} ORDER BY id ASC`)
         .all(...values) as unknown as EventRow[];
@@ -1471,6 +2020,7 @@ export class SqliteEventStore implements EventStore {
     const BATCH_SIZE = 500;
     let batch: LensEvent[] = [];
     let inserted = 0;
+    let lineNumber = 0;
 
     const flush = async (): Promise<void> => {
       if (batch.length === 0) return;
@@ -1479,9 +2029,21 @@ export class SqliteEventStore implements EventStore {
     };
 
     for await (const line of lines) {
+      lineNumber++;
       const trimmed = line.trim();
       if (trimmed === '') continue; // NDJSON: a blank line is not a record
-      batch.push(JSON.parse(trimmed) as LensEvent);
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch (error) {
+        throw new Error(
+          `invalid NDJSON at ${srcPath}:${lineNumber}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error(`invalid NDJSON at ${srcPath}:${lineNumber}: expected a JSON object event`);
+      }
+      batch.push(parsed as LensEvent);
       if (batch.length >= BATCH_SIZE) await flush();
     }
     await flush();
@@ -1516,6 +2078,10 @@ export class SqliteEventStore implements EventStore {
    * whether to schedule pruneToSize() on an interval. */
   get sizeTargetBytes(): number | undefined {
     return this.#sizeTargetBytes;
+  }
+
+  streamEvents(query?: EventQuery): AsyncIterable<LensEvent> {
+    return streamEventsViaPaging((q) => this.queryEvents(q), query);
   }
 
   async close(): Promise<void> {
@@ -1577,6 +2143,7 @@ interface EventRow {
   value_xdr: string | Uint8Array;
   decode_error: string | null;
   indexed_at: string;
+  written_by_version: string | null;
 }
 
 interface Statements {
@@ -1597,8 +2164,8 @@ function buildStatements(db: DatabaseSync): Statements {
         tx_hash, transaction_index, operation_index, in_successful_call,
         topics_json, topics_xdr_json, topic_count, topic0, topic1, topic2, topic3,
         topic0_type, topic1_type, topic2_type, topic3_type,
-        value_type, value_json, value_xdr, decode_error, indexed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        value_type, value_json, value_xdr, decode_error, indexed_at, written_by_version
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `),
     byId: db.prepare('SELECT * FROM events WHERE id = ?'),
     insertAddress: db.prepare(`
@@ -1611,12 +2178,12 @@ function buildStatements(db: DatabaseSync): Statements {
       'INSERT OR IGNORE INTO event_topics (event_id, position, topic, type) VALUES (?, ?, ?, ?)',
     ),
     insertTypedField: db.prepare(
-      'INSERT OR IGNORE INTO typed_event_fields (event_id, field_name, field_type, text_value, numeric_value) VALUES (?, ?, ?, ?, ?)',
+      'INSERT OR IGNORE INTO typed_event_fields (event_id, field_name, field_type, text_value, numeric_value, decimal_value) VALUES (?, ?, ?, ?, ?, ?)',
     ),
   };
 }
 
-type SqlParam = string | number | null | Buffer;
+type SqlParam = string | number | bigint | null | Buffer;
 
 function insertParams(e: LensEvent): SqlParam[] {
   const closedAtUnix = Math.floor(new Date(e.ledgerClosedAt).getTime() / 1000);
@@ -1647,6 +2214,7 @@ function insertParams(e: LensEvent): SqlParam[] {
     encodeXdrColumn(e.valueXdr),
     e.decodeError ?? null,
     e.indexedAt,
+    LENS_VERSION,
   ];
 }
 
@@ -1667,6 +2235,7 @@ function rowToEvent(row: EventRow): LensEvent {
     valueXdr: decompressXdrColumn(row.value_xdr),
     decodeError: row.decode_error ?? undefined,
     indexedAt: row.indexed_at,
+    writtenByVersion: row.written_by_version ?? undefined,
   };
 }
 
@@ -1677,6 +2246,15 @@ function buildWhere(query: EventQuery): { clause: string; values: SqlParam[] } {
   const conditions: string[] = [];
   const values: SqlParam[] = [];
   validateTypedFieldQuery(query);
+
+  if (query.topicsJsonPath !== undefined) {
+    // SQLite's json_extract takes a path to one value, not a predicate
+    // language (#410): there is no SQLite equivalent of Postgres'
+    // jsonb_path_exists over a jsonpath with its own `?` filter expressions.
+    // Rejected outright rather than silently ignored, so a query written
+    // against Postgres fails loudly here instead of quietly matching too much.
+    throw new RangeError('topicsJsonPath is only supported on PostgresEventStore');
+  }
 
   // contractId and contractIds are the same restriction written two ways —
   // honouring both would AND them, which silently means "the overlap only".
@@ -1701,6 +2279,10 @@ function buildWhere(query: EventQuery): { clause: string; values: SqlParam[] } {
       conditions.push(`contract_id IN (${query.contractIds.map(() => '?').join(', ')})`);
       values.push(...query.contractIds);
     }
+  }
+  // #389: hidden contracts drop out of every query that does not name them.
+  if (query.contractId === undefined && query.contractIds === undefined && query.includeHidden !== true) {
+    conditions.push('contract_id NOT IN (SELECT contract_id FROM hidden_contracts)');
   }
   if (query.type !== undefined) {
     conditions.push('type = ?');
@@ -1797,8 +2379,10 @@ function buildWhere(query: EventQuery): { clause: string; values: SqlParam[] } {
       ['<=', query.typedLte],
     ] as const) {
       if (value !== undefined) {
-        parts.push(`numeric_value ${operator} CAST(? AS INTEGER)`);
-        values.push(value);
+        // #397: compared on the exact, sortable decimal text, so i128/u128
+        // bounds work at full width (validated in validateTypedFieldQuery).
+        parts.push(`decimal_value ${operator} ?`);
+        values.push(encodeSortableDecimal(BigInt(value)));
       }
     }
     conditions.push(`id IN (SELECT event_id FROM typed_event_fields WHERE ${parts.join(' AND ')})`);

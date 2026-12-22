@@ -29,6 +29,22 @@ const fixture = JSON.parse(
   readFileSync(new URL('../../../fixtures/testnet-events.json', import.meta.url), 'utf8'),
 );
 
+/**
+ * Whether this process's SQLite has FTS5. Node 22.13's node:sqlite does not,
+ * and a store built there has no `events_fts` table at all; the search halves
+ * of these checks need it, the address and topic halves run everywhere.
+ */
+const FTS5_AVAILABLE = (() => {
+  try {
+    const probe = new DatabaseSync(':memory:');
+    probe.exec('CREATE VIRTUAL TABLE t USING fts5(x)');
+    probe.close();
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
 async function seeded() {
   const dir = await mkdtemp(join(tmpdir(), 'prune-'));
   const path = join(dir, 'lens.db');
@@ -46,16 +62,19 @@ function inspect(path) {
       events: count('SELECT COUNT(*) AS n FROM events'),
       addresses: count('SELECT COUNT(*) AS n FROM event_addresses'),
       topics: count('SELECT COUNT(*) AS n FROM event_topics'),
-      fts: count('SELECT COUNT(*) AS n FROM events_fts'),
+      // Without FTS5 there is no search table for a prune to leave rows in.
+      fts: FTS5_AVAILABLE ? count('SELECT COUNT(*) AS n FROM events_fts') : 0,
       orphanAddresses: count(
         'SELECT COUNT(*) AS n FROM event_addresses a WHERE NOT EXISTS (SELECT 1 FROM events e WHERE e.id = a.event_id)',
       ),
       orphanTopics: count(
         'SELECT COUNT(*) AS n FROM event_topics t WHERE NOT EXISTS (SELECT 1 FROM events e WHERE e.id = t.event_id)',
       ),
-      orphanFts: count(
-        'SELECT COUNT(*) AS n FROM events_fts f WHERE NOT EXISTS (SELECT 1 FROM events e WHERE e.id = f.event_id)',
-      ),
+      orphanFts: FTS5_AVAILABLE
+        ? count(
+            'SELECT COUNT(*) AS n FROM events_fts f WHERE NOT EXISTS (SELECT 1 FROM events e WHERE e.id = f.event_id)',
+          )
+        : 0,
     };
   } finally {
     db.close();
@@ -75,7 +94,7 @@ test('[prune] pruning one contract leaves no orphaned side-table rows', async ()
   try {
     const seededRows = assertNoOrphans(path, 'before pruning');
     assert.ok(seededRows.addresses > 0, 'the fixture should mention addresses');
-    assert.ok(seededRows.fts > 0, 'the fixture should be indexed for search');
+    if (FTS5_AVAILABLE) assert.ok(seededRows.fts > 0, 'the fixture should be indexed for search');
 
     const busiest = (await store.listContracts()).sort((a, b) => b.eventCount - a.eventCount)[0];
     const removed = await store.prune({ contractId: busiest.contractId });
@@ -85,14 +104,14 @@ test('[prune] pruning one contract leaves no orphaned side-table rows', async ()
     assert.equal(after.events, seededRows.events - removed);
     // The side tables shrank with the events rather than merely not orphaning.
     assert.ok(after.addresses < seededRows.addresses, 'event_addresses did not shrink');
-    assert.equal(after.fts, after.events);
+    if (FTS5_AVAILABLE) assert.equal(after.fts, after.events);
   } finally {
     await store.close();
     await cleanup();
   }
 });
 
-test('[prune] a pruned event stops matching a full-text search', async () => {
+test('[prune] a pruned event stops matching a full-text search', { skip: !FTS5_AVAILABLE && 'this SQLite build has no FTS5' }, async () => {
   const { store, path, cleanup } = await seeded();
   try {
     // The FTS row is deleted by a trigger, not by prune() itself. If that
