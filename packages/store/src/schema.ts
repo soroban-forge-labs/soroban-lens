@@ -375,7 +375,272 @@ export const MIGRATIONS: Migration[] = [
     `,
   },
   {
+    // #453: API keys kept as a salted SHA-256 hash plus a short prefix, never
+    // the key. The prefix is what a person sees to tell keys apart, and the
+    // index that makes a lookup one probe instead of a scan. (v13 is reserved
+    // by the admin audit log, #451; gaps are fine, the runner applies by set.)
+    version: 14,
+    name: 'hashed-api-keys',
+    up: `
+      CREATE TABLE api_keys (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        name       TEXT NOT NULL,
+        prefix     TEXT NOT NULL,
+        salt       TEXT NOT NULL,
+        hash       TEXT NOT NULL,
+        scope      TEXT NOT NULL CHECK (scope IN ('read', 'admin')),
+        created_at TEXT NOT NULL,
+        revoked_at TEXT
+      );
+      CREATE INDEX idx_api_keys_prefix ON api_keys (prefix);
+      CREATE UNIQUE INDEX idx_api_keys_active_name ON api_keys (name) WHERE revoked_at IS NULL;
+    `,
+    down: `
+      DROP TABLE IF EXISTS api_keys;
+    `,
+  },
+  {
+    // #451: a record of every admin action (webhook created, deleted, …): who
+    // (the API key's name, never the key), what, on what, and when. Written by
+    // `SqliteAdminAuditLog`, the API's one narrow writer; read by
+    // `GET /admin/audit-log`. `id` orders entries and is the page cursor.
     version: 13,
+    name: 'admin-audit-log',
+    up: `
+      CREATE TABLE admin_audit_log (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        at         TEXT    NOT NULL,
+        key_name   TEXT    NOT NULL,
+        action     TEXT    NOT NULL,
+        target     TEXT    NOT NULL,
+        request_id TEXT
+      );
+      CREATE INDEX idx_admin_audit_log_action ON admin_audit_log (action, id);
+    `,
+    down: `
+      DROP TABLE IF EXISTS admin_audit_log;
+    `,
+  },
+  {
+    version: 13,
+    name: 'partition-events-by-ledger',
+    // #401 is a Postgres-only change: the matching Postgres migration
+    // converts `events` to native range partitioning by `ledger`, which
+    // `node:sqlite` has no equivalent for. This is a deliberate no-op kept
+    // only so `schema_migrations` stays numbered the same across both
+    // backends (see the module comment in postgres-schema.ts) — SQLite's
+    // own pruning already deletes by ledger range without partitions.
+    up: ``,
+    down: ``,
+  },
+  {
+    version: 14,
+    name: 'daily-rollup',
+    up: `
+      -- #400: (contract, first topic, UTC day) -> count, so activity charts and
+      -- topic stats stop recounting raw rows. Kept exact by triggers, so every
+      -- write path (insert, prune, delete, repair, import) updates it without
+      -- the store having to remember to; \`lens rollup rebuild\` recomputes it.
+      CREATE TABLE event_daily_counts (
+        contract_id  TEXT    NOT NULL,
+        topic        TEXT    NOT NULL,
+        day          INTEGER NOT NULL,
+        event_count  INTEGER NOT NULL,
+        first_ledger INTEGER NOT NULL,
+        last_ledger  INTEGER NOT NULL,
+        PRIMARY KEY (contract_id, topic, day)
+      ) WITHOUT ROWID;
+      CREATE INDEX idx_event_daily_counts_day ON event_daily_counts (day);
+      CREATE INDEX idx_event_daily_counts_topic ON event_daily_counts (topic, day);
+      INSERT INTO event_daily_counts (contract_id, topic, day, event_count, first_ledger, last_ledger)
+        SELECT contract_id, COALESCE(topic0, ''), closed_at_unix / 86400, COUNT(*), MIN(ledger), MAX(ledger)
+          FROM events
+         GROUP BY contract_id, COALESCE(topic0, ''), closed_at_unix / 86400;
+      CREATE TRIGGER trg_event_daily_counts_insert AFTER INSERT ON events BEGIN
+      INSERT INTO event_daily_counts (contract_id, topic, day, event_count, first_ledger, last_ledger)
+        VALUES (NEW.contract_id, COALESCE(NEW.topic0, ''), NEW.closed_at_unix / 86400, 1, NEW.ledger, NEW.ledger)
+        ON CONFLICT (contract_id, topic, day) DO UPDATE SET
+          event_count = event_count + 1,
+          first_ledger = MIN(first_ledger, excluded.first_ledger),
+          last_ledger = MAX(last_ledger, excluded.last_ledger);
+      END;
+      CREATE TRIGGER trg_event_daily_counts_delete AFTER DELETE ON events BEGIN
+      UPDATE event_daily_counts SET event_count = event_count - 1 WHERE contract_id = OLD.contract_id AND topic = COALESCE(OLD.topic0, '') AND day = OLD.closed_at_unix / 86400;
+      DELETE FROM event_daily_counts WHERE contract_id = OLD.contract_id AND topic = COALESCE(OLD.topic0, '') AND day = OLD.closed_at_unix / 86400 AND event_count <= 0;
+      UPDATE event_daily_counts SET
+          first_ledger = (SELECT MIN(ledger) FROM events
+                           WHERE contract_id = OLD.contract_id AND COALESCE(topic0, '') = COALESCE(OLD.topic0, '')
+                             AND closed_at_unix / 86400 = OLD.closed_at_unix / 86400),
+          last_ledger = (SELECT MAX(ledger) FROM events
+                          WHERE contract_id = OLD.contract_id AND COALESCE(topic0, '') = COALESCE(OLD.topic0, '')
+                            AND closed_at_unix / 86400 = OLD.closed_at_unix / 86400)
+        WHERE contract_id = OLD.contract_id AND topic = COALESCE(OLD.topic0, '') AND day = OLD.closed_at_unix / 86400 AND (first_ledger = OLD.ledger OR last_ledger = OLD.ledger);
+      END;
+      CREATE TRIGGER trg_event_daily_counts_update
+        AFTER UPDATE OF contract_id, topic0, closed_at_unix, ledger ON events BEGIN
+      UPDATE event_daily_counts SET event_count = event_count - 1 WHERE contract_id = OLD.contract_id AND topic = COALESCE(OLD.topic0, '') AND day = OLD.closed_at_unix / 86400;
+      DELETE FROM event_daily_counts WHERE contract_id = OLD.contract_id AND topic = COALESCE(OLD.topic0, '') AND day = OLD.closed_at_unix / 86400 AND event_count <= 0;
+      UPDATE event_daily_counts SET
+          first_ledger = (SELECT MIN(ledger) FROM events
+                           WHERE contract_id = OLD.contract_id AND COALESCE(topic0, '') = COALESCE(OLD.topic0, '')
+                             AND closed_at_unix / 86400 = OLD.closed_at_unix / 86400),
+          last_ledger = (SELECT MAX(ledger) FROM events
+                          WHERE contract_id = OLD.contract_id AND COALESCE(topic0, '') = COALESCE(OLD.topic0, '')
+                            AND closed_at_unix / 86400 = OLD.closed_at_unix / 86400)
+        WHERE contract_id = OLD.contract_id AND topic = COALESCE(OLD.topic0, '') AND day = OLD.closed_at_unix / 86400 AND (first_ledger = OLD.ledger OR last_ledger = OLD.ledger);
+      INSERT INTO event_daily_counts (contract_id, topic, day, event_count, first_ledger, last_ledger)
+        VALUES (NEW.contract_id, COALESCE(NEW.topic0, ''), NEW.closed_at_unix / 86400, 1, NEW.ledger, NEW.ledger)
+        ON CONFLICT (contract_id, topic, day) DO UPDATE SET
+          event_count = event_count + 1,
+          first_ledger = MIN(first_ledger, excluded.first_ledger),
+          last_ledger = MAX(last_ledger, excluded.last_ledger);
+      END;
+    `,
+    down: `
+      DROP TRIGGER IF EXISTS trg_event_daily_counts_insert;
+      DROP TRIGGER IF EXISTS trg_event_daily_counts_delete;
+      DROP TRIGGER IF EXISTS trg_event_daily_counts_update;
+      DROP TABLE IF EXISTS event_daily_counts;
+    `,
+  },
+  {
+    version: 15,
+    name: 'batch-checksums',
+    up: `
+      -- #395: one row per inserted batch with a SHA-256 over the raw XDR of the
+      -- events it actually inserted. \`lens verify\` recomputes and compares.
+      CREATE TABLE insert_batches (
+        id             INTEGER PRIMARY KEY AUTOINCREMENT,
+        event_ids_json TEXT    NOT NULL,
+        event_count    INTEGER NOT NULL,
+        checksum       TEXT    NOT NULL,
+        created_at     TEXT    NOT NULL
+      );
+    `,
+    down: `
+      DROP TABLE IF EXISTS insert_batches;
+    `,
+  },
+  {
+    version: 15,
+    name: 'typed-decimal-values',
+    up: `
+      -- #396: exact i128/u128 (any integer up to 39 digits) as zero-padded
+      -- sortable text: '1' + 39 digits for v >= 0, '0' + the nine's complement
+      -- of |v| for v < 0. String order is numeric order, so one index serves
+      -- range filters at full width. Mirrors encodeSortableDecimal().
+      ALTER TABLE typed_event_fields ADD COLUMN decimal_value TEXT;
+      UPDATE typed_event_fields
+         SET decimal_value = CASE
+               WHEN substr(text_value, 1, 1) = '-'
+                 THEN '0' || replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(substr('000000000000000000000000000000000000000' || substr(text_value, 2), -39, 39), '0', 'a'), '1', 'b'), '2', 'c'), '3', 'd'), '4', 'e'), '5', 'f'), '6', 'g'), '7', 'h'), '8', 'i'), '9', 'j'), 'a', '9'), 'b', '8'), 'c', '7'), 'd', '6'), 'e', '5'), 'f', '4'), 'g', '3'), 'h', '2'), 'i', '1'), 'j', '0')
+               ELSE '1' || substr('000000000000000000000000000000000000000' || text_value, -39, 39)
+             END
+       WHERE lower(field_type) IN ('i8', 'u8', 'i32', 'u32', 'i64', 'u64', 'i128', 'u128', 'i256', 'u256', 'timepoint', 'duration')
+         AND text_value <> '' AND text_value <> '-'
+         AND (CASE WHEN substr(text_value, 1, 1) = '-' THEN substr(text_value, 2) ELSE text_value END) NOT GLOB '*[^0-9]*'
+         AND length(CASE WHEN substr(text_value, 1, 1) = '-' THEN substr(text_value, 2) ELSE text_value END) <= 39;
+      CREATE INDEX idx_typed_event_fields_decimal
+        ON typed_event_fields (field_name, decimal_value, event_id)
+        WHERE decimal_value IS NOT NULL;
+    `,
+    down: `
+      DROP INDEX IF EXISTS idx_typed_event_fields_decimal;
+      ALTER TABLE typed_event_fields DROP COLUMN decimal_value;
+    `,
+  },
+  {
+    version: 16,
+    name: 'hidden-contracts',
+    up: `
+      -- #389: contracts hidden from lists and default queries; their rows stay.
+      CREATE TABLE hidden_contracts (
+        contract_id TEXT PRIMARY KEY,
+        hidden_at   TEXT NOT NULL
+      );
+    `,
+    down: `
+      DROP TABLE IF EXISTS hidden_contracts;
+    `,
+  },
+  {
+    version: 17,
+    name: 'short-decode-errors',
+    up: `
+      -- #388: the reason a row failed to decode is kept with it, capped at 500
+      -- characters (DECODE_ERROR_MAX_LENGTH). Trim anything stored longer by an
+      -- older build, and index the failed rows so redecode and the error count
+      -- stop scanning the table.
+      UPDATE events
+         SET decode_error = substr(decode_error, 1, 499) || '…'
+       WHERE length(decode_error) > 500;
+      CREATE INDEX idx_events_decode_error ON events (id) WHERE decode_error IS NOT NULL;
+    `,
+    down: `
+      DROP INDEX IF EXISTS idx_events_decode_error;
+    `,
+  },
+  {
+    version: 18,
+    name: 'contract-ledger-index',
+    up: `
+      -- #385: "one contract, ledger range" used to walk the whole ledger range
+      -- through idx_events_ledger and filter by contract; this keeps it inside
+      -- the one contract (see docs/benchmarks.md, Query plans).
+      CREATE INDEX idx_events_contract_ledger ON events (contract_id, ledger, id);
+    `,
+    down: `
+      DROP INDEX IF EXISTS idx_events_contract_ledger;
+    `,
+  },
+  {
+    version: 19,
+    name: 'contract-metadata',
+    up: `
+      -- Current Wasm hash, first/last seen ledger and event count per
+      -- contract, maintained during ingest (#183) so /contracts can answer
+      -- without scanning events. Distinct from contract_summaries (event
+      -- counts only, no Wasm hash) and contract_specs (spec entries only).
+      CREATE TABLE contracts (
+        contract_id   TEXT    PRIMARY KEY,
+        wasm_hash     TEXT,
+        first_ledger  INTEGER NOT NULL,
+        last_ledger   INTEGER NOT NULL,
+        event_count   INTEGER NOT NULL DEFAULT 0,
+        updated_at    TEXT    NOT NULL
+      ) WITHOUT ROWID;
+
+      -- Backfill from existing events plus any already-known Wasm hash.
+      INSERT OR IGNORE INTO contracts (contract_id, wasm_hash, first_ledger, last_ledger, event_count, updated_at)
+      SELECT e.contract_id,
+             (SELECT cs.wasm_hash FROM contract_specs cs WHERE cs.contract_id = e.contract_id),
+             MIN(e.ledger), MAX(e.ledger), COUNT(*), MAX(e.ledger_closed_at)
+        FROM events e
+       GROUP BY e.contract_id;
+    `,
+    down: `DROP TABLE IF EXISTS contracts;`,
+  },
+  {
+    version: 20,
+    name: 'transaction-sources',
+    // #358: who sent each transaction, looked up with getTransaction when
+    // LENS_TX_SOURCES is on. Keyed by hash rather than added to events, since
+    // one transaction emits many events and most deployments leave this off.
+    up: `
+      CREATE TABLE transaction_sources (
+        tx_hash TEXT PRIMARY KEY,
+        source_account TEXT NOT NULL,
+        ledger INTEGER NOT NULL
+      ) WITHOUT ROWID;
+      CREATE INDEX idx_transaction_sources_account
+        ON transaction_sources (source_account, ledger);
+    `,
+    down: `
+      DROP TABLE IF EXISTS transaction_sources;
+    `,
+  },
+  {
+    version: 21,
     name: 'written-by-version',
     up: `
       -- The store package's own version at insert time (#184), so "which

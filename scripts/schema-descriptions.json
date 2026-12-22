@@ -1,0 +1,11 @@
+{
+  "events": "Decoded contract/system events, one row per RPC event id.",
+  "stream_state": "Ingest progress cursor, mirrored for the API to report indexer lag.",
+  "event_addresses": "One row per (address, position) an address appears at inside an event.",
+  "events_fts": "Trigram full-text index over topics/value, kept in sync by triggers.",
+  "contract_specs": "One row per contract whose spec has been looked up, including misses.",
+  "event_topics": "Topic positions 4 and up, scalar-rendered, same pattern as event_addresses.",
+  "contract_summaries": "Per-contract event count and first/last ledger, backfilled aggregate.",
+  "typed_event_fields": "Decoded named fields per event for equality/range filters (opt-in).",
+  "contracts": "Per-contract metadata: current Wasm hash, first/last seen ledger, event count."
+}

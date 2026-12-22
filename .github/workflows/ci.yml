@@ -104,11 +104,18 @@ jobs:
 
       - run: npm ci
 
+      - name: Install DuckDB for the Parquet export test (#391)
+        if: runner.os == 'Linux'
+        run: python3 -m pip install --user duckdb==1.1.3
+
       - name: Build all workspaces
         run: npm run build
 
       - name: Check web bundle size budget
         run: npm run check:bundle-size -w @soroban-lens/web
+
+      - name: Check docs/schema.md is up to date (#182)
+        run: node scripts/generate-schema-docs.mjs --check
 
       - name: Test all workspaces with coverage
         # Every suite runs against fixtures/testnet-events.json, so CI needs no

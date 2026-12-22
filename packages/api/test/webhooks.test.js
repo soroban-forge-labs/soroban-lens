@@ -4,7 +4,13 @@ import http from 'node:http';
 import { readFileSync } from 'node:fs';
 import { once } from 'node:events';
 import { SqliteEventStore } from '@soroban-lens/store';
-import { createApiServer, isPrivateAddress, verifyWebhookSignature } from '../dist/index.js';
+import {
+  createApiServer,
+  isPrivateAddress,
+  signWebhookPayload,
+  verifyWebhookSignature,
+  WEBHOOK_SIGNATURE_TOLERANCE_SECONDS,
+} from '../dist/index.js';
 
 const fixture = JSON.parse(readFileSync(new URL('../../../fixtures/testnet-events.json', import.meta.url), 'utf8'));
 const SAC = 'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC';
@@ -56,8 +62,8 @@ async function withReceiver(responder, run) {
   }
 }
 
-async function withApi(webhooks, run) {
-  const store = new SqliteEventStore({ path: ':memory:' });
+async function withApi(webhooks, run, storeOptions = {}) {
+  const store = new SqliteEventStore({ path: ':memory:', ...storeOptions });
   const server = createApiServer({ store, webhooks });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -307,4 +313,93 @@ test('verifyWebhookSignature rejects stale timestamps and malformed headers', ()
   const secret = 'a-secret-of-sufficient-length';
   assert.equal(verifyWebhookSignature(secret, 'garbage', '{}'), false);
   assert.equal(verifyWebhookSignature(secret, 't=1,v1=00', '{}'), false);
+});
+
+// ── #441: the timestamp is signed and sent on its own ──────────────────────
+
+test('deliveries carry X-Lens-Timestamp, and it is the signed t', async () => {
+  await withReceiver(() => ({}), async ({ received, url }) => {
+    await withApi(FAST, async ({ store, call }) => {
+      const reg = await call('POST', '/webhooks', { url, filter: { contractId: SAC } });
+      await store.insertEvents(sacEvents.slice(0, 1));
+      await waitFor(() => received.length >= 1);
+      const [r] = received;
+      const ts = r.headers['x-lens-timestamp'];
+      assert.match(ts, /^\d+$/);
+      assert.ok(Math.abs(Number(ts) - Date.now() / 1000) < 60, 'timestamp is the send time');
+      assert.match(r.headers['x-lens-signature'], new RegExp(`^t=${ts},v1=[0-9a-f]{64}$`));
+      assert.ok(
+        verifyWebhookSignature(reg.body.secret, r.headers['x-lens-signature'], r.body, { timestampHeader: ts }),
+      );
+      // The header must agree with what was signed.
+      assert.equal(
+        verifyWebhookSignature(reg.body.secret, r.headers['x-lens-signature'], r.body, {
+          timestampHeader: String(Number(ts) + 1),
+        }),
+        false,
+      );
+    });
+  });
+});
+
+test('a replayed delivery is rejected once it falls outside the tolerance window', () => {
+  const secret = 'a-secret-of-sufficient-length';
+  const body = JSON.stringify({ deliveryId: 'd1', subscriptionId: 's1', event: { id: 'e1' } });
+  const t = 1_700_000_000;
+  const header = `t=${t},v1=${signWebhookPayload(secret, t, body)}`;
+
+  assert.equal(WEBHOOK_SIGNATURE_TOLERANCE_SECONDS, 300);
+  // Fresh: accepted, including small skew either way.
+  assert.ok(verifyWebhookSignature(secret, header, body, { nowSeconds: t }));
+  assert.ok(verifyWebhookSignature(secret, header, body, { nowSeconds: t + 300 }));
+  assert.ok(verifyWebhookSignature(secret, header, body, { nowSeconds: t - 300 }));
+  // Replayed later than the window, or stamped too far in the future: rejected.
+  assert.equal(verifyWebhookSignature(secret, header, body, { nowSeconds: t + 301 }), false);
+  assert.equal(verifyWebhookSignature(secret, header, body, { nowSeconds: t - 301 }), false);
+  // A custom window, and the old positional form, still work.
+  assert.ok(verifyWebhookSignature(secret, header, body, { nowSeconds: t + 3000, toleranceSeconds: 3600 }));
+  assert.ok(verifyWebhookSignature(secret, header, body, 3600, t + 3000));
+});
+
+test('the timestamp cannot be swapped without breaking the signature', () => {
+  const secret = 'a-secret-of-sufficient-length';
+  const body = '{"deliveryId":"d1"}';
+  const t = 1_700_000_000;
+  const sig = signWebhookPayload(secret, t, body);
+  const now = t + 10_000;
+  // An attacker re-stamps a captured delivery with a fresh t but cannot re-sign it.
+  assert.equal(verifyWebhookSignature(secret, `t=${now},v1=${sig}`, body, { nowSeconds: now }), false);
+  // A body change is caught too.
+  assert.equal(verifyWebhookSignature(secret, `t=${t},v1=${sig}`, `${body} `, { nowSeconds: t }), false);
+  // Duplicate or non-numeric t is malformed.
+  assert.equal(verifyWebhookSignature(secret, `t=${t},t=${t},v1=${sig}`, body, { nowSeconds: t }), false);
+  assert.equal(verifyWebhookSignature(secret, `t=abc,v1=${sig}`, body, { nowSeconds: t }), false);
+  // Any matching v1 is enough, so a sender can dual-sign while rotating a secret.
+  const other = signWebhookPayload('another-secret-of-length', t, body);
+  assert.ok(verifyWebhookSignature(secret, `t=${t},v1=${other},v1=${sig}`, body, { nowSeconds: t }));
+});
+
+test('a webhook with a typed field filter only receives matching events', async () => {
+  const fixtureSpecs = JSON.parse(readFileSync(new URL('../../../fixtures/testnet-specs.json', import.meta.url), 'utf8')).specs;
+  const spec = fixtureSpecs.find((record) => record.contractId === SAC);
+  await withReceiver(() => ({}), async ({ received, url }) => {
+    await withApi(FAST, async ({ store, call }) => {
+      await store.saveContractSpec(spec);
+      const reg = await call('POST', '/webhooks', {
+        url,
+        filter: { typedField: 'amount', typedGte: '1000000' },
+      });
+      assert.equal(reg.res.status, 201);
+
+      await store.insertEvents(sacEvents);
+      await waitFor(() => received.length >= 1);
+      await new Promise((r) => setTimeout(r, 100));
+
+      assert.ok(received.length > 0, 'at least one event delivered');
+      assert.ok(received.every((r) => {
+        const amount = r.json.event.typed?.fields.find((f) => f.name === 'amount')?.value;
+        return typeof amount === 'string' && BigInt(amount) >= 1_000_000n;
+      }), 'every delivered event matches the typed filter');
+    });
+  }, { typedFieldIndex: true });
 });

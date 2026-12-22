@@ -54,9 +54,9 @@ test('RPC metrics include failed retries and successful calls without timing ret
     assert.equal((await client.getEvents({ filters: [], startLedger: 10 })).cursor, 'cursor');
     const text = metrics.render();
     assert.match(text, /lens_rpc_errors_total\{method="getEvents",kind="http_5xx"\} 1\n/);
-    assert.match(text, /duration_seconds_count\{method="getEvents"\} 2\n/);
+    assert.match(text, /duration_seconds_count\{method="getEvents",endpoint="127\.0\.0\.1:\d+"\} 2\n/);
     for (const method of ['getHealth', 'getLatestLedger']) {
-      assert.ok(text.includes(`duration_seconds_count{method="${method}"} 1\n`));
+      assert.match(text, new RegExp(`duration_seconds_count\\{method="${method}",endpoint="127\\.0\\.0\\.1:\\d+"\\} 1\\n`));
     }
     // No field may be a permanent empty string (#17): the window is exactly the
     // two ledgers getHealth reports, and nothing else.
