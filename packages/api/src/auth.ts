@@ -1,5 +1,6 @@
 import type { IncomingMessage } from 'node:http';
 import { createHash, timingSafeEqual } from 'node:crypto';
+import { apiKeyPrefix, verifyApiKeyHash, type ApiKeyRecord } from '@soroban-lens/store';
 
 const digest = (value: string): Buffer => createHash('sha256').update(value).digest();
 
@@ -96,14 +97,41 @@ const parseEntry = (raw: string): ApiKeyEntry | undefined => {
  */
 export class ApiKeyAuthenticator {
   readonly #entries: ApiKeyEntry[];
+  /** Hashed keys from the database (#453), grouped by prefix so a lookup hashes one or two candidates, not every key. */
+  #stored = new Map<string, ApiKeyRecord[]>();
   readonly #now: () => number;
   readonly #warningMs: number;
 
-  /** @throws when an entry's expiry cannot be read, so a typo fails at startup, not silently. */
-  constructor(keys: string[], options: ApiKeyAuthenticatorOptions = {}) {
-    this.#entries = keys.map(parseEntry).filter((e): e is ApiKeyEntry => e !== undefined);
+  /**
+   * @param storedKeys hashed keys from the database (#453); may also be passed as the second argument.
+   * @throws when an entry's expiry cannot be read, so a typo fails at startup, not silently.
+   */
+  constructor(
+    keys: string[],
+    optionsOrStoredKeys: ApiKeyAuthenticatorOptions | readonly ApiKeyRecord[] = {},
+    storedKeys: readonly ApiKeyRecord[] = [],
+  ) {
+    const options: ApiKeyAuthenticatorOptions = Array.isArray(optionsOrStoredKeys) ? {} : (optionsOrStoredKeys as ApiKeyAuthenticatorOptions);
+    if (Array.isArray(optionsOrStoredKeys)) storedKeys = optionsOrStoredKeys;
     this.#now = options.now ?? Date.now;
     this.#warningMs = options.expiryWarningMs ?? DEFAULT_KEY_EXPIRY_WARNING_MS;
+    this.#entries = keys.map(parseEntry).filter((e): e is ApiKeyEntry => e !== undefined);
+    this.setStoredKeys(storedKeys);
+  }
+
+  /**
+   * Replace the hashed keys (from `api_keys`). Called again on a refresh, so a
+   * key created or revoked with `lens keys` takes effect without a restart.
+   */
+  setStoredKeys(records: readonly ApiKeyRecord[]): void {
+    const byPrefix = new Map<string, ApiKeyRecord[]>();
+    for (const record of records) {
+      if (record.revokedAt) continue;
+      const bucket = byPrefix.get(record.prefix);
+      if (bucket) bucket.push(record);
+      else byPrefix.set(record.prefix, [record]);
+    }
+    this.#stored = byPrefix;
   }
 
   #expired(entry: ApiKeyEntry): boolean {
@@ -145,7 +173,7 @@ export class ApiKeyAuthenticator {
 
   /** Whether any key is configured. When false every request is allowed, as before auth existed. */
   get enabled(): boolean {
-    return this.#entries.length > 0;
+    return this.#entries.length > 0 || this.#stored.size > 0;
   }
 
   /** `X-API-Key: <key>` or `Authorization: Bearer <key>`. */
@@ -172,6 +200,14 @@ export class ApiKeyAuthenticator {
     let match: ApiKeyEntry | undefined;
     for (const entry of this.#entries) {
       if (timingSafeEqual(entry.digest, candidate)) match = entry;
+    }
+    if (match) return match;
+    // Stored keys: the prefix narrows to (almost always) one record, then the
+    // salted hash is compared in constant time.
+    for (const record of this.#stored.get(apiKeyPrefix(presented)) ?? []) {
+      if (verifyApiKeyHash(presented, record.salt, record.hash)) {
+        match = { name: record.name, digest: candidate, scope: record.scope };
+      }
     }
     return match;
   }

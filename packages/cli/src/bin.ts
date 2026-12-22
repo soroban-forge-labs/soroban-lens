@@ -18,14 +18,14 @@ import {
   importArchive,
   exportParquet,
 } from '@soroban-lens/store';
-import type { EventStore } from '@soroban-lens/store';
-import type { ContractSpecRecord, EventQuery, RawEventInput } from '@soroban-lens/store';
+import type { EventStore, ContractSpecRecord, EventQuery, RawEventInput } from '@soroban-lens/store';
 import { resolveConfig, describeConfig } from './config.js';
 import { formatReport, runDoctor } from './doctor.js';
 import { applyFixes, formatFixes } from './fix.js';
 import { buildTailQuery, followEvents, formatEvent, formatEventJson, TailUsageError, wantsColor } from './tail.js';
 import { runIndexer } from './indexer.js';
 import { restoreBackup } from './backup.js';
+import { runKeys } from './keys.js';
 import { assertContractIds, isContractId, CONTRACT_ID_HINT, loadContractIdsFromFile, ContractFileParseError } from '@soroban-lens/ingest';
 import {
   describeSpecRecord,
@@ -72,6 +72,10 @@ Usage:
   lens spec fetch -c <id>            Look a contract's spec up on-chain now (refreshes it).
   lens spec refresh [--only-missing] Re-fetch every stored contract's spec (or only the missing ones).
   lens spec import -c <id> <wasm>    Use a local Wasm build's spec for a contract.
+  lens keys create <name> [--scope read|admin]
+                                     New API key, stored hashed; printed once.
+  lens keys list|revoke <name>       Stored keys (never shown again) / stop one working.
+  lens keys import                   Store the LENS_API_KEYS entries hashed (migration).
   lens config [options]              Print each resolved setting, its value and where it came from
                                      (flag, env or default).
   lens completion [bash|zsh|fish]    Generate shell auto-completion script.
@@ -214,6 +218,7 @@ async function main(argv: string[]): Promise<number> {
       'from-time': { type: 'string' },
       'to-time': { type: 'string' },
       json: { type: 'boolean' },
+      scope: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
     allowPositionals: true, // 'export <path>', 'import <path>', 'completion <shell>'
@@ -1093,6 +1098,16 @@ async function main(argv: string[]): Promise<number> {
       }
     }
 
+    case 'keys': {
+      return runKeys(
+        config.dbPath,
+        positionals[0],
+        positionals.slice(1),
+        { ...(values.scope !== undefined ? { scope: values.scope } : {}), json: values.json === true },
+        { out: (t) => process.stdout.write(t), err: (t) => process.stderr.write(t) },
+      );
+    }
+
     case 'config': {
       process.stdout.write(`${describeConfig(config).text}\n`);
       return 0;
@@ -1117,6 +1132,7 @@ function generateCompletion(shell: string): string {
   local cur prev commands options
   cur="\${COMP_WORDS[COMP_CWORD]}"
   prev="\${COMP_WORDS[COMP_CWORD-1]}"
+  commands="doctor index seed stats tail prune redecode verify migrate export import backup restore spec keys completion config"
   commands="doctor index seed stats tail prune redecode verify migrate export import backup restore spec completion config store"
   commands="doctor index seed stats tail prune redecode verify rollup store archive contract migrate export import backup restore spec completion config"
   options="-c --contract -n --network -r --rpc-url -d --db --data-dir --start-ledger --page-size --page-size-min --page-size-max --reorg-depth --poll-interval --once --max-events --fixture --before-ledger --force --fix --topic --address --tx-hash --search --successful-only --from-ledger --to-ledger --from-time --to-time --json --only-missing --concurrency --end-ledger --type -h --help"
@@ -1162,6 +1178,7 @@ _lens() {
     'export:Write an NDJSON snapshot'
     'import:Load an NDJSON snapshot'
     'spec:Contract specs for typed decoding (list|fetch|refresh|import)'
+    'keys:API keys stored hashed (create|list|revoke|import)'
     'config:Print the resolved configuration'
     'completion:Generate shell autocompletions'
   )
@@ -1175,6 +1192,7 @@ compdef _lens lens`;
     case 'fish':
       return `complete -c lens -f
 complete -c lens -n "__fish_use_subcommand" -a doctor -d "Preflight checks"
+complete -c lens -n "__fish_use_subcommand" -a keys -d "API keys stored hashed"
 complete -c lens -n "__fish_use_subcommand" -a index -d "Run the indexer pipeline"
 complete -c lens -n "__fish_use_subcommand" -a seed -d "Load testnet events fixture"
 complete -c lens -n "__fish_use_subcommand" -a stats -d "Print database statistics"

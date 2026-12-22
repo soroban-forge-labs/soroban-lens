@@ -275,6 +275,28 @@ export const POSTGRES_MIGRATIONS: PostgresMigration[] = [
     `,
   },
   {
+    // #453: see the SQLite migration of the same version.
+    version: 14,
+    name: 'hashed-api-keys',
+    up: `
+      CREATE TABLE api_keys (
+        id         BIGSERIAL PRIMARY KEY,
+        name       TEXT NOT NULL,
+        prefix     TEXT NOT NULL,
+        salt       TEXT NOT NULL,
+        hash       TEXT NOT NULL,
+        scope      TEXT NOT NULL CHECK (scope IN ('read', 'admin')),
+        created_at TEXT NOT NULL,
+        revoked_at TEXT
+      );
+      CREATE INDEX idx_api_keys_prefix ON api_keys (prefix);
+      CREATE UNIQUE INDEX idx_api_keys_active_name ON api_keys (name) WHERE revoked_at IS NULL;
+    `,
+    down: `
+      DROP TABLE IF EXISTS api_keys;
+    `,
+  },
+  {
     // #451: see the SQLite migration of the same version.
     version: 13,
     name: 'admin-audit-log',

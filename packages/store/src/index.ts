@@ -115,6 +115,15 @@ export {
 export type { EventStoreSuiteOptions } from './testing.js';
 
 export { MIGRATIONS, LATEST_SCHEMA_VERSION } from './schema.js';
+export {
+  SqliteApiKeyStore,
+  apiKeyPrefix,
+  generateApiKey,
+  hashApiKey,
+  verifyApiKeyHash,
+  API_KEY_PREFIX_LENGTH,
+} from './api-keys.js';
+export type { ApiKeyRecord, StoredApiKey, CreatedApiKey, ImportedApiKey, ApiKeyStoreScope } from './api-keys.js';
 export { SqliteAdminAuditLog, MemoryAdminAuditLog, MAX_AUDIT_PAGE } from './audit-log.js';
 export type { AdminAuditLog, AdminAuditEntry, AdminAuditInput, AdminAuditQuery, AdminAuditPage } from './audit-log.js';
 export { createLogger, formatRecord, resolveLogFormat } from './logger.js';

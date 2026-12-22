@@ -49,6 +49,9 @@ import {
 import { executeGraphQL, prepareSubscription, type GraphQLOptions, type GraphQLRequest } from './graphql.js';
 import { WebhookManager, type WebhookOptions } from './webhooks.js';
 import { ApiKeyAuthenticator, type ApiKeyAuthenticatorOptions } from './auth.js';
+import { CidrList, resolveClientIp, type ProxyTrust } from './net.js';
+import { traceStore, type LensSpan, type LensTracer } from './tracing.js';
+import type { ApiKeyRecord } from '@soroban-lens/store';
 import { TokenBucketLimiter, clientKey, type RateLimitOptions } from './rate-limit.js';
 import { EventStreamHub, type EventStreamOptions } from './stream.js';
 import { routeLabel, UNMATCHED_ROUTE, type ApiMetrics } from './metrics.js';
@@ -97,6 +100,26 @@ export interface ApiServerOptions {
    * behind a proxy that sets it; the header is otherwise client-controlled.
    */
   trustProxy?: boolean;
+  /**
+   * Peers allowed to set `X-Forwarded-For` (#455): addresses, CIDRs or the
+   * aliases `loopback`, `private`, `linklocal`. The header is read only when
+   * the direct peer is one of them, and is then walked right to left past
+   * every trusted hop. Takes precedence over `trustProxy`.
+   */
+  trustedProxies?: string[] | CidrList;
+  /**
+   * When set, admin routes (webhook management, `/admin/*`) answer only to
+   * clients inside these networks (#454); anyone else gets 403 before the key
+   * is even checked. Uses the client address after `trustedProxies`.
+   */
+  adminAllowlist?: string[] | CidrList;
+  /** Hashed keys from the `api_keys` table (#453), checked alongside `apiKeys`. */
+  storedApiKeys?: readonly ApiKeyRecord[];
+  /** Called every `storedApiKeysRefreshMs` (default 30 s) to pick up keys created or revoked with `lens keys`. */
+  loadStoredApiKeys?: () => readonly ApiKeyRecord[];
+  storedApiKeysRefreshMs?: number;
+  /** OpenTelemetry tracer (#456); see `startTracing`. Absent means no tracing and no overhead. */
+  tracer?: LensTracer;
   /**
    * Most events one NDJSON response may carry (#180). Past it the stream stops
    * and its trailer line says `capped: true`. Defaults to 1,000,000.
@@ -245,6 +268,8 @@ interface Route {
   exemptFromSchemaCheck?: boolean;
   /** Open to everyone: skips the rate limiter and API-key check (#43). */
   public?: boolean;
+  /** Manages the instance rather than reading events: needs an admin-scoped key and passes the admin allowlist (#454). */
+  admin?: boolean;
   /**
    * Carries an `ETag` and answers `If-None-Match` with 304 (#47). Such a route
    * is sent `Cache-Control: no-cache` — store it, but revalidate every time —
@@ -870,6 +895,7 @@ const routes: Route[] = [
   {
     method: 'POST',
     pattern: /^\/webhooks$/,
+    admin: true,
     handler: async (ctx) => {
       const manager = requireWebhooks(ctx.webhooks, ctx.headers);
       const created = await manager.register(await ctx.readJson());
@@ -880,6 +906,7 @@ const routes: Route[] = [
   {
     method: 'GET',
     pattern: /^\/webhooks$/,
+    admin: true,
     handler: async ({ webhooks, headers }) => {
       return { body: { webhooks: requireWebhooks(webhooks, headers).list() } };
     },
@@ -887,6 +914,7 @@ const routes: Route[] = [
   {
     method: 'GET',
     pattern: /^\/webhooks\/([^/]+)$/,
+    admin: true,
     handler: async ({ params, webhooks, headers }) => {
       return { body: requireWebhooks(webhooks, headers).get(decodeURIComponent(params[0] as string)) };
     },
@@ -951,6 +979,7 @@ const routes: Route[] = [
     // was down for longer than the retry window finds out what it missed.
     method: 'GET',
     pattern: /^\/webhooks\/([^/]+)\/dead-letters$/,
+    admin: true,
     handler: async ({ params, webhooks, headers }) => {
       const id = decodeURIComponent(params[0] as string);
       return { body: { deadLetters: requireWebhooks(webhooks, headers).deadLetters(id) } };
@@ -1254,17 +1283,40 @@ function matchesEntityTag(header: string | string[] | undefined, etag: string): 
  * content negotiation, that is the moment to reach for a framework.
  */
 export function createApiServer(options: ApiServerOptions): Server {
-  const { store } = options;
+  // Traced only when a tracer is given (#456): otherwise the store is used
+  // as is and tracing costs nothing.
+  const store = options.tracer ? traceStore(options.store, options.tracer) : options.store;
+  const tracer = options.tracer;
   const log = options.log ?? { debug() {}, info() {}, warn() {}, error() {} };
   const corsOrigin = options.corsOrigin ?? '*';
   // A comma-separated list: echo the request's Origin only when it is listed.
   const corsAllowed = corsOrigin.split(',').map((o) => o.trim()).filter(Boolean);
   const corsAny = corsAllowed.includes('*');
   const limiter = options.rateLimit ? new TokenBucketLimiter(options.rateLimit) : undefined;
-  const auth = new ApiKeyAuthenticator(options.apiKeys ?? [], options.apiKeyOptions);
+  const auth = new ApiKeyAuthenticator(
+    options.apiKeys ?? [],
+    options.apiKeyOptions ?? {},
+    options.storedApiKeys ?? options.loadStoredApiKeys?.() ?? [],
+  );
   const audit = options.auditLog ?? new MemoryAdminAuditLog();
   const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
-  const trustProxy = options.trustProxy ?? false;
+  const asCidrs = (v: string[] | CidrList | undefined): CidrList | undefined =>
+    v === undefined ? undefined : v instanceof CidrList ? v : new CidrList(v);
+  const trustedProxies = asCidrs(options.trustedProxies);
+  const trustProxy: ProxyTrust = trustedProxies && trustedProxies.size > 0 ? trustedProxies : options.trustProxy ? 'all' : undefined;
+  const adminAllowlist = asCidrs(options.adminAllowlist);
+  let keyRefresh: NodeJS.Timeout | undefined;
+  if (options.loadStoredApiKeys) {
+    const load = options.loadStoredApiKeys;
+    keyRefresh = setInterval(() => {
+      try {
+        auth.setStoredKeys(load());
+      } catch (error) {
+        log.warn('api_keys_refresh_failed', 'could not refresh API keys; keeping the previous set', { error: error instanceof Error ? error.message : String(error) });
+      }
+    }, options.storedApiKeysRefreshMs ?? 30_000);
+    keyRefresh.unref();
+  }
   const resolve = createContractResolver(options.contractLabels);
   const slowRequestMs = options.slowRequestMs ?? DEFAULT_SLOW_REQUEST_MS;
   const queryTimeoutMs = options.queryTimeoutMs;
@@ -1297,12 +1349,34 @@ export function createApiServer(options: ApiServerOptions): Server {
   const closeServer = server.close.bind(server);
   server.close = ((callback?: (err?: Error) => void) => {
     streams.closeAll();
+    if (keyRefresh) clearInterval(keyRefresh);
     return closeServer(callback);
   }) as Server['close'];
 
   return server;
 
-  async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (!tracer) return handleRequest(req, res);
+    const method = req.method ?? 'GET';
+    const path = (req.url ?? '/').split('?')[0] ?? '/';
+    return tracer.span(
+      `${method}`,
+      { 'http.request.method': method, 'url.path': path },
+      (span) =>
+        // The span lasts until the response is finished (or the client goes),
+        // not just until the handler returns: streams outlive their handler.
+        new Promise<void>((resolve) => {
+          res.once('close', () => {
+            span.setAttribute('http.response.status_code', res.statusCode);
+            resolve();
+          });
+          void handleRequest(req, res, span);
+        }),
+      req.headers,
+    );
+  }
+
+  async function handleRequest(req: IncomingMessage, res: ServerResponse, span?: LensSpan): Promise<void> {
     active.add(res);
     res.once('close', () => active.delete(res));
     // While draining, tell keep-alive clients to reconnect elsewhere instead of
@@ -1398,6 +1472,10 @@ export function createApiServer(options: ApiServerOptions): Server {
       // a 405 does too, since the path is known even when the method is not.
       const labelled = candidates.find((r) => r.method === method) ?? candidates[0];
       if (labelled) metricsRoute = routeLabel(labelled.pattern);
+      if (span && labelled) {
+        span.updateName(`${req.method} ${metricsRoute}`);
+        span.setAttribute('http.route', metricsRoute);
+      }
 
       // The unversioned paths are on their way out (#460): say so on every
       // response from one, errors included, and point at the /v1 equivalent.
@@ -1422,6 +1500,16 @@ export function createApiServer(options: ApiServerOptions): Server {
             );
           }
         }
+        // Admin routes: the network check comes first and gives nothing away
+        // about keys; the scope check follows the ordinary key check.
+        const adminRoute = candidates.some((r) => r.admin) || path.startsWith('/admin/');
+        if (adminRoute && adminAllowlist && adminAllowlist.size > 0) {
+          const ip = resolveClientIp(req, trustProxy);
+          if (!adminAllowlist.has(ip)) {
+            log.warn('admin_forbidden', `admin route ${path} refused: ${ip} is outside LENS_ADMIN_ALLOWLIST`, { path, ip });
+            throw ApiError.forbidden('Admin routes are not reachable from this address.');
+          }
+        }
         const check = auth.check(req);
         if (!check.ok) {
           throw ApiError.unauthorized(
@@ -1431,6 +1519,9 @@ export function createApiServer(options: ApiServerOptions): Server {
                 ? 'The API key is not valid.'
                 : 'This instance requires an API key: send X-API-Key or Authorization: Bearer <key>.',
           );
+        }
+        if (adminRoute && auth.enabled && !auth.hasScope(req, 'admin')) {
+          throw ApiError.forbidden('This route needs an admin-scoped API key.');
         }
       }
 

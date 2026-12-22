@@ -375,6 +375,31 @@ export const MIGRATIONS: Migration[] = [
     `,
   },
   {
+    // #453: API keys kept as a salted SHA-256 hash plus a short prefix, never
+    // the key. The prefix is what a person sees to tell keys apart, and the
+    // index that makes a lookup one probe instead of a scan. (v13 is reserved
+    // by the admin audit log, #451; gaps are fine, the runner applies by set.)
+    version: 14,
+    name: 'hashed-api-keys',
+    up: `
+      CREATE TABLE api_keys (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        name       TEXT NOT NULL,
+        prefix     TEXT NOT NULL,
+        salt       TEXT NOT NULL,
+        hash       TEXT NOT NULL,
+        scope      TEXT NOT NULL CHECK (scope IN ('read', 'admin')),
+        created_at TEXT NOT NULL,
+        revoked_at TEXT
+      );
+      CREATE INDEX idx_api_keys_prefix ON api_keys (prefix);
+      CREATE UNIQUE INDEX idx_api_keys_active_name ON api_keys (name) WHERE revoked_at IS NULL;
+    `,
+    down: `
+      DROP TABLE IF EXISTS api_keys;
+    `,
+  },
+  {
     // #451: a record of every admin action (webhook created, deleted, …): who
     // (the API key's name, never the key), what, on what, and when. Written by
     // `SqliteAdminAuditLog`, the API's one narrow writer; read by

@@ -1770,6 +1770,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           }
         },
         "parameters": [
@@ -1846,6 +1849,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           }
         },
         "parameters": [
@@ -1917,6 +1923,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           }
         }
       },
@@ -1983,6 +1992,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           }
         }
       }
@@ -2054,6 +2066,9 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           }
         }
       }
@@ -3213,7 +3228,7 @@
         }
       },
       "Forbidden": {
-        "description": "The API key is valid but lacks the scope this route needs (`admin`).",
+        "description": "The request is not allowed: an admin route called with a `read`-scoped API key, or from an address outside `LENS_ADMIN_ALLOWLIST`.",
         "content": {
           "application/json": {
             "schema": {
