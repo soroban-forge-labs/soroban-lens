@@ -104,6 +104,8 @@ export const es: Partial<Catalogue> = {
   detailPositionValue: 'tx {txIndex} / op {opIndex}',
   typedSourceBuiltIn: 'decodificado con la especificaci\u00f3n integrada de Stellar Asset Contract',
   typedSourceOwn: 'decodificado con la especificaci\u00f3n del propio contrato',
+  typedSourceWasm: 'decodificado con la especificaci\u00f3n del propio contrato, Wasm {hash}',
+  typedWasmHashTitle: 'La versi\u00f3n de Wasm vigente en este ledger: {hash}',
   topicsHeading: 'Temas',
   valueHeading: 'Valor',
   rawXdr: 'XDR sin procesar',

@@ -10,11 +10,28 @@ import {
 } from '@soroban-lens/ingest';
 
 /** Everything the CLI needs, resolved from flags then environment then file then defaults. */
+export interface RetentionPolicy {
+  /** Delete events whose ledger closed more than this many days ago. */
+  olderThanDays?: number;
+  /** Delete events below this ledger. */
+  beforeLedger?: number;
+}
+
+export interface ContractConfigEntry {
+  id: string;
+  /** Per-contract retention overriding the global policy. */
+  retention?: RetentionPolicy;
+}
+
 export interface LensConfig {
   network: NetworkConfig;
   rpcUrls: string[];
   archiveUrl: string | undefined;
   contractIds: string[];
+  /** Per-contract config entries (including optional retention overrides). */
+  contracts: ContractConfigEntry[];
+  /** Global retention policy applied when no per-contract override exists. */
+  retention: RetentionPolicy | undefined;
   dbPath: string;
   dataDir: string;
   apiPort: number;
@@ -24,6 +41,12 @@ export interface LensConfig {
    * the indexer stops once it reaches this ledger instead of following the tip.
    */
   endLedger: number | undefined;
+  /**
+   * Start streams that have no saved cursor at the node's latest ledger
+   * instead of backfilling from retention (#361). `LENS_FROM_NOW` or the
+   * `--from-now` flag; mutually exclusive with `startLedger`.
+   */
+  fromNow: boolean;
   /**
    * Topic filters, from `--topic` / `LENS_TOPIC` / `LENS_TOPICS`. Empty means
    * every event. Parsed and validated by the ingest package so `lens index`
@@ -62,6 +85,24 @@ export interface LensConfig {
   maxConsecutiveFailures: number;
   /** Extra headers for every RPC request. Values are secrets — never log them. */
   rpcHeaders: Record<string, string>;
+  /**
+   * Path to a PEM CA bundle used to verify the RPC endpoint's TLS certificate
+   * (#378). Undefined falls back to Node's default trust store, which honours
+   * `NODE_EXTRA_CA_CERTS`.
+   */
+  rpcCaFile: string | undefined;
+  /**
+   * Per-request RPC timeout in milliseconds, separate from the retry budget
+   * (#379). A request that exceeds it is aborted and counted as a retryable
+   * error. `LENS_RPC_REQUEST_TIMEOUT_MS`, default 30 000.
+   */
+  rpcRequestTimeoutMs: number;
+  /**
+   * How often to log a per-stream summary line (events indexed, current ledger
+   * and lag) at `info` level (#380). `LENS_SUMMARY_INTERVAL_MS`, default
+   * 300 000 (5 minutes); 0 disables the heartbeat.
+   */
+  summaryIntervalMs: number;
   /** Retry tuning passed straight to the ingest client. */
   retry: { attempts: number; baseDelayMs: number; maxDelayMs: number };
   /**
@@ -83,8 +124,14 @@ export interface LensConfig {
    * `LENS_MAX_DB_SIZE_BYTES`.
    */
   maxDbSizeBytes: number | undefined;
-  /** How often the indexer checks the size target, in milliseconds. `LENS_PRIUN_INTERVAL_MS`. */
+  /** How often the indexer checks the size target, in milliseconds. `LENS_PRUNE_INTERVAL_MS`. */
   pruneIntervalMs: number;
+  /**
+   * Shard assignment for this indexer process (#365), from `--shard N/M` /
+   * `LENS_SHARD`. When set, only streams whose stable hash mod `count` equals
+   * `index` are handled. Undefined means this process handles every stream.
+   */
+  shard: { index: number; count: number } | undefined;
   /**
    * Where each resolved key came from — `flag`, `env`, `file`, or `default`.
    * Populated by `resolveConfig` so `lens config` can show the winning source
@@ -112,6 +159,7 @@ export interface ConfigOverrides {
   port?: number | undefined;
   startLedger?: number | undefined;
   endLedger?: number | undefined;
+  fromNow?: boolean | undefined;
   topic?: string[] | undefined;
   type?: string | undefined;
   pageSize?: number | undefined;
@@ -121,11 +169,15 @@ export interface ConfigOverrides {
   pollInterval?: number | undefined;
   maxPollInterval?: number | undefined;
   rpcHeaders?: string[] | undefined;
+  rpcCaFile?: string | undefined;
+  rpcRequestTimeout?: number | undefined;
+  summaryInterval?: number | undefined;
   retryAttempts?: number | undefined;
   retryBaseDelay?: number | undefined;
   retryMaxDelay?: number | undefined;
   maxDbSize?: number | undefined;
   pruneInterval?: number | undefined;
+  shard?: string | undefined;
 }
 
 /**
@@ -141,6 +193,13 @@ export interface LensConfigFile {
   archiveUrl?: string;
   /** Contract ids, or entries that also set the contract's own poll interval (#347). */
   contractIds?: Array<string | ContractConfigEntry>;
+  /**
+   * Contracts to index. Each entry may be a plain contract id string or an
+   * object with an optional per-contract retention override.
+   */
+  contracts?: Array<string | { id: string; retention?: RetentionPolicy }>;
+  /** Global retention policy used when a contract has no per-contract override. */
+  retention?: RetentionPolicy;
   dbPath?: string;
   dataDir?: string;
   apiPort?: number;
@@ -154,6 +213,9 @@ export interface LensConfigFile {
   pollJitter?: boolean;
   maxConsecutiveFailures?: number;
   rpcHeaders?: string[];
+  rpcCaFile?: string;
+  rpcRequestTimeoutMs?: number;
+  summaryIntervalMs?: number;
   retryAttempts?: number;
   retryBaseDelayMs?: number;
   retryMaxDelayMs?: number;
@@ -161,6 +223,7 @@ export interface LensConfigFile {
   clockSkewThresholdSeconds?: number;
   maxDbSizeBytes?: number;
   pruneIntervalMs?: number;
+  shard?: string;
 }
 
 /**
@@ -237,12 +300,14 @@ export function loadConfigFile(
 }
 
 /** Keys accepted in `lens.config.json`, with their expected JSON type. */
-const CONFIG_FILE_KEYS: Record<keyof LensConfigFile, 'string' | 'number' | 'boolean' | 'string[]' | 'contracts'> = {
+const CONFIG_FILE_KEYS: Record<keyof LensConfigFile, 'string' | 'number' | 'boolean' | 'string[]' | 'object' | 'contracts'> = {
   network: 'string',
   rpcUrl: 'string',
   rpcUrls: 'string[]',
   archiveUrl: 'string',
   contractIds: 'contracts',
+  contracts: 'object',
+  retention: 'object',
   dbPath: 'string',
   dataDir: 'string',
   apiPort: 'number',
@@ -256,6 +321,9 @@ const CONFIG_FILE_KEYS: Record<keyof LensConfigFile, 'string' | 'number' | 'bool
   pollJitter: 'boolean',
   maxConsecutiveFailures: 'number',
   rpcHeaders: 'string[]',
+  rpcCaFile: 'string',
+  rpcRequestTimeoutMs: 'number',
+  summaryIntervalMs: 'number',
   retryAttempts: 'number',
   retryBaseDelayMs: 'number',
   retryMaxDelayMs: 'number',
@@ -263,7 +331,29 @@ const CONFIG_FILE_KEYS: Record<keyof LensConfigFile, 'string' | 'number' | 'bool
   clockSkewThresholdSeconds: 'number',
   maxDbSizeBytes: 'number',
   pruneIntervalMs: 'number',
+  shard: 'string',
 };
+
+function validateRetentionPolicy(value: unknown, at: string, errors: string[]): void {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    errors.push(`"${at}" must be an object`);
+    return;
+  }
+  const obj = value as Record<string, unknown>;
+  for (const [k, v] of Object.entries(obj)) {
+    if (k !== 'olderThanDays' && k !== 'beforeLedger') {
+      errors.push(`unknown key "${at}.${k}"`);
+      continue;
+    }
+    if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) {
+      errors.push(`"${at}.${k}" must be a positive number`);
+    }
+  }
+}
+/** Numeric config keys that must be strictly positive when set. */
+const POSITIVE_NUMBER_KEYS = new Set<keyof LensConfigFile>(['rpcRequestTimeoutMs']);
+/** Numeric config keys that must be zero or greater when set. */
+const NON_NEGATIVE_NUMBER_KEYS = new Set<keyof LensConfigFile>(['summaryIntervalMs']);
 
 /**
  * Validate a parsed config file against the published schema. Returns a list
@@ -279,6 +369,32 @@ export function validateConfigFile(value: Record<string, unknown>): string[] {
       continue;
     }
     if (raw === undefined) continue;
+    if (key === 'contracts') {
+      if (!Array.isArray(raw)) {
+        errors.push('"contracts" must be an array');
+        continue;
+      }
+      raw.forEach((entry, i) => {
+        if (typeof entry === 'string') return;
+        if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+          errors.push(`"contracts[${i}]" must be a string or object`);
+          return;
+        }
+        const obj = entry as Record<string, unknown>;
+        if (typeof obj.id !== 'string' || obj.id.trim() === '') {
+          errors.push(`"contracts[${i}].id" must be a non-empty string`);
+        }
+        for (const k of Object.keys(obj)) {
+          if (k !== 'id' && k !== 'retention') errors.push(`unknown key "contracts[${i}].${k}"`);
+        }
+        if (obj.retention !== undefined) validateRetentionPolicy(obj.retention, `contracts[${i}].retention`, errors);
+      });
+      continue;
+    }
+    if (key === 'retention') {
+      validateRetentionPolicy(raw, 'retention', errors);
+      continue;
+    }
     if (expected === 'contracts') {
       errors.push(...validateContractEntries(key, raw));
     } else if (expected === 'string[]') {
@@ -288,6 +404,10 @@ export function validateConfigFile(value: Record<string, unknown>): string[] {
     } else if (expected === 'number') {
       if (typeof raw !== 'number' || !Number.isFinite(raw)) {
         errors.push(`"${key}" must be a number`);
+      } else if (POSITIVE_NUMBER_KEYS.has(key as keyof LensConfigFile) && raw <= 0) {
+        errors.push(`"${key}" must be greater than 0`);
+      } else if (NON_NEGATIVE_NUMBER_KEYS.has(key as keyof LensConfigFile) && raw < 0) {
+        errors.push(`"${key}" must be 0 or greater`);
       }
     } else if (typeof raw !== expected) {
       errors.push(`"${key}" must be a ${expected}`);
@@ -387,13 +507,31 @@ export function resolveConfig(
   const fileContracts = (file.contractIds ?? []).map((entry) =>
     typeof entry === 'string' ? { id: entry } : entry,
   );
+
+  const fileContractEntries: ContractConfigEntry[] = Array.isArray(file.contracts)
+    ? (file.contracts as Array<string | { id: string; retention?: RetentionPolicy }>).map((entry) =>
+        typeof entry === 'string' ? { id: entry } : { id: entry.id, ...(entry.retention ? { retention: entry.retention } : {}) },
+      )
+    : [];
+  const fileContractIds = fileContractEntries.length > 0
+    ? fileContractEntries.map((c) => c.id)
+    : file.contractIds !== undefined
+      ? fileContracts.map((entry) => entry.id)
+      : undefined;
+
   const contractIds = pick<string[]>(
     'contractIds',
     contractIdsFlag,
     contractIdsEnv.length > 0 ? contractIdsEnv : undefined,
-    file.contractIds !== undefined ? fileContracts.map((entry) => entry.id) : undefined,
+    fileContractIds,
     [],
   );
+  const contracts: ContractConfigEntry[] =
+    fileContractEntries.length > 0
+      ? fileContractEntries.filter((c) => contractIds.includes(c.id)).concat(
+          contractIds.filter((id) => !fileContractEntries.some((c) => c.id === id)).map((id) => ({ id })),
+        )
+      : contractIds.map((id) => ({ id }));
   // A per-contract interval lives on the file's entry, so it applies whenever
   // that contract is indexed — including when the list itself came from a
   // flag or the environment — and is ignored for contracts not being indexed.
@@ -405,6 +543,10 @@ export function resolveConfig(
     }
   }
   if (Object.keys(streamPollIntervalMs).length > 0) sources.streamPollIntervalMs = 'file';
+
+  const retention = file.retention && (file.retention.olderThanDays !== undefined || file.retention.beforeLedger !== undefined)
+    ? { ...file.retention }
+    : undefined;
 
   const pollIntervalMs = pick(
     'pollIntervalMs',
@@ -469,6 +611,36 @@ export function resolveConfig(
     sources.rpcHeaders = source as ConfigSources[string];
   }
 
+  if (retention !== undefined) sources.retention = 'file';
+  const rpcCaFileRaw = pick(
+    'rpcCaFile',
+    overrides.rpcCaFile,
+    env.LENS_RPC_CA_FILE,
+    file.rpcCaFile,
+    undefined as string | undefined,
+  );
+  const rpcCaFile = rpcCaFileRaw !== undefined && rpcCaFileRaw.trim() !== ''
+    ? resolvePath(cwd, rpcCaFileRaw.trim())
+    : undefined;
+
+  const rpcRequestTimeoutEnv = optionalNumber(env.LENS_RPC_REQUEST_TIMEOUT_MS);
+  const rpcRequestTimeoutMs = pick(
+    'rpcRequestTimeoutMs',
+    overrides.rpcRequestTimeout,
+    rpcRequestTimeoutEnv !== undefined && rpcRequestTimeoutEnv > 0 ? rpcRequestTimeoutEnv : undefined,
+    file.rpcRequestTimeoutMs !== undefined && file.rpcRequestTimeoutMs > 0 ? file.rpcRequestTimeoutMs : undefined,
+    30_000,
+  );
+
+  const summaryIntervalEnv = optionalNumber(env.LENS_SUMMARY_INTERVAL_MS);
+  const summaryIntervalMs = pick(
+    'summaryIntervalMs',
+    overrides.summaryInterval,
+    summaryIntervalEnv !== undefined && summaryIntervalEnv >= 0 ? summaryIntervalEnv : undefined,
+    file.summaryIntervalMs !== undefined && file.summaryIntervalMs >= 0 ? file.summaryIntervalMs : undefined,
+    300_000,
+  );
+
   return {
     network: resolveNetwork(networkName, rpcUrls[0]),
     rpcUrls,
@@ -480,6 +652,8 @@ export function resolveConfig(
       undefined as string | undefined,
     ),
     contractIds,
+    contracts,
+    retention,
     dbPath: pick('dbPath', overrides.db, env.LENS_DB_PATH, file.dbPath, './data/lens.db'),
     dataDir: pick('dataDir', overrides.dataDir, env.LENS_DATA_DIR, file.dataDir, './data'),
     apiPort: pick('apiPort', overrides.port, optionalNumber(env.LENS_API_PORT), file.apiPort, 8080),
@@ -491,6 +665,7 @@ export function resolveConfig(
       undefined as number | undefined,
     ),
     endLedger: overrides.endLedger ?? optionalNumber(env.LENS_END_LEDGER),
+    fromNow: resolveFromNow(overrides.fromNow, env.LENS_FROM_NOW, overrides.startLedger ?? optionalNumber(env.LENS_START_LEDGER)),
     topics: parseTopicFilters(overrides.topic ?? splitList(env.LENS_TOPIC), splitList(env.LENS_TOPICS)) ?? [],
     eventType: resolveEventType(overrides.type ?? env.LENS_EVENT_TYPE),
     pageSize,
@@ -508,6 +683,9 @@ export function resolveConfig(
       0,
     ),
     rpcHeaders,
+    rpcCaFile,
+    rpcRequestTimeoutMs,
+    summaryIntervalMs,
     retry: {
       attempts: pick(
         'retryAttempts',
@@ -554,6 +732,15 @@ export function resolveConfig(
       file.pruneIntervalMs,
       60_000,
     ),
+    shard: parseShard(
+      pick(
+        'shard',
+        overrides.shard,
+        env.LENS_SHARD,
+        file.shard,
+        undefined as string | undefined,
+      ),
+    ),
     sources,
     configFile,
   };
@@ -571,6 +758,48 @@ function pageSizeBounds(
 ): { min: number; max: number } | undefined {
   if (min === undefined && max === undefined) return undefined;
   return { min: min ?? Math.min(pageSize, max ?? pageSize), max: max ?? Math.max(pageSize, min ?? pageSize) };
+}
+
+/**
+ * Parse a `--shard N/M` value into a zero-based shard index and a shard count.
+ * Returns undefined when the value is absent or empty. Throws a descriptive
+ * error for malformed values, non-integers, `M < 1`, or `N >= M`.
+ */
+export function parseShard(value: string | undefined): { index: number; count: number } | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  if (trimmed === '') return undefined;
+  const match = /^(-?\d+)\s*\/\s*(-?\d+)$/.exec(trimmed);
+  if (match === null) {
+    throw new Error(`invalid shard "${value}": expected N/M (e.g. 0/4)`);
+  }
+  const index = Number(match[1]);
+  const count = Number(match[2]);
+  if (!Number.isInteger(index) || !Number.isInteger(count)) {
+    throw new Error(`invalid shard "${value}": N and M must be integers`);
+  }
+  if (count < 1) {
+    throw new Error(`invalid shard "${value}": M must be at least 1`);
+  }
+  if (index < 0 || index >= count) {
+    throw new Error(`invalid shard "${value}": N must be between 0 and ${count - 1}`);
+  }
+  return { index, count };
+}
+
+/**
+ * Resolve --from-now: a per-run flag (no config-file key), and contradictory
+ * with --start-ledger. `startLedger` is whatever the caller already resolved,
+ * so the check catches a flag/env mix as well as both being flags.
+ */
+function resolveFromNow(flag: boolean | undefined, envValue: string | undefined, startLedger: number | undefined): boolean {
+  const fromFlag = flag === true;
+  const fromEnv = envValue !== undefined && /^(1|true|yes|on)$/i.test(envValue.trim());
+  const fromNow = fromFlag || fromEnv;
+  if (fromNow && startLedger !== undefined) {
+    throw new Error('--from-now and --start-ledger are mutually exclusive: use one or the other');
+  }
+  return fromNow;
 }
 
 export function splitList(value: string | undefined): string[] {
@@ -641,6 +870,9 @@ export function describeConfig(config: LensConfig): { text: string } {
     let rendered: string;
     if (key === 'rpcHeaders') {
       rendered = redactHeaders(value as Record<string, string>);
+    } else if (key === 'shard') {
+      const shard = value as { index: number; count: number } | undefined;
+      rendered = shard === undefined ? 'none' : `${shard.index}/${shard.count}`;
     } else if (Array.isArray(value)) {
       rendered = value.length === 0 ? '[]' : value.join(', ');
     } else if (value !== null && typeof value === 'object') {

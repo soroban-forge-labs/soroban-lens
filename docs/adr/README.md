@@ -14,6 +14,7 @@ that were rejected. Read these before reopening a settled design discussion.
 | [007](007-eventstore-trait.md) | The API depends on `EventStore`, not SQLite |
 | [008](008-v01-boundaries.md) | v0.1 has no auth, one network per database, no deep backfill |
 | [009](009-pooled-reads.md) | Serve store reads from a worker thread pool |
+| [010](010-spec-per-wasm-version.md) | Keep a contract spec per Wasm version, chosen by ledger |
 
 New records use [000-template.md](000-template.md). Copy it, number it with the
 next free three-digit number, and open a PR. Superseding a decision means adding

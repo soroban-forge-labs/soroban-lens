@@ -48,13 +48,24 @@ test('histogram buckets are cumulative with an infinite bucket equal to count', 
   metrics.rpcDuration('getEvents', 0.05);
   metrics.rpcDuration('getEvents', 40);
   const text = metrics.render();
-  assert.match(text, /bucket\{method="getEvents",le="0.01"\} 0\n/);
-  assert.match(text, /bucket\{method="getEvents",le="0.05"\} 1\n/);
-  assert.match(text, /bucket\{method="getEvents",le="30"\} 1\n/);
-  assert.match(text, /bucket\{method="getEvents",le="\+Inf"\} 2\n/);
-  assert.match(text, /duration_seconds_sum\{method="getEvents"\} 40.05\n/);
-  assert.match(text, /duration_seconds_count\{method="getEvents"\} 2\n/);
+  assert.match(text, /bucket\{method="getEvents",endpoint="unknown",le="0.01"\} 0\n/);
+  assert.match(text, /bucket\{method="getEvents",endpoint="unknown",le="0.05"\} 1\n/);
+  assert.match(text, /bucket\{method="getEvents",endpoint="unknown",le="30"\} 1\n/);
+  assert.match(text, /bucket\{method="getEvents",endpoint="unknown",le="\+Inf"\} 2\n/);
+  assert.match(text, /duration_seconds_sum\{method="getEvents",endpoint="unknown"\} 40.05\n/);
+  assert.match(text, /duration_seconds_count\{method="getEvents",endpoint="unknown"\} 2\n/);
   assert.ok(text.endsWith('\n'));
+});
+
+test('queue depth gauge renders with HELP/TYPE and reflects poller updates', () => {
+  const metrics = new IngestMetrics();
+  assert.match(metrics.render(), /# HELP lens_queue_depth .*\n/);
+  assert.match(metrics.render(), /# TYPE lens_queue_depth gauge\n/);
+  assert.match(metrics.render(), /lens_queue_depth 0\n/);
+  metrics.queueDepth(7);
+  assert.match(metrics.render(), /lens_queue_depth 7\n/);
+  metrics.queueDepth(0);
+  assert.match(metrics.render(), /lens_queue_depth 0\n/);
 });
 
 test('error labels classify failures without exposing provider messages', () => {
