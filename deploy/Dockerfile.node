@@ -59,6 +59,16 @@ RUN npm ci --omit=dev \
            --include-workspace-root \
     && npm cache clean --force
 
+# OpenTelemetry tracing (#456) is optional: its packages are only installed
+# when the image is built with LENS_OTEL=1 (docker-compose.tracing.yml does).
+# Without them the API never loads any tracing code.
+ARG LENS_OTEL=0
+RUN if [ "$LENS_OTEL" = "1" ]; then \
+      npm install --no-save --omit=dev --workspace @soroban-lens/api \
+        @opentelemetry/api@^1.10.0 @opentelemetry/sdk-node@^0.303.0 \
+      && npm cache clean --force; \
+    fi
+
 # Copy only emitted JavaScript, the committed OpenAPI spec, and fixtures used
 # by `lens seed`. Source, tests, tsconfig files and TypeScript stay in the
 # builder.

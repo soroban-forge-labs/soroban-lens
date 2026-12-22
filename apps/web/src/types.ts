@@ -26,6 +26,8 @@ export interface TypedField {
 export interface TypedEvent {
   name: string;
   source: 'wasm' | 'stellar-asset';
+  /** The Wasm whose spec decoded this event: the version live at its ledger (#157). */
+  wasmHash?: string;
   fields: TypedField[];
 }
 
