@@ -42,15 +42,15 @@ export class FakeClock implements Clock {
       // Find the earliest pending timer that is due by the target time.
       let nextIndex = -1;
       for (let i = 0; i < this.pending.length; i++) {
-        const entry = this.pending[i];
-        if (entry.at <= target && (nextIndex === -1 || entry.at < this.pending[nextIndex].at)) {
+        const entry = this.pending[i]!;
+        if (entry.at <= target && (nextIndex === -1 || entry.at < this.pending[nextIndex]!.at)) {
           nextIndex = i;
         }
       }
       if (nextIndex === -1) {
         break;
       }
-      const [entry] = this.pending.splice(nextIndex, 1);
+      const entry = this.pending.splice(nextIndex, 1)[0]!;
       this.currentTime = Math.max(this.currentTime, entry.at);
       entry.resolve();
       // Allow microtasks scheduled by the resolved promise to run.

@@ -4,7 +4,13 @@ import http from 'node:http';
 import { readFileSync } from 'node:fs';
 import { once } from 'node:events';
 import { SqliteEventStore } from '@soroban-lens/store';
-import { createApiServer, isPrivateAddress, verifyWebhookSignature } from '../dist/index.js';
+import {
+  createApiServer,
+  isPrivateAddress,
+  signWebhookPayload,
+  verifyWebhookSignature,
+  WEBHOOK_SIGNATURE_TOLERANCE_SECONDS,
+} from '../dist/index.js';
 
 const fixture = JSON.parse(readFileSync(new URL('../../../fixtures/testnet-events.json', import.meta.url), 'utf8'));
 const SAC = 'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC';
@@ -56,8 +62,8 @@ async function withReceiver(responder, run) {
   }
 }
 
-async function withApi(webhooks, run) {
-  const store = new SqliteEventStore({ path: ':memory:' });
+async function withApi(webhooks, run, storeOptions = {}) {
+  const store = new SqliteEventStore({ path: ':memory:', ...storeOptions });
   const server = createApiServer({ store, webhooks });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -80,6 +86,44 @@ async function withApi(webhooks, run) {
     await store.close();
   }
 }
+
+test('webhook registration validates per-subscription backoff/batch settings (issue #440)', async () => {
+  await withApi({ ...FAST, maxAllowedAttempts: 5, maxAllowedRetryBaseMs: 1000, maxBatchSize: 10, maxBatchWindowMs: 5000 }, async ({ call }) => {
+    const ok = await call('POST', '/webhooks', { url: 'http://127.0.0.1:9/x', maxAttempts: 2, retryBaseMs: 500, batchSize: 5, batchWindowMs: 100 });
+    assert.equal(ok.res.status, 201);
+    assert.equal(ok.body.maxAttempts, 2);
+    assert.equal(ok.body.retryBaseMs, 500);
+    assert.equal(ok.body.batchSize, 5);
+    assert.equal(ok.body.batchWindowMs, 100);
+
+    for (const [field, value] of [['maxAttempts', 6], ['retryBaseMs', 2000], ['batchSize', 11], ['batchWindowMs', 6000], ['maxAttempts', 0]]) {
+      const bad = await call('POST', '/webhooks', { url: 'http://127.0.0.1:9/x', [field]: value });
+      assert.equal(bad.res.status, 400, field);
+      assert.equal(bad.body.error.parameter, field);
+    }
+  });
+});
+
+test('webhook batches several events into one delivery (issue #439)', async () => {
+  await withReceiver(() => ({}), async ({ received, url }) => {
+    await withApi(FAST, async ({ store, call }) => {
+      const reg = await call('POST', '/webhooks', { url, filter: { contractId: SAC }, batchSize: 3, batchWindowMs: 1000 });
+      assert.equal(reg.res.status, 201);
+      await store.insertEvents(sacEvents);
+      await waitFor(() => received.length >= 1);
+      await new Promise((r) => setTimeout(r, 150));
+      assert.equal(received.length, 1);
+      const payload = received[0].json;
+      assert.ok(Array.isArray(payload.events));
+      assert.equal(payload.events.length, sacEvents.length);
+      assert.equal(payload.event.id, payload.events[0].id);
+      assert.equal(received[0].headers['x-lens-event-count'], String(sacEvents.length));
+      assert.ok(verifyWebhookSignature(reg.body.secret, received[0].headers['x-lens-signature'], received[0].body));
+      const hook = await call('GET', `/webhooks/${reg.body.id}`);
+      assert.equal(hook.body.delivered, sacEvents.length);
+    });
+  });
+});
 
 test('a registered webhook receives matching events, signed, in order', async () => {
   await withReceiver(() => ({}), async ({ received, url }) => {
@@ -307,4 +351,93 @@ test('verifyWebhookSignature rejects stale timestamps and malformed headers', ()
   const secret = 'a-secret-of-sufficient-length';
   assert.equal(verifyWebhookSignature(secret, 'garbage', '{}'), false);
   assert.equal(verifyWebhookSignature(secret, 't=1,v1=00', '{}'), false);
+});
+
+// ── #441: the timestamp is signed and sent on its own ──────────────────────
+
+test('deliveries carry X-Lens-Timestamp, and it is the signed t', async () => {
+  await withReceiver(() => ({}), async ({ received, url }) => {
+    await withApi(FAST, async ({ store, call }) => {
+      const reg = await call('POST', '/webhooks', { url, filter: { contractId: SAC } });
+      await store.insertEvents(sacEvents.slice(0, 1));
+      await waitFor(() => received.length >= 1);
+      const [r] = received;
+      const ts = r.headers['x-lens-timestamp'];
+      assert.match(ts, /^\d+$/);
+      assert.ok(Math.abs(Number(ts) - Date.now() / 1000) < 60, 'timestamp is the send time');
+      assert.match(r.headers['x-lens-signature'], new RegExp(`^t=${ts},v1=[0-9a-f]{64}$`));
+      assert.ok(
+        verifyWebhookSignature(reg.body.secret, r.headers['x-lens-signature'], r.body, { timestampHeader: ts }),
+      );
+      // The header must agree with what was signed.
+      assert.equal(
+        verifyWebhookSignature(reg.body.secret, r.headers['x-lens-signature'], r.body, {
+          timestampHeader: String(Number(ts) + 1),
+        }),
+        false,
+      );
+    });
+  });
+});
+
+test('a replayed delivery is rejected once it falls outside the tolerance window', () => {
+  const secret = 'a-secret-of-sufficient-length';
+  const body = JSON.stringify({ deliveryId: 'd1', subscriptionId: 's1', event: { id: 'e1' } });
+  const t = 1_700_000_000;
+  const header = `t=${t},v1=${signWebhookPayload(secret, t, body)}`;
+
+  assert.equal(WEBHOOK_SIGNATURE_TOLERANCE_SECONDS, 300);
+  // Fresh: accepted, including small skew either way.
+  assert.ok(verifyWebhookSignature(secret, header, body, { nowSeconds: t }));
+  assert.ok(verifyWebhookSignature(secret, header, body, { nowSeconds: t + 300 }));
+  assert.ok(verifyWebhookSignature(secret, header, body, { nowSeconds: t - 300 }));
+  // Replayed later than the window, or stamped too far in the future: rejected.
+  assert.equal(verifyWebhookSignature(secret, header, body, { nowSeconds: t + 301 }), false);
+  assert.equal(verifyWebhookSignature(secret, header, body, { nowSeconds: t - 301 }), false);
+  // A custom window, and the old positional form, still work.
+  assert.ok(verifyWebhookSignature(secret, header, body, { nowSeconds: t + 3000, toleranceSeconds: 3600 }));
+  assert.ok(verifyWebhookSignature(secret, header, body, 3600, t + 3000));
+});
+
+test('the timestamp cannot be swapped without breaking the signature', () => {
+  const secret = 'a-secret-of-sufficient-length';
+  const body = '{"deliveryId":"d1"}';
+  const t = 1_700_000_000;
+  const sig = signWebhookPayload(secret, t, body);
+  const now = t + 10_000;
+  // An attacker re-stamps a captured delivery with a fresh t but cannot re-sign it.
+  assert.equal(verifyWebhookSignature(secret, `t=${now},v1=${sig}`, body, { nowSeconds: now }), false);
+  // A body change is caught too.
+  assert.equal(verifyWebhookSignature(secret, `t=${t},v1=${sig}`, `${body} `, { nowSeconds: t }), false);
+  // Duplicate or non-numeric t is malformed.
+  assert.equal(verifyWebhookSignature(secret, `t=${t},t=${t},v1=${sig}`, body, { nowSeconds: t }), false);
+  assert.equal(verifyWebhookSignature(secret, `t=abc,v1=${sig}`, body, { nowSeconds: t }), false);
+  // Any matching v1 is enough, so a sender can dual-sign while rotating a secret.
+  const other = signWebhookPayload('another-secret-of-length', t, body);
+  assert.ok(verifyWebhookSignature(secret, `t=${t},v1=${other},v1=${sig}`, body, { nowSeconds: t }));
+});
+
+test('a webhook with a typed field filter only receives matching events', async () => {
+  const fixtureSpecs = JSON.parse(readFileSync(new URL('../../../fixtures/testnet-specs.json', import.meta.url), 'utf8')).specs;
+  const spec = fixtureSpecs.find((record) => record.contractId === SAC);
+  await withReceiver(() => ({}), async ({ received, url }) => {
+    await withApi(FAST, async ({ store, call }) => {
+      await store.saveContractSpec(spec);
+      const reg = await call('POST', '/webhooks', {
+        url,
+        filter: { typedField: 'amount', typedGte: '1000000' },
+      });
+      assert.equal(reg.res.status, 201);
+
+      await store.insertEvents(sacEvents);
+      await waitFor(() => received.length >= 1);
+      await new Promise((r) => setTimeout(r, 100));
+
+      assert.ok(received.length > 0, 'at least one event delivered');
+      assert.ok(received.every((r) => {
+        const amount = r.json.event.typed?.fields.find((f) => f.name === 'amount')?.value;
+        return typeof amount === 'string' && BigInt(amount) >= 1_000_000n;
+      }), 'every delivered event matches the typed filter');
+    });
+  }, { typedFieldIndex: true });
 });

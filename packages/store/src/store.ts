@@ -1,5 +1,6 @@
 import type {
   ContractSpecRecord,
+  ContractSpecVersion,
   TimeBucket,
   TimeBucketCount,
   TopicCount,
@@ -13,7 +14,16 @@ import type {
   RawEventInput,
   StoreStats,
   StreamState,
+  IngestGapRecord,
+  CursorCheck,
+  TransactionRecord,
+  AggregateOp,
+  AggregateBucket,
+  AggregateResult,
+  SavedQuery,
+  StoreStatsOptions,
 } from './types.js';
+import type { DailyRollupRow, IntegrityProblem, TypedFieldValuesPage, TypedFieldValuesQuery } from './analytics.js';
 
 export type { StoreStats };
 
@@ -32,6 +42,9 @@ export type { StoreStats };
  *   events are being written behind it.
  */
 export interface EventStore {
+  /** Which storage engine this is, reported by the API's `/status` (#458). */
+  readonly backend: 'sqlite' | 'postgres';
+
   /** Apply any pending migrations. Safe to call repeatedly. */
   migrate(): Promise<void>;
 
@@ -96,6 +109,23 @@ export interface EventStore {
   queryEvents(query: EventQuery): Promise<EventPage>;
 
   /**
+   * Stream every event matching `query`, paging internally (#192).
+   *
+   * For a caller that wants "all matching events" — an export, a backfill, a
+   * batch job — rather than one page at a time: `queryEvents` forces it to
+   * hold the whole cursor-paging loop itself, and a naive `limit:
+   * Number.MAX_SAFE_INTEGER` call forces the backend to materialise every
+   * row before the caller sees the first one. `streamEvents` pages
+   * internally with a bounded page size and yields events as each page
+   * arrives, so memory stays bounded by one page, not by the result size.
+   *
+   * `query.cursor`/`direction` are honoured as the starting point; `limit` is
+   * the internal page size (defaults as `queryEvents` does) rather than a cap
+   * on the total — the stream runs to the end of the filtered set.
+   */
+  streamEvents(query?: EventQuery): AsyncIterable<LensEvent>;
+
+  /**
    * The greatest event id in the store, or `null` when it is empty. Cheap enough
    * to call on every request: the API derives its `ETag` from it and the live
    * stream polls it to learn whether anything new was indexed.
@@ -115,6 +145,9 @@ export interface EventStore {
   /** Per-contract counts and first/last ledger for events mentioning `address`. */
   summarizeAddress(address: string): Promise<AddressContractSummary[]>;
 
+  /** Summary for one ledger, or null if no indexed events exist for it. */
+  getLedgerSummary(sequence: number): Promise<{ ledger: number; closedAt: string; eventCount: number } | null>;
+
   /**
    * Distinct values at one topic position for a contract, for building
    * filter UIs. A bare number keeps its old meaning (`limit`); an options
@@ -124,6 +157,16 @@ export interface EventStore {
     contractId: string,
     options?: number | ListTopicsOptions,
   ): Promise<{ topic: string; count: number }[]>;
+
+  /**
+   * Record a retention gap (#345). Keyed by stream and first missing ledger,
+   * so reporting the same gap again — once backfilled, say — updates it
+   * rather than adding a row. The first `detectedAt` is kept.
+   */
+  recordIngestGap(gap: IngestGapRecord): Promise<void>;
+
+  /** Every recorded gap, ordered by stream key then first missing ledger. */
+  listIngestGaps(): Promise<IngestGapRecord[]>;
 
   /**
    * Distinct first-topic values across every indexed contract, most frequent
@@ -141,26 +184,132 @@ export interface EventStore {
   countByTimeBucket(query: EventQuery, bucket: TimeBucket): Promise<TimeBucketCount[]>;
 
   /**
-   * Store-wide counts. `quarantineCount` is the number of events whose raw XDR
-   * could not be parsed and were set aside rather than blocking their page.
+   * The top distinct values of one typed field for one contract and event
+   * name, most common first, with counts (#399). Needs the typed field index.
+   * Capped at MAX_TYPED_FIELD_VALUES_LIMIT per page; page with `nextCursor`.
    */
-  getStats(): Promise<StoreStats>;
+  listTypedFieldValues(query: TypedFieldValuesQuery): Promise<TypedFieldValuesPage>;
+
+  /** The (contract, topic, day) rollup rows, optionally for one contract (#400). */
+  listDailyRollup(contractId?: string): Promise<DailyRollupRow[]>;
+
+  /** Recompute the daily rollup from the events table (#400). Returns its row count. */
+  rebuildDailyRollup(): Promise<number>;
 
   /**
-   * Record what a spec lookup found for one contract (#33), replacing any
-   * earlier record — a refresh after a Wasm upgrade overwrites, not appends.
+   * Hide a contract (#389): it is left out of contract lists and of every
+   * query that does not name it (`contractId` / `contractIds`), unless
+   * `includeHidden` is set. Its rows stay. Returns false if already hidden.
+   */
+  hideContract(contractId: string): Promise<boolean>;
+
+  /** Undo hideContract. Returns false if the contract was not hidden. */
+  unhideContract(contractId: string): Promise<boolean>;
+
+  listHiddenContracts(): Promise<{ contractId: string; hiddenAt: string }[]>;
+
+  /**
+   * Totals, plus per-contract row counts and approximate bytes when
+   * `perContract` is set (#387). The per-contract figures are cached for
+   * PER_CONTRACT_STATS_TTL_MS, since computing them reads every row.
+   */
+  /**
+   * Aggregate a numeric typed field over the events matching `query`.
+   *
+   * The values are read from the typed-event-fields side table, so events do
+   * not have to be decoded at read time. Exact i128 arithmetic is performed
+   * in JavaScript (BigInt), since a stored 64-bit `numeric_value` cannot hold
+   * an i128 outside its range — those rows carry only `text_value`.
+   *
+   * `bucket` groups results by ledger close time into fixed-width buckets.
+   */
+  aggregateTypedField(
+    query: EventQuery,
+    fieldName: string,
+    op: AggregateOp,
+    bucket?: TimeBucket,
+  ): Promise<AggregateResult>;
+
+  /**
+   * Persist an EventQuery filter and return a short, shareable id.
+   */
+  saveQuery(query: EventQuery): Promise<string>;
+
+  /** Fetch a saved query by its short id, or null when unknown. */
+  getQuery(id: string): Promise<SavedQuery | null>;
+
+  /** Every saved query, newest first. */
+  listQueries(): Promise<SavedQuery[]>;
+
+  getStats(options?: StoreStatsOptions): Promise<StoreStats>;
+
+  /**
+   * Record what a spec lookup found for one contract (#33).
+   *
+   * The contract's current record is replaced, but its spec history is kept
+   * (#157): a record carrying a `wasmHash` is stored per Wasm hash, and a hash
+   * that differs from the contract's current one starts a new version, so
+   * events from before an upgrade keep decoding with the spec they were
+   * emitted under. The new version starts at:
+   *
+   * 1. `record.fromLedger`, when the caller knows it;
+   * 2. else the ledger of a stored `executable_update` system event that
+   *    switched the contract to this hash — exact, when system events are
+   *    indexed;
+   * 3. else the ledger after the contract's newest stored event: everything
+   *    already indexed is taken to predate the upgrade.
+   *
+   * A contract's first version starts at ledger 0. Saving the same hash again
+   * (a refresh that found no upgrade) adds no version. Importing an older
+   * Wasm with an explicit `fromLedger` below the current version's adds that
+   * version to the history without replacing the current record.
    */
   saveContractSpec(record: ContractSpecRecord): Promise<void>;
 
   /** The stored spec record for a contract, or `null` if it was never looked up. */
   getContractSpec(contractId: string): Promise<ContractSpecRecord | null>;
 
+  /**
+   * Every Wasm version of a contract's spec, oldest first, entries included
+   * (#157). Empty for a contract with no Wasm hash on record — a Stellar Asset
+   * Contract, or one never looked up — whose events decode with
+   * `getContractSpec` alone.
+   */
+  listContractSpecVersions(contractId: string): Promise<ContractSpecVersion[]>;
+
   /** Every stored spec record, without the entries themselves, ordered by contract id. */
   listContractSpecs(): Promise<Omit<ContractSpecRecord, 'entriesXdr'>[]>;
 
   saveStreamState(state: StreamState): Promise<void>;
+
+  /**
+   * Record a transaction's fee and resource usage (#359). Upsert on `txHash`:
+   * a re-observed transaction replaces the row rather than appending, matching
+   * how `saveContractSpec` behaves.
+   */
+  saveTransaction(record: TransactionRecord): Promise<void>;
+
+  /** The stored transaction record, or `null` if capture is off or the transaction was never seen. */
+  getTransaction(txHash: string): Promise<TransactionRecord | null>;
   loadStreamState(key: string): Promise<StreamState | null>;
   listStreamStates(): Promise<StreamState[]>;
+
+  /**
+   * For `lens verify` (#415/#190): compares every saved stream cursor's
+   * ledger against the newest ledger actually present in `events`. A cursor
+   * ahead of storage means a crash or a reordered write left the resume
+   * position pointing past data that was never written, so a restart would
+   * skip those events rather than refetch them.
+   */
+  verifyCursors(): Promise<CursorCheck[]>;
+
+  /**
+   * Drop the decoded form (`topics`/`value`) for events closed more than
+   * `olderThanDays` ago, keeping the raw XDR so they can be re-decoded on
+   * read (#413/#188). A no-op rerun only touches rows not already cold.
+   * @returns the number of rows marked cold.
+   */
+  dropDecodedBefore(olderThanDays: number): Promise<number>;
 
   /**
    * Read-only liveness: the store is readable and at the expected schema.
@@ -179,6 +328,16 @@ export interface EventStore {
    * takes the write lock, so nothing on a hot path should call it.
    */
   writeProbe(): Promise<{ ok: boolean; detail: string }>;
+
+  /**
+   * Record who sent each transaction (#358). Idempotent on the hash: a
+   * transaction's source never changes, so a repeat is ignored. Returns the
+   * rows added. Optional: stores without it do not keep sources.
+   */
+  saveTransactionSources?(sources: import('./transaction-sources.js').TransactionSource[]): Promise<number>;
+
+  /** The recorded source account of each of `txHashes` that has one, keyed by hash. */
+  getTransactionSources?(txHashes: string[]): Promise<Map<string, string>>;
 
   /**
    * Delete every event with `ledger < before`, returning the row count removed.
@@ -210,7 +369,15 @@ export interface EventStore {
    * Like `pruneBefore`, it never touches `stream_state`: pruning is about disk,
    * not about where the indexer resumes from.
    */
-  prune(filter: PruneFilter): Promise<number>;
+  prune(filter: PruneFilter, options?: PruneOptions): Promise<number>;
+
+  /**
+   * Reclaim disk space after deleting rows (#386). SQLite rewrites the whole
+   * file with VACUUM: it takes an exclusive lock, can take minutes on a large
+   * database, and needs free space up to the database's size while it runs.
+   * Postgres runs a plain VACUUM (ANALYZE), which marks space reusable.
+   */
+  vacuum(): Promise<VacuumResult>;
 
   /**
    * Delete specific events by id, returning how many existed and were removed.
@@ -258,16 +425,17 @@ export interface EventStore {
    * How many events are currently held in quarantine (#375). Reported by
    * `getStats` as `quarantineCount`.
    */
-  countQuarantined(): Promise<number>;
+  countQuarantined?(): Promise<number>;
 
   /**
    * Check stored invariants: event JSON and topic projections are consistent,
    * and contract_summaries match a fresh aggregate over events. Nothing writes
    * these bugs today, but a disk fault, hand edit, or future migration bug
    * could leave one behind.
-   * @returns one entry per affected event or contract summary.
+   * Also recomputes each inserted batch's checksum over its raw XDR (#395).
+   * @returns one entry per affected event, contract summary or batch.
    */
-  checkIntegrity(): Promise<{ kind: 'event' | 'contract_summary'; id: string; problems: string[] }[]>;
+  checkIntegrity(): Promise<IntegrityProblem[]>;
 
   /** Recompute one row's derived columns from its stored raw XDR. */
   repairRow(id: string): Promise<void>;
@@ -276,14 +444,45 @@ export interface EventStore {
   repairContractSummary(contractId: string): Promise<void>;
 
   /**
+   * Acquire a session-level advisory lock for `key` (a shard identifier),
+   * blocking until it is available, and return a handle that releases it.
+   *
+   * This is the failover primitive for high availability (#366): the active
+   * indexer holds the lock for its shard, and a standby calls this and waits.
+   * Because the lock is session-level, the database releases it automatically
+   * when the active process dies, so the standby wakes up and resumes from the
+   * same `stream_state` cursor without any manual intervention.
+   *
+   * Optional: only backends with a native advisory-lock mechanism (Postgres)
+   * implement it. Callers must check for its presence before relying on it.
+   *
+   * @param key The shard identifier. Implementations derive a deterministic
+   *   64-bit lock key from it, so two processes naming the same shard contend
+   *   for the same lock.
+   * @returns A release function. Calling it more than once is a no-op.
+   */
+  acquireAdvisoryLock?(key: string): Promise<() => Promise<void>>;
+
+  /**
+   * Recompute every contract summary that checkIntegrity() flags as
+   * mismatched, in one pass. Pruning updates summaries for affected
+   * contracts as part of the same transaction as the delete, but this
+   * gives `lens verify`/`lens repair` a way to recover the counters if a
+   * summary ever drifts (e.g. from an older build, a direct DB edit, or a
+   * crash that rolled back the delete but not a concurrent writer's view).
+   * @returns the contract ids that were repaired.
+   */
+  repairAllContractSummaries(): Promise<string[]>;
+
+  /**
    * Store an event whose raw XDR could not be parsed at all, together with the
    * error it failed with, so it cannot block the page it arrived on (#375).
    * Idempotent on the event id: the same bad event delivered twice is one row.
    */
-  insertQuarantined(entry: QuarantinedEventInput): Promise<void>;
+  insertQuarantined?(entry: QuarantinedEventInput): Promise<void>;
 
   /** Quarantined events, most recently quarantined first. */
-  listQuarantined(limit?: number): Promise<QuarantinedEvent[]>;
+  listQuarantined?(limit?: number): Promise<QuarantinedEvent[]>;
 
   close(): Promise<void>;
 }
@@ -305,6 +504,17 @@ export interface QuarantinedEvent extends QuarantinedEventInput {
 }
 
 /**
+ * A held advisory lock. Call `release` to give it up; the underlying backend
+ * also releases it if the holding process dies.
+ */
+export interface LockHandle {
+  /** The shard key this lock was acquired for. */
+  readonly key: string;
+  /** Release the lock. Idempotent. */
+  release(): Promise<void>;
+}
+
+/**
  * A topic position held in its own indexed column, `topic0`…`topic3`.
  *
  * Positions past this live in the `event_topics` side table instead (#164) and
@@ -312,7 +522,49 @@ export interface QuarantinedEvent extends QuarantinedEventInput {
  */
 export type TopicPosition = 0 | 1 | 2 | 3;
 
+/**
+ * Shared implementation of `EventStore.streamEvents` (#192): repeatedly call
+ * `queryEvents`, following `nextCursor`, yielding events page by page.
+ * Every backend's `streamEvents` is a one-line call to this with its own
+ * `queryEvents` bound in, so the paging logic — and its edge cases around
+ * `direction` and an empty result — lives in exactly one place.
+ */
+export async function* streamEventsViaPaging(
+  queryEvents: (query: EventQuery) => Promise<EventPage>,
+  query: EventQuery = {},
+): AsyncGenerator<LensEvent> {
+  let cursor = query.cursor;
+  const direction = query.direction ?? 'forward';
+  for (;;) {
+    const page = await queryEvents({ ...query, cursor, direction, skipTotal: true });
+    for (const event of page.events) yield event;
+    const next = direction === 'backward' ? page.prevCursor : page.nextCursor;
+    if (next === null || page.events.length === 0) return;
+    cursor = next;
+  }
+}
 
+
+
+/** Options for `prune` (#386). */
+export interface PruneOptions {
+  /**
+   * SQLite: VACUUM after deleting so the file shrinks. Defaults to true;
+   * `lens prune` only does it with --vacuum. Ignored by Postgres.
+   */
+  vacuum?: boolean;
+}
+
+export interface VacuumResult {
+  /** Database size before and after, in bytes, where the backend knows it. */
+  beforeBytes: number | null;
+  afterBytes: number | null;
+}
+
+/** At most this many contracts in `getStats({ perContract: true })` (#387). */
+export const PER_CONTRACT_STATS_LIMIT = 50;
+/** How long the per-contract figures are reused before being recomputed. */
+export const PER_CONTRACT_STATS_TTL_MS = 5 * 60_000;
 
 /**
  * What to delete. At least one field must be set, and they combine with AND.
@@ -386,19 +638,6 @@ export interface PruneToSizeResult {
   sizeBytesAfter: number;
   /** Whether the store fits under the target after the pass. */
   withinTarget: boolean;
-}
-
-/**
- * Store-wide counts returned by `getStats`. `quarantineCount` reports events
- * whose raw XDR could not be parsed at all (#375).
- */
-export interface StoreStats {
-  /** Number of decoded events stored. */
-  eventCount: number;
-  /** Number of distinct contracts seen. */
-  contractCount: number;
-  /** Number of events held in quarantine because their XDR could not be parsed. */
-  quarantineCount: number;
 }
 
 /** Ceiling on `limit`, enforced by every implementation. */

@@ -16,6 +16,21 @@ export interface CursorState {
    * the CLI — carry no window, and a missing one must not stop a resume.
    */
   retention?: RetentionSnapshot;
+  /**
+   * The last network tip (latest ledger) observed when this position was saved
+   * (#382). Persisted so lag can be reported immediately after a restart,
+   * before the first poll completes. Optional for the same reason as
+   * `retention`: older stores carry no tip.
+   */
+  lastSeenTip?: number;
+  /** ISO timestamp of when `lastSeenTip` was observed. */
+  lastSeenTipAt?: string;
+  /**
+   * True when `lastSeenTip` was restored from disk and no fresh tip has been
+   * fetched yet in this process (#382). Consumers (e.g. `/status`) use this to
+   * mark the reported lag as stale.
+   */
+  stale?: boolean;
 }
 
 /**
@@ -93,11 +108,15 @@ export class FileCursorStore implements CursorStore {
       const parsed = JSON.parse(text) as Partial<CursorState>;
       if (typeof parsed.cursor !== 'string' || parsed.cursor === '') return null;
       const retention = parseRetention(parsed.retention);
+      const lastSeenTip = parseTip(parsed.lastSeenTip);
+      const lastSeenTipAt = parseTimestamp(parsed.lastSeenTipAt);
       return {
         cursor: parsed.cursor,
         ledger: typeof parsed.ledger === 'number' ? parsed.ledger : 0,
         updatedAt: parsed.updatedAt ?? new Date(0).toISOString(),
         ...(retention ? { retention } : {}),
+        ...(lastSeenTip !== undefined ? { lastSeenTip } : {}),
+        ...(lastSeenTipAt !== undefined ? { lastSeenTipAt } : {}),
       };
     } catch (error) {
       if (isNotFound(error)) return null;
@@ -202,4 +221,21 @@ function parseRetention(value: unknown): RetentionSnapshot | undefined {
 
 function isLedger(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value > 0;
+}
+
+/**
+ * A persisted tip is untrusted input: a malformed value is dropped rather than
+ * failing the resume, consistent with `parseRetention`.
+ */
+function parseTip(value: unknown): number | undefined {
+  return isLedger(value) ? value : undefined;
+}
+
+/**
+ * A persisted timestamp is untrusted input: only a parseable ISO string is
+ * kept, anything else is dropped.
+ */
+function parseTimestamp(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value === '') return undefined;
+  return Number.isNaN(Date.parse(value)) ? undefined : value;
 }

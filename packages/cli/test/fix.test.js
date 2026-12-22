@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm, readFile, writeFile, access } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { SqliteEventStore, LATEST_SCHEMA_VERSION } from '@soroban-lens/store';
+import { SqliteEventStore, LATEST_SCHEMA_VERSION, MIGRATIONS } from '@soroban-lens/store';
 import { applyFixes, formatFixes, resolveConfig } from '../dist/index.js';
 
 // #81 lens doctor --fix. These call applyFixes directly: the doctor checks
@@ -62,12 +62,15 @@ test('pending migrations on an existing database are applied, and reported', asy
   const { dir, config } = await freshClone();
   await applyFixes(config, { cwd: dir });
   const store = new SqliteEventStore({ path: config.dbPath });
-  await store.migrateDown(LATEST_SCHEMA_VERSION - 1);
+  // The version before the latest is the previous migration's, not
+  // LATEST - 1: versions may skip a number (v13 is reserved, #451/#453).
+  const previous = Math.max(...MIGRATIONS.map((m) => m.version).filter((v) => v < LATEST_SCHEMA_VERSION));
+  await store.migrateDown(previous);
   await store.close();
 
   const actions = await applyFixes(config, { cwd: dir });
   assert.deepEqual(actions.map((a) => a.description), [
-    `migrated ${config.dbPath} from schema v${LATEST_SCHEMA_VERSION - 1} to v${LATEST_SCHEMA_VERSION}`,
+    `migrated ${config.dbPath} from schema v${previous} to v${LATEST_SCHEMA_VERSION}`,
   ]);
 
   const reopened = new SqliteEventStore({ path: config.dbPath, migrateOnOpen: false });

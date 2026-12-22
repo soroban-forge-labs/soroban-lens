@@ -16,6 +16,8 @@ import {
   normaliseLimit,
   ContractTypedDecoder,
   decodeEvent,
+  shortDecodeError,
+  DECODE_ERROR_MAX_LENGTH,
 } from '../dist/index.js';
 
 /**
@@ -1792,6 +1794,27 @@ test('importSnapshot is idempotent — importing the same file twice does not du
   await rm(dir, { recursive: true, force: true });
 });
 
+test('importSnapshot reports malformed NDJSON with a line number', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'lens-snap-'));
+  const badPath = join(dir, 'bad.ndjson');
+  const source = await seeded();
+  await source.exportSnapshot(join(dir, 'ok.ndjson'));
+  // Write a file with a good line, then a malformed line.
+  const { writeFileSync } = await import('node:fs');
+  const good = readFileSync(join(dir, 'ok.ndjson'), 'utf8').trim().split('\n')[0];
+  writeFileSync(badPath, good + '\n{not json\n', 'utf8');
+
+  const target = new SqliteEventStore({ path: ':memory:' });
+  await assert.rejects(() => target.importSnapshot(badPath), (err) => {
+    assert.match(err.message, /invalid NDJSON/);
+    assert.match(err.message, /:2:/);
+    return true;
+  });
+
+  await target.close();
+  await rm(dir, { recursive: true, force: true });
+});
+
 test('an empty database exports an empty, valid snapshot', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'lens-snap-'));
   const snapshotPath = join(dir, 'snapshot.ndjson');
@@ -1949,5 +1972,104 @@ test('migration 9 backfills topic types on rows written before it (#146)', async
   assert.equal(missing.n, 0);
   assert.equal(deepMissing.n, 0);
 
+  await rm(dir, { recursive: true, force: true });
+});
+
+test('lens verify catches a tampered raw XDR through the batch checksum (#395)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'lens-checksum-'));
+  const path = join(dir, 'lens.db');
+  const store = new SqliteEventStore({ path });
+  await store.insertEvents(fixture.events.slice(0, 10));
+  await store.insertEvents(fixture.events.slice(10));
+  assert.deepEqual((await store.checkIntegrity()).filter((p) => p.kind === 'batch'), []);
+  await store.close();
+
+  // Simulate a disk fault or hand edit: change one event's raw value XDR only.
+  const raw = new DatabaseSync(path);
+  const victim = fixture.events[12].id;
+  raw.prepare('UPDATE events SET value_xdr = ? WHERE id = ?').run('AAAAAQ==', victim);
+  raw.close();
+
+  const reopened = new SqliteEventStore({ path });
+  const problems = (await reopened.checkIntegrity()).filter((p) => p.kind === 'batch');
+  assert.equal(problems.length, 1, 'only the batch holding the edited row fails');
+  assert.match(problems[0].problems[0], /checksum mismatch/);
+  await reopened.close();
+  await rm(dir, { recursive: true, force: true });
+});
+
+test('sorting by a typed field is served by the typed field index (#398)', async () => {
+  const store = new SqliteEventStore({ path: ':memory:', typedFieldIndex: true });
+  for (const spec of fixtureSpecs) await store.saveContractSpec(spec);
+  await store.insertEvents(fixture.events);
+
+  const page = await store.queryEvents({ sortTypedField: 'amount', order: 'asc', limit: 5 });
+  assert.ok(page.events.length > 0);
+  assert.ok(page.nextCursor?.startsWith('t.'));
+
+  // Plan the exact statement shape the store runs, against a migrated copy.
+  const dir = await mkdtemp(join(tmpdir(), 'lens-sort-plan-'));
+  const path = join(dir, 'lens.db');
+  const planStore = new SqliteEventStore({ path, typedFieldIndex: true });
+  await planStore.close();
+  const raw = new DatabaseSync(path);
+  for (const [column, index] of [
+    ['f.numeric_value', 'idx_typed_event_fields_numeric'],
+    ['f.text_value', 'idx_typed_event_fields_text'],
+  ]) {
+    const plan = raw
+      .prepare(
+        `EXPLAIN QUERY PLAN SELECT e.*, CAST(${column} AS TEXT) AS sort_value
+         FROM typed_event_fields f JOIN events e ON e.id = f.event_id
+         WHERE f.field_name = ? ${column === 'f.numeric_value' ? 'AND f.numeric_value IS NOT NULL' : ''}
+           AND (${column}, f.event_id) > (?, ?)
+         ORDER BY ${column} ASC, f.event_id ASC LIMIT ?`,
+      )
+      .all('amount', column === 'f.numeric_value' ? 1n : 'a', 'x', 6)
+      .map((row) => row.detail)
+      .join('\n');
+    assert.match(plan, new RegExp(index), plan);
+    assert.doesNotMatch(plan, /USE TEMP B-TREE FOR ORDER BY/, plan);
+  }
+  raw.close();
+  await store.close();
+  await rm(dir, { recursive: true, force: true });
+});
+
+test('shortDecodeError caps a long reason and marks the cut (#388)', () => {
+  assert.equal(shortDecodeError('value: bad'), 'value: bad');
+  const long = shortDecodeError(`value: ${'x'.repeat(2000)}`);
+  assert.equal(long.length, DECODE_ERROR_MAX_LENGTH);
+  assert.ok(long.endsWith('…'));
+});
+
+test('prune without vacuum keeps the file size; vacuum then shrinks it (#386)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'lens-vacuum-'));
+  const path = join(dir, 'lens.db');
+  const store = new SqliteEventStore({ path });
+  // Enough rows that the freed pages dwarf the file's fixed overhead.
+  const events = [];
+  for (let i = 0; i < 6000; i++) {
+    const base = fixture.events[i % fixture.events.length];
+    const ledger = 1_000 + Math.floor(i / 10);
+    const toid = BigInt(ledger) * 4294967296n + BigInt(i % 10) * 4096n;
+    events.push({ ...base, ledger, id: `${toid.toString().padStart(19, '0')}-0000000000` });
+  }
+  for (let i = 0; i < events.length; i += 1000) await store.insertEvents(events.slice(i, i + 1000));
+  await store.checkpoint('TRUNCATE');
+  const full = statSync(path).size;
+
+  const removed = await store.prune({ beforeLedger: 1_000 + 540 }, { vacuum: false });
+  assert.equal(removed, 5400);
+  await store.checkpoint('TRUNCATE');
+  const afterPrune = statSync(path).size;
+  assert.ok(afterPrune >= full * 0.9, `without vacuum the file stays about the same (${full} -> ${afterPrune})`);
+
+  const result = await store.vacuum();
+  const afterVacuum = statSync(path).size;
+  assert.ok(afterVacuum < afterPrune / 2, `vacuum shrinks the file (${afterPrune} -> ${afterVacuum})`);
+  assert.ok(result.afterBytes < result.beforeBytes);
+  assert.equal((await store.getStats()).eventCount, 600);
+  await store.close();
   await rm(dir, { recursive: true, force: true });
 });

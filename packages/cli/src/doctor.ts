@@ -2,6 +2,7 @@ import { access, constants, mkdir, rm, writeFile, statfs } from 'node:fs/promise
 import { dirname, join } from 'node:path';
 import { FailoverRpcClient, StellarArchiveSource, isContractId, describeClockSkew, CONTRACT_ID_HINT } from '@soroban-lens/ingest';
 import { SqliteEventStore, LATEST_SCHEMA_VERSION } from '@soroban-lens/store';
+import type { IngestGapRecord } from '@soroban-lens/store';
 import { redactHeaders, type LensConfig } from './config.js';
 
 export type CheckStatus = 'pass' | 'warn' | 'fail';
@@ -42,7 +43,61 @@ export async function runDoctor(config: LensConfig): Promise<CheckResult[]> {
     checkClockSkew(config),
     checkArchive(config),
   ]);
-  return [...checks, checkContractIds(config.contractIds), checkRpcHeaders(config.rpcHeaders)];
+  // After the database check rather than beside it: both open the file, and
+  // the first open may still be migrating it.
+  const gaps = await checkIngestGaps(config.dbPath, config.archiveUrl);
+  return [...checks, gaps, checkContractIds(config.contractIds), checkRpcHeaders(config.rpcHeaders)];
+}
+
+/** Most gaps listed in one report line; the rest are counted. */
+const MAX_GAPS_LISTED = 5;
+
+/**
+ * Ledgers a stream skipped because the RPC node had already dropped them
+ * (#345). The indexer logs a gap once, when it happens; this is where an
+ * operator finds it days later.
+ */
+async function checkIngestGaps(dbPath: string, archiveUrl: string | undefined): Promise<CheckResult> {
+  let gaps: IngestGapRecord[];
+  try {
+    const store = new SqliteEventStore({ path: dbPath });
+    try {
+      gaps = await store.listIngestGaps();
+    } finally {
+      await store.close();
+    }
+  } catch (error) {
+    // The Database check above reports why the file cannot be opened.
+    return { name: 'Ingestion gaps', status: 'warn', detail: `could not read gaps: ${message(error)}` };
+  }
+  if (gaps.length === 0) return { name: 'Ingestion gaps', status: 'pass', detail: 'none recorded' };
+
+  const open = gaps.filter((g) => !g.backfilled);
+  const describe = (list: IngestGapRecord[]) => {
+    const shown = list.slice(0, MAX_GAPS_LISTED).map((g) =>
+      `ledgers ${g.fromLedger}..${g.toLedger} (${g.toLedger - g.fromLedger + 1} ledgers) on ${g.contractId}`,
+    );
+    const more = list.length - shown.length;
+    return shown.join('; ') + (more > 0 ? `; and ${more} more` : '');
+  };
+  const backfilled = gaps.length - open.length;
+  if (open.length === 0) {
+    return {
+      name: 'Ingestion gaps',
+      status: 'pass',
+      detail: `${backfilled} backfilled from the archive: ${describe(gaps)}`,
+    };
+  }
+  return {
+    name: 'Ingestion gaps',
+    status: 'warn',
+    detail:
+      `${open.length} open: ${describe(open)}` + (backfilled > 0 ? ` (${backfilled} more backfilled)` : ''),
+    fix: archiveUrl
+      ? 'The archive backfill for these failed; see the indexer log. Events in these ledgers are missing from the database.'
+      : 'The RPC node had dropped these ledgers before the indexer read them, so their events are missing. ' +
+        'Set LENS_ARCHIVE_URL to backfill future gaps, or run the indexer more often than the node\'s retention window (about 7 days on public nodes).',
+  };
 }
 
 function checkNodeVersion(): CheckResult {

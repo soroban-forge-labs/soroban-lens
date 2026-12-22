@@ -104,11 +104,18 @@ jobs:
 
       - run: npm ci
 
+      - name: Install DuckDB for the Parquet export test (#391)
+        if: runner.os == 'Linux'
+        run: python3 -m pip install --user duckdb==1.1.3
+
       - name: Build all workspaces
         run: npm run build
 
       - name: Check web bundle size budget
         run: npm run check:bundle-size -w @soroban-lens/web
+
+      - name: Check docs/schema.md is up to date (#182)
+        run: node scripts/generate-schema-docs.mjs --check
 
       - name: Test all workspaces with coverage
         # Every suite runs against fixtures/testnet-events.json, so CI needs no
@@ -123,6 +130,12 @@ jobs:
         env:
           FUZZ_SEED: '0x5eed1234'
           FUZZ_RUNS: '200'
+        # bash on every OS: Windows runners default to PowerShell, which
+        # cannot parse `set -euo pipefail` or `$(...)`.
+        shell: bash
+        # The suites take a few minutes; a test that waits forever should fail
+        # with its log, not hold the runner for GitHub's six-hour default.
+        timeout-minutes: 40
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/coverage"
@@ -187,6 +200,7 @@ jobs:
         # Thresholds are the floor for each package, set just below the
         # coverage at the time they were introduced. Raise them as coverage
         # improves; never lower them to make a PR pass.
+        shell: bash
         run: |
           set -euo pipefail
           node - "$RUNNER_TEMP/coverage" <<'EOF'
