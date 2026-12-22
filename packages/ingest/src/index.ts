@@ -68,6 +68,9 @@ export type {
   StreamFailure,
   SummaryLogEntry,
 } from './poller.js';
+export { backfillProgress, DEFAULT_PROGRESS_LOG_EVERY_PAGES } from './poller.js';
+export type { Clock } from './clock.js';
+export { systemClock, FakeClock } from './clock.js';
 export { DEFAULT_LIVE_LAG_THRESHOLD, DEFAULT_VERSION_CHECK_INTERVAL_MS } from './poller.js';
 export type { StreamMode, ProtocolVersionInfo } from './types.js';
 

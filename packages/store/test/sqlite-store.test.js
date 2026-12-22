@@ -1915,6 +1915,31 @@ test('addressPosition still drives from idx_event_addresses_address (#147)', asy
   await rm(dir, { recursive: true, force: true });
 });
 
+test('an event whose raw XDR cannot be parsed is quarantined and the rest of the page is stored (#375)', async () => {
+  const store = new SqliteEventStore({ path: ':memory:' });
+  const page = fixture.events.slice(0, 10);
+  assert.equal(page.length, 10, 'fixture must provide a full page of ten events');
+  const bad = {
+    ...page[0],
+    id: 'unparseable-xdr-event',
+    topic: ['not-valid-xdr!!!'],
+    value: 'also-not-valid-xdr!!!',
+  };
+  const batch = [bad, ...page.slice(1)];
+
+  await store.insertEvents(batch);
+
+  const stats = await store.getStats();
+  assert.equal(stats.eventCount, 9, 'the nine good events must still be stored');
+  assert.equal(stats.quarantineCount, 1, 'the one bad event must be quarantined');
+
+  const stored = await store.queryEvents({ limit: MAX_QUERY_LIMIT });
+  assert.equal(stored.total, 9);
+  assert.ok(!stored.events.some((event) => event.id === bad.id));
+
+  await store.close();
+});
+
 test('migration 9 backfills topic types on rows written before it (#146)', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'lens-db-'));
   const path = join(dir, 'lens.db');

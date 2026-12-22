@@ -407,7 +407,48 @@ export class PostgresEventStore implements EventStore {
   // ---------------------------------------------------------------------------
 
   async insertEvents(events: RawEventInput[]): Promise<number> {
-    return this.insertDecoded(events.map((e) => decodeEvent(e)));
+    if (events.length === 0) return 0;
+    const decoded: LensEvent[] = [];
+    const quarantined: { raw: RawEventInput; error: string }[] = [];
+    for (const raw of events) {
+      try {
+        decoded.push(decodeEvent(raw));
+      } catch (error) {
+        // #375: an event whose XDR cannot be parsed at all must not block the
+        // page it arrived on. Park it with its payload and error, carry on.
+        quarantined.push({ raw, error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    if (quarantined.length > 0) {
+      await this.#tx(async (db) => {
+        for (const item of quarantined) await this.#quarantine(db, item.raw, item.error);
+      });
+      for (const item of quarantined) {
+        this.#log.warn('event_quarantined', `quarantined event ${item.raw.id}: ${item.error}`, {
+          eventId: item.raw.id,
+          contractId: item.raw.contractId,
+          ledger: item.raw.ledger,
+        });
+      }
+    }
+    return this.insertDecoded(decoded);
+  }
+
+  /** Store an undecodable raw event with its payload and error, idempotently. */
+  async #quarantine(db: PgQueryable, raw: RawEventInput, error: string): Promise<void> {
+    await db.query(
+      `INSERT INTO event_quarantine (event_id, contract_id, ledger, payload, error, quarantined_at)
+       VALUES ($1, $2, $3, $4::jsonb, $5, $6)
+       ON CONFLICT (event_id) DO NOTHING`,
+      [
+        raw.id,
+        raw.contractId,
+        raw.ledger,
+        JSON.stringify(raw),
+        error,
+        new Date().toISOString(),
+      ],
+    );
   }
 
   async insertDecoded(events: LensEvent[]): Promise<number> {
@@ -1067,6 +1108,10 @@ export class PostgresEventStore implements EventStore {
     );
     const version = await this.#readPool.query('SELECT COALESCE(MAX(version), 0)::int AS v FROM schema_migrations');
     const size = await this.#readPool.query('SELECT pg_database_size(current_database())::text AS bytes');
+    // No migration creates `event_quarantine` yet, so a missing table reads as zero (#375).
+    const quarantine = await this.#pool
+      .query('SELECT COUNT(*)::int AS n FROM event_quarantine')
+      .catch(() => ({ rows: [{ n: 0 }] }));
     const row: Record<string, unknown> = rows[0] ?? {};
     const nullable = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
 
@@ -1077,6 +1122,7 @@ export class PostgresEventStore implements EventStore {
       maxLedger: nullable(row['max_ledger']),
       schemaVersion: Number(version.rows[0]?.['v'] ?? 0),
       decodeErrorCount: Number(row['decode_error_count'] ?? 0),
+      quarantineCount: Number(quarantine.rows[0]?.['n'] ?? 0),
       // The whole database, not just this schema: Postgres has no cheaper figure.
       sizeBytes: nullable(size.rows[0]?.['bytes']),
       // Postgres' WAL is cluster-wide and managed by the server, not a file beside the data.

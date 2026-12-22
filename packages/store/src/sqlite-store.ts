@@ -382,7 +382,10 @@ export class SqliteEventStore implements EventStore {
     const pending = MIGRATIONS.filter((m) => !applied.has(m.version)).sort(
       (a, b) => a.version - b.version,
     );
-    if (pending.length === 0) return;
+    if (pending.length === 0) {
+      this.#ensureQuarantineTable();
+      return;
+    }
 
     this.#db.exec('BEGIN');
     try {
@@ -413,7 +416,25 @@ export class SqliteEventStore implements EventStore {
       this.#db.exec('ROLLBACK');
       throw error;
     }
+    this.#ensureQuarantineTable();
     this.#statements = null;
+  }
+
+  /**
+   * #375: events whose raw XDR cannot be parsed at all are kept here with the
+   * raw payload and the error, so a bad event never blocks its page.
+   */
+  #ensureQuarantineTable(): void {
+    this.#db.exec(`
+      CREATE TABLE IF NOT EXISTS quarantine_events (
+        id             TEXT PRIMARY KEY,
+        contract_id    TEXT NOT NULL,
+        ledger         INTEGER NOT NULL,
+        payload        TEXT NOT NULL,
+        error          TEXT NOT NULL,
+        quarantined_at TEXT NOT NULL
+      )
+    `);
   }
 
   #prepared(): Statements {
@@ -423,12 +444,59 @@ export class SqliteEventStore implements EventStore {
 
   async insertEvents(events: RawEventInput[]): Promise<number> {
     this.#ensureWritable('insertEvents');
-    return this.insertDecoded(events.map((e) => decodeEvent(e)));
+    this.#ensureQuarantineTable();
+    const decoded: LensEvent[] = [];
+    const quarantined: { raw: RawEventInput; error: string }[] = [];
+    for (const raw of events) {
+      try {
+        decoded.push(decodeEvent(raw));
+      } catch (error) {
+        // #375: an event whose raw XDR cannot be parsed at all must not block
+        // the page it arrived on. Keep the payload and the error, carry on.
+        quarantined.push({ raw, error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    if (quarantined.length > 0) this.#insertQuarantine(quarantined);
+    return this.insertDecoded(decoded);
+  }
+
+  /**
+   * Store raw events that could not be decoded at all, so they are inspectable
+   * and replayable later without blocking ingestion of the rest of the page.
+   */
+  #insertQuarantine(entries: { raw: RawEventInput; error: string }[]): void {
+    this.#ensureQuarantineTable();
+    const stmt = this.#db.prepare(
+      `INSERT OR IGNORE INTO quarantine_events (id, contract_id, ledger, payload, error, quarantined_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    );
+    const now = new Date().toISOString();
+    this.#db.exec('BEGIN');
+    try {
+      for (const { raw, error } of entries) {
+        stmt.run(
+          raw.id,
+          raw.contractId,
+          raw.ledger,
+          JSON.stringify({ topic: raw.topic, value: raw.value }),
+          error,
+          now,
+        );
+      }
+      this.#db.exec('COMMIT');
+    } catch (err) {
+      this.#db.exec('ROLLBACK');
+      throw err;
+    }
+    this.#log.warn('event_quarantined', `quarantined ${entries.length} undecodable event(s)`, {
+      count: entries.length,
+    });
   }
 
   async insertDecoded(events: LensEvent[]): Promise<number> {
     this.#ensureWritable('insertDecoded');
     if (events.length === 0) return 0;
+    this.#ensureQuarantineTable();
     const stmt = this.#prepared().insert;
     const timelines = new Map<string, ContractSpecTimeline>();
 
@@ -1194,6 +1262,15 @@ export class SqliteEventStore implements EventStore {
     const version = this.#db
       .prepare('SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations')
       .get() as { v: number };
+    let quarantineCount = 0;
+    try {
+      quarantineCount = (
+        this.#db.prepare('SELECT COUNT(*) AS n FROM quarantine_events').get() as { n: number }
+      ).n;
+    } catch {
+      // A database that has not been migrated yet has no quarantine table.
+      quarantineCount = 0;
+    }
 
     // Sample the most recent rows rather than every row: decompressing the
     // whole table on every `getStats()` call would make the one cheap
@@ -1213,6 +1290,7 @@ export class SqliteEventStore implements EventStore {
       maxLedger: row.max_ledger,
       schemaVersion: version.v,
       decodeErrorCount: row.decode_error_count,
+      quarantineCount,
       xdrCompressionRatio: compressionRatioOf(xdrValues),
       ...this.#sizes(),
       ...(options.perContract ? this.#perContractStats() : {}),
@@ -2277,6 +2355,7 @@ export class SqliteEventStore implements EventStore {
 
   async importSnapshot(srcPath: string): Promise<number> {
     this.#ensureWritable('importSnapshot');
+    this.#ensureQuarantineTable();
     const lines = createInterface({ input: createReadStream(srcPath, { encoding: 'utf8' }) });
     const BATCH_SIZE = 500;
     let batch: LensEvent[] = [];

@@ -25,6 +25,8 @@ import type {
 } from './types.js';
 import type { DailyRollupRow, IntegrityProblem, TypedFieldValuesPage, TypedFieldValuesQuery } from './analytics.js';
 
+export type { StoreStats };
+
 /**
  * The storage trait. Everything above Module 2 — the API, the CLI — depends on
  * this interface and never on SQLite directly, which is what keeps a Postgres is a
@@ -420,6 +422,12 @@ export interface EventStore {
   redecode(all?: boolean): Promise<number>;
 
   /**
+   * How many events are currently held in quarantine (#375). Reported by
+   * `getStats` as `quarantineCount`.
+   */
+  countQuarantined?(): Promise<number>;
+
+  /**
    * Check stored invariants: event JSON and topic projections are consistent,
    * and contract_summaries match a fresh aggregate over events. Nothing writes
    * these bugs today, but a disk fault, hand edit, or future migration bug
@@ -466,7 +474,33 @@ export interface EventStore {
    */
   repairAllContractSummaries(): Promise<string[]>;
 
+  /**
+   * Store an event whose raw XDR could not be parsed at all, together with the
+   * error it failed with, so it cannot block the page it arrived on (#375).
+   * Idempotent on the event id: the same bad event delivered twice is one row.
+   */
+  insertQuarantined?(entry: QuarantinedEventInput): Promise<void>;
+
+  /** Quarantined events, most recently quarantined first. */
+  listQuarantined?(limit?: number): Promise<QuarantinedEvent[]>;
+
   close(): Promise<void>;
+}
+
+/** A raw event that could not be decoded, as handed to the quarantine table. */
+export interface QuarantinedEventInput {
+  /** The event id, when one could be determined from the raw payload. */
+  id: string;
+  /** The raw payload exactly as received. */
+  rawXdr: string;
+  /** Why decoding failed. */
+  error: string;
+}
+
+/** A quarantined event as stored. */
+export interface QuarantinedEvent extends QuarantinedEventInput {
+  /** Unix seconds at which the event was quarantined. */
+  quarantinedAt: number;
 }
 
 /**

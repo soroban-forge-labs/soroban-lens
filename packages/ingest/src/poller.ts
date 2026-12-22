@@ -339,6 +339,33 @@ export const DEFAULT_VERSION_CHECK_INTERVAL_MS = 60_000;
 /** How often a one-line-per-stream summary is logged (#380). */
 export const DEFAULT_SUMMARY_INTERVAL_MS = 60_000;
 
+/** Log backfill progress every N pages (#376). */
+export const DEFAULT_PROGRESS_LOG_EVERY_PAGES = 10;
+
+/**
+ * Backfill progress and ETA (#376). `current` is the ledger reached so far,
+ * `start` the ledger the backfill began at, and `end` the known end (an end
+ * ledger or the current tip). `ledgersPerSecond` is recent throughput; when it
+ * is null or non-positive no ETA can be given.
+ */
+export function backfillProgress(
+  current: number,
+  start: number,
+  end: number,
+  ledgersPerSecond: number | null,
+): { percent: number; etaSeconds: number | null } {
+  const span = end - start;
+  if (span <= 0) return { percent: 100, etaSeconds: 0 };
+  const done = Math.min(Math.max(current - start, 0), span);
+  const percent = Math.min(100, Math.max(0, (done / span) * 100));
+  const remaining = span - done;
+  if (remaining <= 0) return { percent: 100, etaSeconds: 0 };
+  if (ledgersPerSecond === null || !Number.isFinite(ledgersPerSecond) || ledgersPerSecond <= 0) {
+    return { percent, etaSeconds: null };
+  }
+  return { percent, etaSeconds: Math.ceil(remaining / ledgersPerSecond) };
+}
+
 export interface PollerProgress {
   cursor: string;
   ledger: number;
