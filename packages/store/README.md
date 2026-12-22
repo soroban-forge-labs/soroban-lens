@@ -93,9 +93,16 @@ spec: `{ 'name': 'transfer', 'fields': [{ 'name': 'amount', 'type': 'i128', 'loc
 'data', 'value': '100' }, … ] }`. Matching is the SDK's `Spec.parseEvent`; what
 this adds is each field's declared type, which parseEvent does not return.
 
-Specs are stored per contract (`contract_specs`, migration 6) as raw base64
-`ScSpecEntry` XDR, and the typed view is computed at read time, never written
-into the event row. A separate `typed_event_fields` table (migration 10) can
+Specs are stored as raw base64 `ScSpecEntry` XDR, and the typed view is
+computed at read time, never written into the event row. `contract_specs`
+(migration 6) holds each contract's current lookup; `wasm_specs` and
+`contract_spec_versions` (migration 13, #157) keep one spec per Wasm hash and
+the ledger from which each contract ran each Wasm. `listContractSpecVersions`
+returns that history, and every decode — the API's typed view and the
+typed-field index — uses the version live at the event's ledger, reported as
+`typed.wasmHash`. `saveContractSpec` documents where a new version starts; see
+[docs/typed-events.md](../../docs/typed-events.md#contract-upgrades) and
+[ADR-010](../../docs/adr/010-spec-per-wasm-version.md). A separate `typed_event_fields` table (migration 10) can
 index typed values for equality and numeric range filters without changing the
 event's generic representation. Saving a spec backfills prior events for that
 contract.
@@ -112,7 +119,7 @@ their spec out by hand. Declaration order matters there: the pre-protocol-23
 `mint`/`clawback` carried an extra admin topic, and a spec matches on a
 *minimum* topic count, so the legacy four-topic shapes come first.
 
-`SpecCache` holds parsed decoders per contract with a TTL, misses included —
+`SpecCache` holds each contract's parsed versions (`ContractSpecTimeline`) with a TTL, misses included —
 most contracts have no spec, and asking the store again for every row would
 cost more than the decode.
 

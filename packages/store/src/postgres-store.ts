@@ -10,7 +10,16 @@ import {
   parseMuxedAddress,
   transferToMuxedId,
 } from './decode.js';
-import { decodeTypedFields, decoderFromRecord, validateTypedFieldQuery } from './typed-fields.js';
+import { decodeTypedFields, validateTypedFieldQuery, decoderFromRecord } from './typed-fields.js';
+import { ContractSpecTimeline, executableUpdateWasmHash } from './spec.js';
+import {
+  isVersionedSpec,
+  planSpecVersion,
+  redundantSpecVersions,
+  specVersionFromRow,
+  upgradeStartLedger,
+  type StoredSpecVersion,
+} from './spec-versions.js';
 import { PER_CONTRACT_STATS_LIMIT, PER_CONTRACT_STATS_TTL_MS, type PruneOptions, type VacuumResult } from './store.js';
 import {
   ROLLUP_DAY_SECONDS,
@@ -44,6 +53,7 @@ import {
 } from './store.js';
 import type {
   ContractSpecRecord,
+  ContractSpecVersion,
   AddressContractSummary,
   ContractPage,
   ContractSummary,
@@ -398,6 +408,7 @@ export class PostgresEventStore implements EventStore {
     // and Module 1 replays it on restart.
     return this.#tx(async (db) => {
       let inserted = 0;
+      const timelines = new Map<string, ContractSpecTimeline>();
       const insertedEvents: LensEvent[] = [];
       const decoders = new Map<string, ReturnType<typeof decoderFromRecord>>();
       const summaryDeltas = new Map<
@@ -443,13 +454,13 @@ export class PostgresEventStore implements EventStore {
           }
           await this.#insertAddresses(db, e.id, e);
           if (this.#typedFieldIndex) {
-            let decoder = decoders.get(e.contractId);
-            if (!decoders.has(e.contractId)) {
-              const { rows } = await db.query('SELECT * FROM contract_specs WHERE contract_id = $1', [e.contractId]);
-              decoder = this.#typedDecoder(rows[0] ? contractSpecFromRow(rows[0]) : null);
-              decoders.set(e.contractId, decoder);
+            // #157: the spec live at this event's ledger, not the newest one.
+            let timeline = timelines.get(e.contractId);
+            if (!timeline) {
+              timeline = await this.#specTimeline(db, e.contractId);
+              timelines.set(e.contractId, timeline);
             }
-            for (const field of decodeTypedFields(decoder ?? null, e)) {
+            for (const field of decodeTypedFields(timeline.at(e.ledger), e)) {
               await db.query(
                 `INSERT INTO typed_event_fields (event_id, field_name, field_type, text_value, numeric_value, decimal_value)
                  VALUES ($1, $2, $3, $4, $5, $6::NUMERIC) ON CONFLICT DO NOTHING`,
@@ -523,16 +534,20 @@ export class PostgresEventStore implements EventStore {
     }
   }
 
-  #typedDecoder(record: ContractSpecRecord | null): ReturnType<typeof decoderFromRecord> {
-    try {
-      return decoderFromRecord(record);
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      this.#log.warn('typed_field_spec_invalid', `could not index typed fields: ${reason}`, {
-        contractId: record?.contractId ?? 'unknown',
-      });
-      return null;
-    }
+  /** Every spec the contract has had, for typed-field indexing (#156, #157). */
+  async #specTimeline(db: PgQueryable, contractId: string): Promise<ContractSpecTimeline> {
+    const { rows } = await db.query('SELECT * FROM contract_specs WHERE contract_id = $1', [contractId]);
+    return ContractSpecTimeline.build(
+      rows[0] ? contractSpecFromRow(rows[0]) : null,
+      await readSpecVersions(db, contractId),
+      (error, wasmHash) => {
+        const reason = error instanceof Error ? error.message : String(error);
+        this.#log.warn('typed_field_spec_invalid', `could not index typed fields: ${reason}`, {
+          contractId,
+          ...(wasmHash !== undefined ? { wasmHash } : {}),
+        });
+      },
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -1049,38 +1064,44 @@ export class PostgresEventStore implements EventStore {
   async saveContractSpec(record: ContractSpecRecord): Promise<void> {
     this.#specCache.delete(record.contractId);
     await this.#tx(async (db) => {
-      await db.query(
-        `INSERT INTO contract_specs (contract_id, source, wasm_hash, entries_xdr, event_count, error, fetched_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
-         ON CONFLICT (contract_id) DO UPDATE SET source = EXCLUDED.source,
-                                                 wasm_hash = EXCLUDED.wasm_hash,
-                                                 entries_xdr = EXCLUDED.entries_xdr,
-                                                 event_count = EXCLUDED.event_count,
-                                                 error = EXCLUDED.error,
-                                                 fetched_at = EXCLUDED.fetched_at`,
-        [
-          record.contractId,
-          record.source,
-          record.wasmHash ?? null,
-          JSON.stringify(record.entriesXdr),
-          record.eventCount,
-          record.error ?? null,
-          record.fetchedAt,
-        ],
-      );
+      // #157: a Wasm spec joins the contract's history first; the current
+      // record moves only when this Wasm is now the contract's newest.
+      const isCurrent = isVersionedSpec(record) ? await saveSpecVersion(db, record) : true;
+      if (isCurrent) {
+        await db.query(
+          `INSERT INTO contract_specs (contract_id, source, wasm_hash, entries_xdr, event_count, error, fetched_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
+           ON CONFLICT (contract_id) DO UPDATE SET source = EXCLUDED.source,
+                                                   wasm_hash = EXCLUDED.wasm_hash,
+                                                   entries_xdr = EXCLUDED.entries_xdr,
+                                                   event_count = EXCLUDED.event_count,
+                                                   error = EXCLUDED.error,
+                                                   fetched_at = EXCLUDED.fetched_at`,
+          [
+            record.contractId,
+            record.source,
+            record.wasmHash ?? null,
+            JSON.stringify(record.entriesXdr),
+            record.eventCount,
+            record.error ?? null,
+            record.fetchedAt,
+          ],
+        );
+      }
       if (!this.#typedFieldIndex) return;
 
-      const decoder = this.#typedDecoder(record);
+      // Backfill (#156) with each event's own version (#157).
+      const timeline = await this.#specTimeline(db, record.contractId);
       await db.query(
         `DELETE FROM typed_event_fields
          WHERE event_id IN (SELECT id FROM events WHERE contract_id = $1)`,
         [record.contractId],
       );
-      if (!decoder) return;
+      if (!timeline.hasDecoder()) return;
       const { rows } = await db.query('SELECT * FROM events WHERE contract_id = $1', [record.contractId]);
       for (const row of rows) {
         const event = rowToEvent(row);
-        for (const field of decodeTypedFields(decoder, event)) {
+        for (const field of decodeTypedFields(timeline.at(event.ledger), event)) {
           await db.query(
             `INSERT INTO typed_event_fields (event_id, field_name, field_type, text_value, numeric_value, decimal_value)
              VALUES ($1, $2, $3, $4, $5, $6::NUMERIC) ON CONFLICT DO NOTHING`,
@@ -1100,6 +1121,10 @@ export class PostgresEventStore implements EventStore {
     const result = row ? { ...specSummary(row), entriesXdr: JSON.parse(String(row['entries_xdr'])) as string[] } : null;
     this.#specCache.set(contractId, result);
     return result;
+  }
+
+  async listContractSpecVersions(contractId: string): Promise<ContractSpecVersion[]> {
+    return readSpecVersions(this.#pool, contractId);
   }
 
   async listContractSpecs(): Promise<Omit<ContractSpecRecord, 'entriesXdr'>[]> {
@@ -1861,6 +1886,100 @@ function rowToEvent(row: Record<string, unknown>): LensEvent {
     indexedAt: String(row['indexed_at']),
     writtenByVersion: (row['written_by_version'] as string | null) ?? undefined,
   };
+}
+
+/**
+ * Store a Wasm's spec by hash and place it in the contract's history (see
+ * `EventStore.saveContractSpec` for where a new version starts). Runs inside
+ * the caller's transaction. Resolves to whether this Wasm is now the
+ * contract's newest version.
+ */
+async function saveSpecVersion(db: PgQueryable, record: ContractSpecRecord & { wasmHash: string }): Promise<boolean> {
+  await db.query(
+    `INSERT INTO wasm_specs (wasm_hash, entries_xdr, event_count, fetched_at)
+     VALUES ($1, $2, $3, $4)
+     ON CONFLICT (wasm_hash) DO UPDATE SET entries_xdr = EXCLUDED.entries_xdr,
+                                           event_count = EXCLUDED.event_count`,
+    [record.wasmHash, JSON.stringify(record.entriesXdr), record.eventCount, record.fetchedAt],
+  );
+  // Two saves for one contract at once would both read the same history and
+  // could each add a version; a transaction-scoped lock per contract makes
+  // them queue.
+  await db.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`contract_spec_versions:${record.contractId}`]);
+
+  const versions = await storedSpecVersions(db, record.contractId);
+  const plan = planSpecVersion(versions, record.wasmHash, record.fromLedger);
+  if (plan !== 'unchanged') {
+    const fromLedger =
+      plan === 'upgrade'
+        ? upgradeStartLedger(
+            versions,
+            await upgradeEventLedger(db, record.contractId, record.wasmHash),
+            await lastEventLedger(db, record.contractId),
+          )
+        : plan;
+    await db.query(
+      `INSERT INTO contract_spec_versions (contract_id, from_ledger, wasm_hash) VALUES ($1, $2, $3)
+       ON CONFLICT (contract_id, from_ledger) DO UPDATE SET wasm_hash = EXCLUDED.wasm_hash`,
+      [record.contractId, fromLedger, record.wasmHash],
+    );
+    for (const redundant of redundantSpecVersions(await storedSpecVersions(db, record.contractId))) {
+      await db.query('DELETE FROM contract_spec_versions WHERE contract_id = $1 AND from_ledger = $2', [
+        record.contractId,
+        redundant,
+      ]);
+    }
+  }
+  return (await storedSpecVersions(db, record.contractId)).at(-1)?.wasmHash === record.wasmHash;
+}
+
+async function storedSpecVersions(db: PgQueryable, contractId: string): Promise<StoredSpecVersion[]> {
+  const { rows } = await db.query(
+    'SELECT from_ledger, wasm_hash FROM contract_spec_versions WHERE contract_id = $1 ORDER BY from_ledger',
+    [contractId],
+  );
+  return rows.map((row) => ({ fromLedger: Number(row['from_ledger']), wasmHash: String(row['wasm_hash']) }));
+}
+
+/** The ledger of a stored `executable_update` event that switched the contract to `wasmHash`. */
+async function upgradeEventLedger(db: PgQueryable, contractId: string, wasmHash: string): Promise<number | null> {
+  const { rows } = await db.query(
+    `SELECT * FROM events
+     WHERE contract_id = $1 AND type = 'system' AND topic0 = 'executable_update'
+     ORDER BY id DESC`,
+    [contractId],
+  );
+  for (const row of rows) {
+    const event = rowToEvent(row);
+    if (executableUpdateWasmHash(event) === wasmHash) return event.ledger;
+  }
+  return null;
+}
+
+async function lastEventLedger(db: PgQueryable, contractId: string): Promise<number | null> {
+  const { rows } = await db.query('SELECT last_ledger FROM contract_summaries WHERE contract_id = $1', [contractId]);
+  return rows[0] ? Number(rows[0]['last_ledger']) : null;
+}
+
+async function readSpecVersions(db: PgQueryable, contractId: string): Promise<ContractSpecVersion[]> {
+  const { rows } = await db.query(
+    `SELECT v.contract_id, v.from_ledger, v.wasm_hash, w.entries_xdr, w.event_count, w.fetched_at
+     FROM contract_spec_versions v
+     JOIN wasm_specs w ON w.wasm_hash = v.wasm_hash
+     WHERE v.contract_id = $1
+     ORDER BY v.from_ledger`,
+    [contractId],
+  );
+  return rows.map((row) =>
+    specVersionFromRow({
+      contract_id: row['contract_id'],
+      from_ledger: row['from_ledger'],
+      wasm_hash: row['wasm_hash'],
+      entries_xdr: row['entries_xdr'],
+      event_count: row['event_count'],
+      fetched_at: row['fetched_at'],
+    }),
+  );
 }
 
 function specSummary(row: Record<string, unknown>): Omit<ContractSpecRecord, 'entriesXdr'> {

@@ -1,5 +1,6 @@
 import { decodeEvent, topicKey } from './decode.js';
 import { LATEST_SCHEMA_VERSION } from './schema.js';
+import type { ContractSpecVersion } from './types.js';
 import type { DailyRollupRow, TypedFieldValuesPage, TypedFieldValuesQuery } from './analytics.js';
 import type { VacuumResult } from './store.js';
 import {
@@ -344,6 +345,10 @@ export class MemoryEventStore implements EventStore {
 
   async getContractSpec(contractId: string): Promise<ContractSpecRecord | null> {
     return this.#specs.get(contractId) ?? null;
+  }
+
+  async listContractSpecVersions(_contractId: string): Promise<ContractSpecVersion[]> {
+    return [];
   }
 
   async listContractSpecs(): Promise<Omit<ContractSpecRecord, 'entriesXdr'>[]> {

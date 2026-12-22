@@ -1324,7 +1324,10 @@ export function createApiServer(options: ApiServerOptions): Server {
   if (sunsetHeader === 'Invalid Date') throw new RangeError('sunsetDate must be a valid date.');
   // One per server: specs are per database, and the TTL is what lets a spec
   // the indexer fetches after startup show up without restarting the API.
-  const specs = new SpecCache((contractId) => store.getContractSpec(contractId));
+  const specs = new SpecCache((contractId) => store.getContractSpec(contractId), {
+    // #157: each event decodes with the spec live at its ledger.
+    loadVersions: (contractId) => store.listContractSpecVersions(contractId),
+  });
   const webhooks = options.webhooks?.enabled ? new WebhookManager(store, options.webhooks, log) : undefined;
   const streams = new EventStreamHub(store, (events) => specs.annotate(events), log, options.stream);
 

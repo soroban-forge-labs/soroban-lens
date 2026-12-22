@@ -1194,6 +1194,20 @@ test('the typed view is on every event-returning route', async () => {
   });
 });
 
+test('the typed view reads each event with the Wasm version live at its ledger, and names it (#157)', async () => {
+  await withServer(async ({ get, store }) => {
+    const contractId = 'CA7FJ4GGN24VDBV544EFKIOKYX6MVOFPU64Z4KAWYP2RAJDFVGOFY5ZA';
+    const v1 = specFixture.find((s) => s.contractId === contractId);
+    const v2Hash = 'ff'.repeat(32);
+    await store.saveContractSpec(v1);
+    await store.saveContractSpec({ ...v1, wasmHash: v2Hash, fromLedger: 4695319 });
+
+    const { body } = await get(`/contracts/${contractId}/events?order=asc&limit=10`);
+    const byLedger = Object.fromEntries(body.events.map((e) => [e.ledger, e.typed?.wasmHash]));
+    assert.deepEqual(byLedger, { 4695318: v1.wasmHash, 4695319: v2Hash });
+  });
+});
+
 test('events from a contract with no spec have no typed field at all', async () => {
   await withServer(async ({ get }) => {
     const { body } = await get('/events?limit=100');
