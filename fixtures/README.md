@@ -72,6 +72,17 @@ offline. One fixture event (`CBF2LTEN…`'s `new_block_event`) is emitted
 without being declared in its contract's spec — kept deliberately, as the case
 that must fall back to the generic view.
 
+## `testnet-transaction-sources.json`
+
+Real testnet traffic for transaction source accounts (#358), recorded from
+`https://soroban-testnet.stellar.org` on **2026-12-21**: one `getEvents` page
+(limit 8) of SEP-41 `transfer` events with no contract filter, the raw
+`getTransaction` response for each of its 4 transactions (one is a fee bump,
+so the fee payer and the inner source differ), and the node's `NOT_FOUND`
+answer for a hash it does not have. The `_source` block records the requests.
+Used by `packages/ingest/test/tx-source.test.js`, `packages/store/test/transaction-sources.test.js`
+and `packages/cli/test/page-store.test.js`.
+
 ## Refreshing
 
 RPC nodes retain roughly 7 days of history (120 960 ledgers), so these ledgers
@@ -160,3 +171,13 @@ Refresh it with the recorder (see `packages/ingest/README.md` → "Recording
 RPC traffic"). The `_source` block records how the current file was produced;
 if you regenerate against newer ledgers, update the request block to match
 and re-run `npm test -w @soroban-lens/ingest`.
+
+## `testnet-topic-recording.json`
+
+A topic-only `getEvents` recording (#356), captured with `RpcRecorder` from
+`https://soroban-testnet.stellar.org` on **2026-12-21**: every contract's SEP-41
+`transfer` events (`[sym:transfer, *, *]` and `[sym:transfer, *, *, *]`) with no
+contract filter, two pages of ten, ledgers 6366924–6366926. The 20 events come
+from three contracts: the native XLM SAC (16) and two tokens (3 and 1). The
+`_source` block records the request. Used by the topic-stream tests in
+`packages/ingest` and `packages/cli`.

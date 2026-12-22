@@ -1,11 +1,18 @@
 #!/usr/bin/env node
 /** `soroban-lens-api` — serve the query API over an indexed database. */
 import { parseArgs } from 'node:util';
-import { PooledSqliteEventStore, SqliteApiKeyStore, SqliteEventStore, createLogger } from '@soroban-lens/store';
-import type { ApiKeyRecord } from '@soroban-lens/store';
+import {
+  MemoryAdminAuditLog,
+  PooledSqliteEventStore,
+  SqliteAdminAuditLog,
+  SqliteApiKeyStore,
+  SqliteEventStore,
+  createLogger,
+} from '@soroban-lens/store';
+import type { AdminAuditLog, ApiKeyRecord, EventStore } from '@soroban-lens/store';
 import { CidrList } from './net.js';
 import { startTracing } from './tracing.js';
-import type { EventStore } from '@soroban-lens/store';
+import { ApiKeyAuthenticator } from './auth.js';
 import { loadContractLabels } from './labels.js';
 import { createApiServer, shutdownApiServer } from './server.js';
 import { ApiMetrics, parseMetricsPort, startApiMetricsServer } from './metrics.js';
@@ -46,7 +53,13 @@ Access control (all off unless set):
   LENS_RATE_LIMIT_RPS    Requests per second allowed per client IP (token bucket).
   LENS_RATE_LIMIT_BURST  Bucket size (default: LENS_RATE_LIMIT_RPS, rounded up).
   LENS_API_KEYS          Comma-separated API keys; when set, requests must send
-                         X-API-Key or Authorization: Bearer <key>.
+                         X-API-Key or Authorization: Bearer <key>. Entries are
+                         key, name:key:scope or name:key:scope:expiry (scope read
+                         or admin; expiry 2027-01-31 or an ISO-8601 time).
+  LENS_API_KEY_EXPIRY_WARNING_DAYS  Warn about keys expiring within this many
+                         days, at startup and in GET /admin/keys (default 14).
+  LENS_MAX_BODY_BYTES    Largest POST body accepted, in bytes; larger gets 413
+                         (default 102400, i.e. 100 KiB).
   LENS_TRUST_PROXY       1 to read the client IP from X-Forwarded-For from any peer.
                          Prefer LENS_TRUSTED_PROXIES.
   LENS_TRUSTED_PROXIES   Proxies allowed to set X-Forwarded-For: IPs, CIDRs or
@@ -63,6 +76,17 @@ Tracing (off unless the standard OpenTelemetry variables are set):
   OTEL_SERVICE_NAME              Default soroban-lens-api.
   Needs: npm install @opentelemetry/api @opentelemetry/sdk-node
 
+Slow and timed-out requests:
+  LENS_SLOW_REQUEST_MS   Log at warn, with route, query and request id, any request slower
+                         than this many ms (default 1000, 0 to turn off).
+  LENS_QUERY_TIMEOUT_MS  Answer 504 (problem+json) when a request's query runs longer than
+                         this many ms (default: off).
+
+Deprecation of unversioned routes:
+  LENS_SUNSET_DATE       Date the unversioned routes go away (e.g. 2027-06-30). Sent as
+                         the Sunset header; every unversioned route already sends
+                         Deprecation and a Link to its /v1 equivalent.
+
 Performance:
   LENS_READ_POOL_SIZE   Worker threads serving store reads (default 2, 0 to
                         disable). node:sqlite is synchronous, so without a pool
@@ -72,6 +96,7 @@ Optional features (both off by default):
   LENS_GRAPHQL=1                 Serve GraphQL at /graphql.
   LENS_GRAPHQL_MAX_DEPTH=<n>     Deepest query allowed (default 8).
   LENS_GRAPHQL_MAX_COMPLEXITY=<n> Highest estimated query cost (default 5000).
+  LENS_GRAPHQL_MAX_QUERY_LENGTH=<n> Longest query document, in characters (default 10000).
   LENS_WEBHOOKS=1                Serve webhook subscriptions at /webhooks.
   LENS_WEBHOOKS_TOKEN=<secret>   Require this bearer token on /webhooks (recommended).
   LENS_WEBHOOKS_ALLOW_PRIVATE=1  Allow loopback/private targets. Development only.
@@ -218,6 +243,25 @@ function parseReadPoolSize(): number {
 }
 
 const readPoolSize = parseReadPoolSize();
+
+/** A non-negative integer of milliseconds from the environment, or undefined when unset. */
+function envMs(name: string): number | undefined {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === '') return undefined;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 0) {
+    log.error('config', `${name} must be a non-negative integer number of milliseconds, got "${raw}".`);
+    process.exit(1);
+  }
+  return value;
+}
+const slowRequestMs = envMs('LENS_SLOW_REQUEST_MS');
+const queryTimeoutMs = envMs('LENS_QUERY_TIMEOUT_MS');
+const sunsetDate = process.env.LENS_SUNSET_DATE?.trim();
+if (sunsetDate && Number.isNaN(Date.parse(sunsetDate))) {
+  log.error('config', `LENS_SUNSET_DATE must be a date such as 2027-06-30, got "${sunsetDate}".`);
+  process.exit(1);
+}
 // Read-only either way: the API never writes, and a bug in it should not be
 // able to.
 const storeOptions = { path: dbPath, log, readOnly: true } as const;
@@ -239,7 +283,47 @@ function envInt(name: string): number | undefined {
 }
 const graphqlMaxDepth = envInt('LENS_GRAPHQL_MAX_DEPTH');
 const graphqlMaxComplexity = envInt('LENS_GRAPHQL_MAX_COMPLEXITY');
+const graphqlMaxQueryLength = envInt('LENS_GRAPHQL_MAX_QUERY_LENGTH');
 const webhookToken = process.env.LENS_WEBHOOKS_TOKEN;
+
+const maxBodyRaw = process.env.LENS_MAX_BODY_BYTES;
+const maxBodyBytes = envInt('LENS_MAX_BODY_BYTES');
+if (maxBodyRaw !== undefined && maxBodyRaw.trim() !== '' && maxBodyBytes === undefined) {
+  log.error('config', `LENS_MAX_BODY_BYTES must be a positive integer, got "${maxBodyRaw}".`);
+  process.exit(1);
+}
+
+// #452: refuse an unreadable expiry at startup, and say which keys are about to stop working.
+const warningDays = envInt('LENS_API_KEY_EXPIRY_WARNING_DAYS') ?? 14;
+const apiKeyOptions = { expiryWarningMs: warningDays * 24 * 60 * 60 * 1000 };
+try {
+  const keys = new ApiKeyAuthenticator(apiKeys, apiKeyOptions);
+  for (const key of keys.list()) {
+    if (key.expired) {
+      log.warn('api_key_expired', `API key "${key.name}" expired at ${key.expiresAt}; requests using it are refused.`, { name: key.name });
+    } else if (key.expiringSoon) {
+      log.warn('api_key_expiring', `API key "${key.name}" expires at ${key.expiresAt}.`, { name: key.name, expiresAt: key.expiresAt ?? undefined });
+    }
+  }
+} catch (error) {
+  log.error('config', `LENS_API_KEYS: ${error instanceof Error ? error.message : String(error)}`);
+  process.exit(1);
+}
+
+// #451: admin actions go to the admin_audit_log table of the same database,
+// through the API's one narrow writer. On a database the indexer has not yet
+// migrated to v13 they are kept in memory, with a warning, rather than lost.
+let auditLog: AdminAuditLog;
+try {
+  auditLog = new SqliteAdminAuditLog(dbPath);
+} catch (error) {
+  log.warn(
+    'audit_log',
+    `admin actions will be kept in memory only: ${error instanceof Error ? error.message : String(error)}`,
+  );
+  auditLog = new MemoryAdminAuditLog();
+}
+
 const server = createApiServer({
   store,
   timeouts,
@@ -257,11 +341,18 @@ const server = createApiServer({
     ? { corsOrigin: values.cors ?? (process.env.LENS_CORS_ORIGIN as string) }
     : {}),
   log,
+  ...(slowRequestMs !== undefined ? { slowRequestMs } : {}),
+  ...(queryTimeoutMs ? { queryTimeoutMs } : {}),
+  ...(sunsetDate ? { sunsetDate } : {}),
   ...(metrics ? { metrics } : {}),
+  ...(maxBodyBytes !== undefined ? { maxBodyBytes } : {}),
+  auditLog,
+  apiKeyOptions,
   graphql: {
     enabled: process.env.LENS_GRAPHQL === '1',
     ...(graphqlMaxDepth !== undefined ? { maxDepth: graphqlMaxDepth } : {}),
     ...(graphqlMaxComplexity !== undefined ? { maxComplexity: graphqlMaxComplexity } : {}),
+    ...(graphqlMaxQueryLength !== undefined ? { maxQueryLength: graphqlMaxQueryLength } : {}),
   },
   webhooks: {
     enabled: process.env.LENS_WEBHOOKS === '1',
@@ -307,7 +398,7 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
         metricsServer?.close();
         await keyStore?.close();
         await tracing?.shutdown().catch(() => undefined);
-        return store.close();
+        return Promise.all([store.close(), auditLog.close()]);
       })
       .finally(() => process.exit(0));
   });

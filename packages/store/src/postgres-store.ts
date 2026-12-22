@@ -11,6 +11,24 @@ import {
   transferToMuxedId,
 } from './decode.js';
 import { decodeTypedFields, decoderFromRecord, validateTypedFieldQuery } from './typed-fields.js';
+import { PER_CONTRACT_STATS_LIMIT, PER_CONTRACT_STATS_TTL_MS, type PruneOptions, type VacuumResult } from './store.js';
+import {
+  ROLLUP_DAY_SECONDS,
+  batchChecksum,
+  decodeTypedSortCursor,
+  decodeValuesCursor,
+  encodeTypedSortCursor,
+  encodeValuesCursor,
+  rollupFilter,
+  typedFieldValuesLimit,
+  typedSortIsNumeric,
+  validateTypedFieldValuesQuery,
+  validateTypedSort,
+  type DailyRollupRow,
+  type IntegrityProblem,
+  type TypedFieldValuesPage,
+  type TypedFieldValuesQuery,
+} from './analytics.js';
 import type { Logger } from './logger.js';
 import { LATEST_SCHEMA_VERSION } from './schema.js';
 import { POSTGRES_MIGRATIONS } from './postgres-schema.js';
@@ -18,6 +36,7 @@ import {
   normaliseLimit,
   MAX_QUERY_CONTRACT_IDS,
   resolvePruneFilter,
+  streamEventsViaPaging,
   type EventStore,
   type PruneFilter,
   type PruneToSizeResult,
@@ -38,6 +57,8 @@ import type {
   TopicCount,
   TimeBucket,
   TimeBucketCount,
+  ContractStorageStats,
+  StoreStatsOptions,
 } from './types.js';
 
 /**
@@ -74,6 +95,21 @@ export interface PostgresStoreOptions {
   schema?: string;
   /** Maximum pool size when opening one. Defaults to the `pg` default (10). */
   max?: number;
+  /**
+   * `postgres://user:pass@replica-host:5432/db` for a read replica (#403).
+   * When set, every read-only query (`getEvent`, `queryEvents`,
+   * `listContracts`, stats, etc.) runs against this pool instead of the
+   * primary, so reporting/analytics traffic does not compete with the
+   * indexer's writes. Writes, transactions and migrations always use the
+   * primary pool. Falls back to the primary pool when unset — replica lag
+   * means a read right after a write can observe stale data, which is an
+   * accepted tradeoff for callers that opt in.
+   */
+  replicaConnectionString?: string;
+  /** An existing pool to use for reads instead of opening one from `replicaConnectionString`. Not ended by `close()`. */
+  replicaPool?: PgPool;
+  /** Maximum pool size for the replica pool when opening one. Defaults to `max`. */
+  replicaMax?: number;
   /** Run migrations on connect. Defaults to true. */
   migrateOnOpen?: boolean;
   /** Structured logger for migration events. Defaults to a no-op. */
@@ -86,6 +122,11 @@ export interface PostgresStoreOptions {
   maxSizeBytes?: number;
   /** Persist typed fields for equality/range filters. Disabled by default. */
   typedFieldIndex?: boolean;
+  /**
+   * How long `acquireAdvisoryLock` waits for the lock before rejecting, in ms.
+   * Defaults to waiting indefinitely (the standby behaviour of #366).
+   */
+  advisoryLockTimeoutMs?: number;
 }
 
 const noopLogger: Logger = { debug() {}, info() {}, warn() {}, error() {} };
@@ -94,6 +135,8 @@ const noopLogger: Logger = { debug() {}, info() {}, warn() {}, error() {} };
 const MIGRATION_LOCK_KEY = 7_265_810_221;
 
 const SCHEMA_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+import { assertTransactionSources, type TransactionSource } from './transaction-sources.js';
 
 async function loadPg(): Promise<{ Pool: new (config: Record<string, unknown>) => PgPool }> {
   // A variable specifier keeps TypeScript from resolving 'pg' at build time.
@@ -123,23 +166,39 @@ async function loadPg(): Promise<{ Pool: new (config: Record<string, unknown>) =
  * caller that already owns a pool and has migrated it.
  */
 export class PostgresEventStore implements EventStore {
+  readonly backend = 'postgres' as const;
   readonly #pool: PgPool;
+  readonly #readPool: PgPool;
   readonly #ownsPool: boolean;
+  readonly #ownsReadPool: boolean;
   readonly #log: Logger;
   readonly #countCacheTtlMs: number;
   readonly #now: () => number;
   readonly #maxSizeBytes: number | undefined;
   readonly #typedFieldIndex: boolean;
+  readonly #advisoryLockTimeoutMs: number | undefined;
   readonly #countCache = new Map<string, { total: number; expiresAt: number }>();
+  #perContractCache:
+    | { value: { perContract: ContractStorageStats[]; perContractComputedAt: string }; expiresAt: number }
+    | undefined;
 
-  constructor(pool: PgPool, options: PostgresStoreOptions = {}, ownsPool = false) {
+  constructor(
+    pool: PgPool,
+    options: PostgresStoreOptions = {},
+    ownsPool = false,
+    readPool?: PgPool,
+    ownsReadPool = false,
+  ) {
     this.#pool = pool;
     this.#ownsPool = ownsPool;
+    this.#readPool = readPool ?? pool;
+    this.#ownsReadPool = ownsReadPool;
     this.#log = options.log ?? noopLogger;
     this.#countCacheTtlMs = options.countCacheTtlMs ?? 2000;
     this.#now = options.now ?? Date.now;
     this.#maxSizeBytes = options.maxSizeBytes;
     this.#typedFieldIndex = options.typedFieldIndex ?? false;
+    this.#advisoryLockTimeoutMs = options.advisoryLockTimeoutMs;
   }
 
   /** Open a pool, apply pending migrations (unless disabled) and return the store. */
@@ -176,7 +235,25 @@ export class PostgresEventStore implements EventStore {
       ownsPool = true;
     }
 
-    const store = new PostgresEventStore(pool, options, ownsPool);
+    let readPool: PgPool | undefined;
+    let ownsReadPool = false;
+    if (options.replicaPool) {
+      readPool = options.replicaPool;
+    } else if (options.replicaConnectionString) {
+      const { Pool } = await loadPg();
+      readPool = new Pool({
+        connectionString: options.replicaConnectionString,
+        ...(options.replicaMax !== undefined
+          ? { max: options.replicaMax }
+          : options.max !== undefined
+            ? { max: options.max }
+            : {}),
+        ...(options.schema ? { options: `-c search_path="${options.schema}",public` } : {}),
+      });
+      ownsReadPool = true;
+    }
+
+    const store = new PostgresEventStore(pool, options, ownsPool, readPool, ownsReadPool);
     if (options.migrateOnOpen !== false) {
       try {
         await store.migrate();
@@ -320,18 +397,34 @@ export class PostgresEventStore implements EventStore {
     // and Module 1 replays it on restart.
     return this.#tx(async (db) => {
       let inserted = 0;
+      const insertedEvents: LensEvent[] = [];
       const decoders = new Map<string, ReturnType<typeof decoderFromRecord>>();
       const summaryDeltas = new Map<
         string,
         { contractId: string; eventCount: number; firstLedger: number; lastLedger: number; lastSeenAt: string }
       >();
+
+      // #402: insert in one multi-row statement per chunk instead of one
+      // round trip per event — the bulk-insert path the issue asked for.
+      // `insertedIds` tells us which rows actually landed (vs. ON CONFLICT
+      // skips) so the per-event follow-up work below only runs for those.
+      const BULK_CHUNK = 500;
+      const insertedIds = new Set<string>();
+      for (let start = 0; start < events.length; start += BULK_CHUNK) {
+        const chunk = events.slice(start, start + BULK_CHUNK);
+        const sql = chunk.length === 1 ? INSERT_EVENT : buildBulkInsert(chunk.length);
+        const params = chunk.flatMap((e) => insertParams(e));
+        const result =
+          chunk.length === 1
+            ? await db.query(INSERT_EVENT + ' RETURNING id', params)
+            : await db.query(sql, params);
+        for (const row of result.rows) insertedIds.add(String(row['id']));
+      }
+      inserted = insertedIds.size;
+
       for (const e of events) {
-        // ON CONFLICT DO NOTHING gives idempotency on the event id, which is what
-        // makes Module 1's at-least-once delivery safe to replay.
-        const result = await db.query(INSERT_EVENT, insertParams(e));
-        const changed = result.rowCount ?? 0;
-        inserted += changed;
-        if (changed > 0) {
+        if (insertedIds.has(e.id)) {
+          insertedEvents.push(e);
           const delta = summaryDeltas.get(e.contractId);
           if (delta) {
             delta.eventCount++;
@@ -357,9 +450,9 @@ export class PostgresEventStore implements EventStore {
             }
             for (const field of decodeTypedFields(decoder ?? null, e)) {
               await db.query(
-                `INSERT INTO typed_event_fields (event_id, field_name, field_type, text_value, numeric_value)
-                 VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`,
-                [e.id, field.name, field.type, field.textValue, field.numericValue],
+                `INSERT INTO typed_event_fields (event_id, field_name, field_type, text_value, numeric_value, decimal_value)
+                 VALUES ($1, $2, $3, $4, $5, $6::NUMERIC) ON CONFLICT DO NOTHING`,
+                [e.id, field.name, field.type, field.textValue, field.numericValue, field.decimalValue],
               );
             }
           }
@@ -383,6 +476,18 @@ export class PostgresEventStore implements EventStore {
             deltas.map((delta) => delta.firstLedger),
             deltas.map((delta) => delta.lastLedger),
             deltas.map((delta) => delta.lastSeenAt),
+          ],
+        );
+      }
+      // #395: checksum the raw XDR this batch actually wrote, in the same transaction.
+      if (insertedEvents.length > 0) {
+        await db.query(
+          'INSERT INTO insert_batches (event_ids_json, event_count, checksum, created_at) VALUES ($1, $2, $3, $4)',
+          [
+            JSON.stringify(insertedEvents.map((e) => e.id)),
+            insertedEvents.length,
+            batchChecksum(insertedEvents),
+            new Date().toISOString(),
           ],
         );
       }
@@ -434,11 +539,12 @@ export class PostgresEventStore implements EventStore {
   // ---------------------------------------------------------------------------
 
   async getEvent(id: string): Promise<LensEvent | null> {
-    const { rows } = await this.#pool.query('SELECT * FROM events WHERE id = $1', [id]);
+    const { rows } = await this.#readPool.query('SELECT * FROM events WHERE id = $1', [id]);
     return rows[0] ? rowToEvent(rows[0]) : null;
   }
 
   async queryEvents(query: EventQuery): Promise<EventPage> {
+    validateTypedSort(query);
     const limit = normaliseLimit(query.limit);
     const order = query.order === 'asc' ? 'ASC' : 'DESC';
     const backward = query.direction === 'backward';
@@ -446,6 +552,9 @@ export class PostgresEventStore implements EventStore {
     const { total, isEstimate } = query.skipTotal
       ? { total: 0, isEstimate: false }
       : await this.#countCached(where);
+    if (query.sortTypedField !== undefined) {
+      return this.#queryByTypedField(query, where, limit, order, total, isEstimate);
+    }
 
     // Keyset pagination on the event id, which `COLLATE "C"` makes sort
     // chronologically — see postgres-schema.ts. Same semantics as the SQLite
@@ -460,7 +569,7 @@ export class PostgresEventStore implements EventStore {
       keyset = `${where.clause ? 'AND' : 'WHERE'} id ${backward ? beforeOp : afterOp} $${values.length}`;
     }
     values.push(limit + 1);
-    const { rows } = await this.#pool.query(
+    const { rows } = await this.#readPool.query(
       `SELECT * FROM events ${where.clause} ${keyset} ORDER BY id ${scanOrder} LIMIT $${values.length}`,
       values,
     );
@@ -496,6 +605,53 @@ export class PostgresEventStore implements EventStore {
     };
   }
 
+  /** #398: mirrors `SqliteEventStore`: ordered by one typed field, ties by event id. */
+  async #queryByTypedField(
+    query: EventQuery,
+    where: { clause: string; values: unknown[] },
+    limit: number,
+    order: 'ASC' | 'DESC',
+    total: number,
+    isEstimate: boolean,
+  ): Promise<EventPage> {
+    const numeric = typedSortIsNumeric(query);
+    const column = numeric ? 'f.numeric_value' : 'f.text_value';
+    const conditions = where.clause ? [where.clause.replace(/^\s*WHERE\s+/i, '')] : [];
+    const values: unknown[] = [...where.values];
+    const param = (value: unknown, cast = ''): string => {
+      values.push(value);
+      return `$${values.length}${cast}`;
+    };
+    conditions.push(`f.field_name = ${param(query.sortTypedField)}`);
+    if (numeric) conditions.push('f.numeric_value IS NOT NULL');
+    if (query.cursor) {
+      const cursor = decodeTypedSortCursor(query.cursor, numeric);
+      const op = order === 'DESC' ? '<' : '>';
+      conditions.push(
+        `(${column}, f.event_id) ${op} (${param(cursor.value, numeric ? '::BIGINT' : '')}, ${param(cursor.id)})`,
+      );
+    }
+    const limitParam = param(limit + 1);
+    const { rows } = await this.#pool.query(
+      `SELECT e.*, ${column}::text AS sort_value
+       FROM typed_event_fields f JOIN events e ON e.id = f.event_id
+       WHERE ${conditions.join(' AND ')}
+       ORDER BY ${column} ${order}, f.event_id ${order}
+       LIMIT ${limitParam}`,
+      values,
+    );
+    const hasMore = rows.length > limit;
+    const page = hasMore ? rows.slice(0, limit) : rows;
+    const last = page.at(-1);
+    return {
+      events: page.map(rowToEvent),
+      nextCursor: hasMore && last ? encodeTypedSortCursor(String(last['sort_value']), String(last['id'])) : null,
+      prevCursor: null,
+      total,
+      ...(isEstimate ? { totalIsEstimate: true as const } : {}),
+    };
+  }
+
   /** Is there any matching row past `id` in the direction of `op`? */
   async #existsBeyond(
     where: { clause: string; values: unknown[] },
@@ -503,7 +659,7 @@ export class PostgresEventStore implements EventStore {
     id: string,
   ): Promise<boolean> {
     const values = [...where.values, id];
-    const { rows } = await this.#pool.query(
+    const { rows } = await this.#readPool.query(
       `SELECT 1 FROM events ${where.clause} ${where.clause ? 'AND' : 'WHERE'} id ${op} $${values.length} LIMIT 1`,
       values,
     );
@@ -512,10 +668,12 @@ export class PostgresEventStore implements EventStore {
 
   async countByTimeBucket(query: EventQuery, bucket: TimeBucket): Promise<TimeBucketCount[]> {
     const width = { minute: 60, hour: 3600, day: 86400 }[bucket];
+    const rollup = bucket === 'day' ? rollupFilter(query) : null;
+    if (rollup) return this.#countByDayFromRollup(rollup);
     const where = buildWhere(query);
     // Integer division on BIGINT floors for the non-negative epochs stored here,
     // matching the SQLite store's bucket starts exactly.
-    const { rows } = await this.#pool.query(
+    const { rows } = await this.#readPool.query(
       `SELECT (closed_at_unix / ${width}) * ${width} AS start, COUNT(*)::int AS count,
               MIN(ledger) AS first_ledger, MAX(ledger) AS last_ledger
        FROM events
@@ -532,8 +690,129 @@ export class PostgresEventStore implements EventStore {
     }));
   }
 
+  /** #400: day buckets read from event_daily_counts instead of the events table. */
+  async #countByDayFromRollup(filter: { contractIds: string[] | null; topic: string | null }): Promise<TimeBucketCount[]> {
+    const conditions: string[] = [];
+    const values: unknown[] = [];
+    if (filter.contractIds !== null) {
+      if (filter.contractIds.length === 0) return [];
+      values.push(filter.contractIds);
+      conditions.push(`contract_id = ANY($${values.length}::text[])`);
+    } else {
+      conditions.push('contract_id NOT IN (SELECT contract_id FROM hidden_contracts)');
+    }
+    if (filter.topic !== null) {
+      values.push(filter.topic);
+      conditions.push(`topic = $${values.length}`);
+    }
+    const { rows } = await this.#pool.query(
+      `SELECT day * ${ROLLUP_DAY_SECONDS} AS start, SUM(event_count)::int AS count,
+              MIN(first_ledger) AS first_ledger, MAX(last_ledger) AS last_ledger
+       FROM event_daily_counts
+       ${conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : ''}
+       GROUP BY day
+       ORDER BY day ASC`,
+      values,
+    );
+    return rows.map((r) => ({
+      start: Number(r['start']),
+      count: Number(r['count']),
+      firstLedger: Number(r['first_ledger']),
+      lastLedger: Number(r['last_ledger']),
+    }));
+  }
+
+  /** #399: mirrors `SqliteEventStore.listTypedFieldValues`. */
+  async listTypedFieldValues(query: TypedFieldValuesQuery): Promise<TypedFieldValuesPage> {
+    validateTypedFieldValuesQuery(query);
+    const limit = typedFieldValuesLimit(query.limit);
+    const values: unknown[] = [query.contractId, query.eventName, query.field];
+    let having = '';
+    if (query.cursor) {
+      const cursor = decodeValuesCursor(query.cursor);
+      values.push(cursor.count, cursor.value);
+      having = `HAVING COUNT(*) < $4 OR (COUNT(*) = $4 AND f.text_value COLLATE "C" > $5)`;
+    }
+    values.push(limit + 1);
+    const { rows } = await this.#pool.query(
+      `SELECT f.text_value AS value, COUNT(*)::int AS count
+       FROM typed_event_fields f JOIN events e ON e.id = f.event_id
+       WHERE e.contract_id = $1 AND e.topic0 = $2 AND f.field_name = $3
+       GROUP BY f.text_value
+       ${having}
+       ORDER BY count DESC, f.text_value COLLATE "C" ASC
+       LIMIT $${values.length}`,
+      values,
+    );
+    const hasMore = rows.length > limit;
+    const page = (hasMore ? rows.slice(0, limit) : rows).map((r) => ({
+      value: String(r['value']),
+      count: Number(r['count']),
+    }));
+    const last = page.at(-1);
+    return { values: page, nextCursor: hasMore && last ? encodeValuesCursor(last.count, last.value) : null };
+  }
+
+  /** #389: mirrors `SqliteEventStore.hideContract`. */
+  async hideContract(contractId: string): Promise<boolean> {
+    if (!contractId) throw new RangeError('contractId is required');
+    const result = await this.#pool.query(
+      'INSERT INTO hidden_contracts (contract_id, hidden_at) VALUES ($1, $2) ON CONFLICT DO NOTHING',
+      [contractId, new Date(this.#now()).toISOString()],
+    );
+    this.#countCache.clear();
+    return (result.rowCount ?? 0) > 0;
+  }
+
+  async unhideContract(contractId: string): Promise<boolean> {
+    const result = await this.#pool.query('DELETE FROM hidden_contracts WHERE contract_id = $1', [contractId]);
+    this.#countCache.clear();
+    return (result.rowCount ?? 0) > 0;
+  }
+
+  async listHiddenContracts(): Promise<{ contractId: string; hiddenAt: string }[]> {
+    const { rows } = await this.#pool.query(
+      'SELECT contract_id, hidden_at FROM hidden_contracts ORDER BY contract_id COLLATE "C"',
+    );
+    return rows.map((r) => ({ contractId: String(r['contract_id']), hiddenAt: String(r['hidden_at']) }));
+  }
+
+  /** #400: the rollup rows, optionally for one contract. */
+  async listDailyRollup(contractId?: string): Promise<DailyRollupRow[]> {
+    const { rows } = await this.#pool.query(
+      `SELECT contract_id, topic, day, event_count, first_ledger, last_ledger
+       FROM event_daily_counts
+       ${contractId !== undefined ? 'WHERE contract_id = $1' : ''}
+       ORDER BY contract_id COLLATE "C", topic COLLATE "C", day`,
+      contractId !== undefined ? [contractId] : [],
+    );
+    return rows.map((r) => ({
+      contractId: String(r['contract_id']),
+      topic: String(r['topic']),
+      day: Number(r['day']),
+      count: Number(r['event_count']),
+      firstLedger: Number(r['first_ledger']),
+      lastLedger: Number(r['last_ledger']),
+    }));
+  }
+
+  /** #400: recompute the whole rollup from the events table. Returns the row count. */
+  async rebuildDailyRollup(): Promise<number> {
+    return this.#tx(async (db) => {
+      await db.query('DELETE FROM event_daily_counts');
+      await db.query(
+        `INSERT INTO event_daily_counts (contract_id, topic, day, event_count, first_ledger, last_ledger)
+         SELECT contract_id, COALESCE(topic0, ''), closed_at_unix / ${ROLLUP_DAY_SECONDS}, COUNT(*), MIN(ledger), MAX(ledger)
+           FROM events
+          GROUP BY contract_id, COALESCE(topic0, ''), closed_at_unix / ${ROLLUP_DAY_SECONDS}`,
+      );
+      const { rows } = await db.query('SELECT COUNT(*)::int AS n FROM event_daily_counts');
+      return Number(rows[0]?.['n'] ?? 0);
+    });
+  }
+
   async getLatestEventId(): Promise<string | null> {
-    const { rows } = await this.#pool.query('SELECT MAX(id) AS id FROM events');
+    const { rows } = await this.#readPool.query('SELECT MAX(id) AS id FROM events');
     const id = rows[0]?.['id'];
     return id === null || id === undefined ? null : String(id);
   }
@@ -545,7 +824,7 @@ export class PostgresEventStore implements EventStore {
       const cached = this.#countCache.get(key);
       if (cached && cached.expiresAt > this.#now()) return { total: cached.total, isEstimate: true };
     }
-    const { rows } = await this.#pool.query(`SELECT COUNT(*)::int AS n FROM events ${where.clause}`, where.values);
+    const { rows } = await this.#readPool.query(`SELECT COUNT(*)::int AS n FROM events ${where.clause}`, where.values);
     const total = Number(rows[0]?.['n'] ?? 0);
     if (this.#countCacheTtlMs > 0) {
       this.#countCache.set(key, { total, expiresAt: this.#now() + this.#countCacheTtlMs });
@@ -554,13 +833,14 @@ export class PostgresEventStore implements EventStore {
   }
 
   async listContracts(limit = 100): Promise<ContractSummary[]> {
-    const { rows } = await this.#pool.query(
+    const { rows } = await this.#readPool.query(
       `SELECT contract_id,
               event_count,
               first_ledger,
               last_ledger,
               last_seen_at
        FROM contract_summaries
+       WHERE contract_id NOT IN (SELECT contract_id FROM hidden_contracts)
        ORDER BY last_ledger DESC, contract_id ASC
        LIMIT $1`,
       [normaliseLimit(limit)],
@@ -579,8 +859,8 @@ export class PostgresEventStore implements EventStore {
     const c = cursor ? decodeContractCursor(cursor) : undefined;
     const snapshot =
       c?.snapshot ??
-      Number((await this.#pool.query('SELECT COALESCE(MAX(ledger), 0) AS m FROM events')).rows[0]?.['m'] ?? 0);
-    const { rows } = await this.#pool.query(
+      Number((await this.#readPool.query('SELECT COALESCE(MAX(ledger), 0) AS m FROM events')).rows[0]?.['m'] ?? 0);
+    const { rows } = await this.#readPool.query(
       `WITH snapshot AS (SELECT $1::integer AS ledger),
        affected AS (
          SELECT contract_id FROM contract_summaries
@@ -599,7 +879,8 @@ export class PostgresEventStore implements EventStore {
        )
        SELECT contract_id, event_count, first_ledger, last_ledger, last_seen_at
          FROM snapshot_summaries
-       ${c ? 'WHERE last_ledger < $3 OR (last_ledger = $3 AND contract_id COLLATE "C" > $4)' : ''}
+        WHERE contract_id NOT IN (SELECT contract_id FROM hidden_contracts)
+       ${c ? 'AND (last_ledger < $3 OR (last_ledger = $3 AND contract_id COLLATE "C" > $4))' : ''}
        ORDER BY last_ledger DESC, contract_id COLLATE "C" ASC
        LIMIT $2`,
       c ? [snapshot, size + 1, c.lastLedger, c.contractId] : [snapshot, size + 1],
@@ -623,7 +904,7 @@ export class PostgresEventStore implements EventStore {
 
   async summarizeAddress(address: string): Promise<AddressContractSummary[]> {
     const muxedAddress = parseMuxedAddress(address);
-    const { rows } = await this.#pool.query(
+    const { rows } = await this.#readPool.query(
       `SELECT e.contract_id,
               COUNT(DISTINCT e.id)::int AS event_count,
               MIN(e.ledger) AS first_ledger,
@@ -655,12 +936,12 @@ export class PostgresEventStore implements EventStore {
     }
     // `column` comes from TOPIC_COLUMNS, never from the caller, so the
     // interpolated name cannot be an injection vector.
-    const { rows } = await this.#pool.query(
+    const { rows } = await this.#readPool.query(
       `SELECT ${column} AS topic, COUNT(*)::int AS count
        FROM events
        WHERE contract_id = $1 AND ${column} IS NOT NULL
        GROUP BY ${column}
-       ORDER BY count DESC, topic COLLATE "C" ASC
+       ORDER BY count DESC, ${column} COLLATE "C" ASC
        LIMIT $2`,
       [contractId, normaliseLimit(limit)],
     );
@@ -668,11 +949,12 @@ export class PostgresEventStore implements EventStore {
   }
 
   async countByTopic(limit = 50): Promise<TopicCount[]> {
-    const { rows } = await this.#pool.query(
-      `SELECT topic0 AS topic, COUNT(*)::int AS count
-       FROM events
-       WHERE topic0 IS NOT NULL
-       GROUP BY topic0
+    const { rows } = await this.#readPool.query(
+      // #400: summed from the daily rollup rather than recounted from events.
+      `SELECT topic, SUM(event_count)::int AS count
+       FROM event_daily_counts
+       WHERE topic <> ''
+       GROUP BY topic
        ORDER BY count DESC, topic COLLATE "C" ASC
        LIMIT $1`,
       [normaliseLimit(limit)],
@@ -680,8 +962,8 @@ export class PostgresEventStore implements EventStore {
     return rows.map((r) => ({ topic: String(r['topic']), count: Number(r['count']) }));
   }
 
-  async getStats(): Promise<StoreStats> {
-    const { rows } = await this.#pool.query(
+  async getStats(options: StoreStatsOptions = {}): Promise<StoreStats> {
+    const { rows } = await this.#readPool.query(
       `SELECT COUNT(*)::int AS event_count,
               COUNT(DISTINCT contract_id)::int AS contract_count,
               MIN(ledger) AS min_ledger,
@@ -689,8 +971,8 @@ export class PostgresEventStore implements EventStore {
               COUNT(decode_error)::int AS decode_error_count
        FROM events`,
     );
-    const version = await this.#pool.query('SELECT COALESCE(MAX(version), 0)::int AS v FROM schema_migrations');
-    const size = await this.#pool.query('SELECT pg_database_size(current_database())::text AS bytes');
+    const version = await this.#readPool.query('SELECT COALESCE(MAX(version), 0)::int AS v FROM schema_migrations');
+    const size = await this.#readPool.query('SELECT pg_database_size(current_database())::text AS bytes');
     const row: Record<string, unknown> = rows[0] ?? {};
     const nullable = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
 
@@ -705,14 +987,62 @@ export class PostgresEventStore implements EventStore {
       sizeBytes: nullable(size.rows[0]?.['bytes']),
       // Postgres' WAL is cluster-wide and managed by the server, not a file beside the data.
       walSizeBytes: null,
+      ...(options.perContract ? await this.#perContractStats() : {}),
     };
+  }
+
+  /** #387: mirrors `SqliteEventStore`; pg_column_size measures JSONB as stored. */
+  async #perContractStats(): Promise<{ perContract: ContractStorageStats[]; perContractComputedAt: string }> {
+    const now = this.#now();
+    if (this.#perContractCache && this.#perContractCache.expiresAt > now) return this.#perContractCache.value;
+    const { rows } = await this.#pool.query(
+      `SELECT contract_id, COUNT(*)::int AS event_count,
+              SUM(octet_length(topics_xdr_json) + octet_length(value_xdr)
+                  + pg_column_size(topics_json) + pg_column_size(value_json))::bigint AS approx_bytes
+       FROM events
+       GROUP BY contract_id
+       ORDER BY approx_bytes DESC, contract_id COLLATE "C" ASC
+       LIMIT $1`,
+      [PER_CONTRACT_STATS_LIMIT],
+    );
+    const value = {
+      perContract: rows.map((r) => ({
+        contractId: String(r['contract_id']),
+        eventCount: Number(r['event_count']),
+        approxBytes: Number(r['approx_bytes']),
+      })),
+      perContractComputedAt: new Date(now).toISOString(),
+    };
+    this.#perContractCache = { value, expiresAt: now + PER_CONTRACT_STATS_TTL_MS };
+    return value;
+  }
+
+  /** #386: plain VACUUM (ANALYZE): space becomes reusable; Postgres rarely gives it back to the OS. */
+  async vacuum(): Promise<VacuumResult> {
+    const size = async (): Promise<number | null> => {
+      const { rows } = await this.#pool.query('SELECT pg_database_size(current_database())::text AS bytes');
+      return rows[0]?.['bytes'] === undefined ? null : Number(rows[0]['bytes']);
+    };
+    const beforeBytes = await size();
+    await this.#pool.query('VACUUM (ANALYZE) events, event_addresses, event_topics, typed_event_fields');
+    this.#perContractCache = undefined;
+    return { beforeBytes, afterBytes: await size() };
   }
 
   // ---------------------------------------------------------------------------
   // contract specs and stream state
   // ---------------------------------------------------------------------------
 
+  /**
+   * In-memory cache of `getContractSpec` lookups (#195), mirroring the SQLite
+   * backend. A Postgres round trip is strictly more expensive than SQLite's,
+   * so the cache matters more here, not less. Invalidated eagerly by
+   * `saveContractSpec`.
+   */
+  #specCache = new Map<string, ContractSpecRecord | null>();
+
   async saveContractSpec(record: ContractSpecRecord): Promise<void> {
+    this.#specCache.delete(record.contractId);
     await this.#tx(async (db) => {
       await db.query(
         `INSERT INTO contract_specs (contract_id, source, wasm_hash, entries_xdr, event_count, error, fetched_at)
@@ -747,9 +1077,9 @@ export class PostgresEventStore implements EventStore {
         const event = rowToEvent(row);
         for (const field of decodeTypedFields(decoder, event)) {
           await db.query(
-            `INSERT INTO typed_event_fields (event_id, field_name, field_type, text_value, numeric_value)
-             VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`,
-            [event.id, field.name, field.type, field.textValue, field.numericValue],
+            `INSERT INTO typed_event_fields (event_id, field_name, field_type, text_value, numeric_value, decimal_value)
+             VALUES ($1, $2, $3, $4, $5, $6::NUMERIC) ON CONFLICT DO NOTHING`,
+            [event.id, field.name, field.type, field.textValue, field.numericValue, field.decimalValue],
           );
         }
       }
@@ -757,13 +1087,18 @@ export class PostgresEventStore implements EventStore {
   }
 
   async getContractSpec(contractId: string): Promise<ContractSpecRecord | null> {
-    const { rows } = await this.#pool.query('SELECT * FROM contract_specs WHERE contract_id = $1', [contractId]);
+    if (this.#specCache.has(contractId)) {
+      return this.#specCache.get(contractId) ?? null;
+    }
+    const { rows } = await this.#readPool.query('SELECT * FROM contract_specs WHERE contract_id = $1', [contractId]);
     const row = rows[0];
-    return row ? { ...specSummary(row), entriesXdr: JSON.parse(String(row['entries_xdr'])) as string[] } : null;
+    const result = row ? { ...specSummary(row), entriesXdr: JSON.parse(String(row['entries_xdr'])) as string[] } : null;
+    this.#specCache.set(contractId, result);
+    return result;
   }
 
   async listContractSpecs(): Promise<Omit<ContractSpecRecord, 'entriesXdr'>[]> {
-    const { rows } = await this.#pool.query(
+    const { rows } = await this.#readPool.query(
       `SELECT contract_id, source, wasm_hash, event_count, error, fetched_at
        FROM contract_specs ORDER BY contract_id COLLATE "C"`,
     );
@@ -791,13 +1126,70 @@ export class PostgresEventStore implements EventStore {
   }
 
   async loadStreamState(key: string): Promise<StreamState | null> {
-    const { rows } = await this.#pool.query('SELECT * FROM stream_state WHERE key = $1', [key]);
+    const { rows } = await this.#readPool.query('SELECT * FROM stream_state WHERE key = $1', [key]);
     return rows[0] ? streamState(rows[0]) : null;
   }
 
   async listStreamStates(): Promise<StreamState[]> {
-    const { rows } = await this.#pool.query('SELECT * FROM stream_state ORDER BY key COLLATE "C"');
+    const { rows } = await this.#readPool.query('SELECT * FROM stream_state ORDER BY key COLLATE "C"');
     return rows.map(streamState);
+  }
+
+  /**
+   * Take a session-level Postgres advisory lock for `key` (a shard or stream
+   * name), so only one indexer writes it at a time (#366).
+   *
+   * The lock is held on a dedicated pooled connection, not on a transaction:
+   * it lives until the returned release function runs or the connection dies.
+   * That is what makes failover work — a standby calling this blocks inside
+   * `pg_advisory_lock` until the active indexer's process exits and Postgres
+   * drops its session, then wakes up and resumes from the persisted cursor.
+   *
+   * Rejects if the connection is lost while waiting, so the caller can retry.
+   */
+  async acquireAdvisoryLock(key: string): Promise<() => Promise<void>> {
+    const lockKey = advisoryLockKey(key);
+    const client = await this.#pool.connect();
+    let released = false;
+
+    const release = async (): Promise<void> => {
+      if (released) return;
+      released = true;
+      try {
+        await client.query('SELECT pg_advisory_unlock($1)', [lockKey]);
+      } finally {
+        client.release();
+      }
+    };
+
+    try {
+      if (this.#advisoryLockTimeoutMs !== undefined) {
+        const timeout = Math.max(0, Math.trunc(this.#advisoryLockTimeoutMs));
+        const { rows } = await client.query('SELECT pg_try_advisory_lock($1) AS locked', [lockKey]);
+        if (rows[0]?.['locked'] !== true) {
+          const deadline = Date.now() + timeout;
+          let locked = false;
+          while (!locked) {
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) {
+              throw new Error(`timed out after ${timeout}ms waiting for advisory lock "${key}"`);
+            }
+            await new Promise((resolve) => setTimeout(resolve, Math.min(100, remaining)));
+            const attempt = await client.query('SELECT pg_try_advisory_lock($1) AS locked', [lockKey]);
+            locked = attempt.rows[0]?.['locked'] === true;
+          }
+        }
+      } else {
+        await client.query('SELECT pg_advisory_lock($1)', [lockKey]);
+      }
+    } catch (error) {
+      // The connection may be unusable; drop it rather than returning it to the pool.
+      client.release(error instanceof Error ? error : true);
+      throw error;
+    }
+
+    this.#log.info('advisory_lock_acquired', `acquired advisory lock for "${key}"`, { key });
+    return release;
   }
 
   // ---------------------------------------------------------------------------
@@ -866,7 +1258,7 @@ export class PostgresEventStore implements EventStore {
     return this.prune({ beforeLedger: ledger });
   }
 
-  async prune(filter: PruneFilter): Promise<number> {
+  async prune(filter: PruneFilter, _options: PruneOptions = {}): Promise<number> {
     const resolved = resolvePruneFilter(filter, this.#now());
     const conditions: string[] = [];
     const values: unknown[] = [];
@@ -878,7 +1270,7 @@ export class PostgresEventStore implements EventStore {
       conditions.push(`contract_id = ${placeholder(resolved.contractId)}`);
     }
     if (resolved.beforeLedger !== undefined) {
-      conditions.push(`ledger < ${placeholder(resolved.beforeLedger)}`);
+      conditions.push(`ledger < ${placeholder(resolved.beforeLedger)}::BIGINT`);
     }
     if (resolved.beforeClosedAtUnix !== undefined) {
       conditions.push(`closed_at_unix < ${placeholder(resolved.beforeClosedAtUnix)}`);
@@ -993,7 +1385,7 @@ export class PostgresEventStore implements EventStore {
   }
 
   async #rawRows(whereClause: string, params: unknown[] = []): Promise<Record<string, unknown>[]> {
-    const { rows } = await this.#pool.query(
+    const { rows } = await this.#readPool.query(
       `SELECT id, contract_id, type, ledger, ledger_closed_at, tx_hash,
               transaction_index, operation_index, in_successful_call,
               topics_xdr_json, value_xdr, indexed_at
@@ -1052,14 +1444,14 @@ export class PostgresEventStore implements EventStore {
     await this.#insertAddresses(db, raw.id, event);
   }
 
-  async checkIntegrity(): Promise<{ kind: 'event' | 'contract_summary'; id: string; problems: string[] }[]> {
-    const { rows } = await this.#pool.query(
+  async checkIntegrity(): Promise<IntegrityProblem[]> {
+    const { rows } = await this.#readPool.query(
       `SELECT id, topics_json, topics_xdr_json, value_json, topic_count,
               topic0, topic1, topic2, topic3
        FROM events`,
     );
 
-    const results: { kind: 'event' | 'contract_summary'; id: string; problems: string[] }[] = [];
+    const results: IntegrityProblem[] = [];
     for (const row of rows) {
       const problems: string[] = [];
       // JSONB guarantees the columns parse; what is left to check is their shape.
@@ -1086,20 +1478,69 @@ export class PostgresEventStore implements EventStore {
       if (problems.length > 0) results.push({ kind: 'event', id: String(row['id']), problems });
     }
     results.push(...(await this.#contractSummaryProblems()));
+    results.push(...(await this.#batchProblems()));
     return results;
+  }
+
+  /** #395: mirrors `SqliteEventStore`: recompute each batch checksum; skip pruned batches. */
+  async #batchProblems(): Promise<IntegrityProblem[]> {
+    const { rows: batches } = await this.#pool.query(
+      'SELECT id, event_ids_json, checksum FROM insert_batches ORDER BY id',
+    );
+    const problems: IntegrityProblem[] = [];
+    for (const batch of batches) {
+      const id = String(batch['id']);
+      let ids: string[];
+      try {
+        ids = JSON.parse(String(batch['event_ids_json'])) as string[];
+      } catch {
+        problems.push({ kind: 'batch', id, problems: ['event_ids_json is not valid JSON'] });
+        continue;
+      }
+      const { rows } = await this.#pool.query(
+        'SELECT id, topics_xdr_json, value_xdr FROM events WHERE id = ANY($1::text[])',
+        [ids],
+      );
+      if (rows.length < ids.length) continue;
+      let actual: string;
+      try {
+        // Raw XDR only: a broken decoded column is an event problem, not a checksum one.
+        actual = batchChecksum(
+          rows.map((row) => ({
+            id: String(row['id']),
+            topicsXdr: JSON.parse(String(row['topics_xdr_json'])) as string[],
+            valueXdr: String(row['value_xdr']),
+          })),
+        );
+      } catch {
+        actual = 'unreadable';
+      }
+      const stored = String(batch['checksum']);
+      if (actual !== stored) {
+        problems.push({
+          kind: 'batch',
+          id,
+          problems: [
+            `checksum mismatch over the raw XDR of ${ids.length} event(s) (${ids[0]} .. ${ids.at(-1)}): ` +
+              `stored ${stored.slice(0, 12)}, recomputed ${actual.slice(0, 12)}`,
+          ],
+        });
+      }
+    }
+    return problems;
   }
 
   async #contractSummaryProblems(): Promise<
     { kind: 'contract_summary'; id: string; problems: string[] }[]
   > {
     const [actualResult, summaryResult] = await Promise.all([
-      this.#pool.query(
+      this.#readPool.query(
         `SELECT contract_id, COUNT(*)::int AS event_count, MIN(ledger) AS first_ledger,
                 MAX(ledger) AS last_ledger, MAX(ledger_closed_at) AS last_seen_at
          FROM events
          GROUP BY contract_id`,
       ),
-      this.#pool.query(
+      this.#readPool.query(
         'SELECT contract_id, event_count, first_ledger, last_ledger, last_seen_at FROM contract_summaries',
       ),
     ]);
@@ -1161,13 +1602,36 @@ export class PostgresEventStore implements EventStore {
     return problems;
   }
 
+  async saveTransactionSources(sources: TransactionSource[]): Promise<number> {
+    assertTransactionSources(sources);
+    if (sources.length === 0) return 0;
+    const result = await this.#pool.query(
+      `INSERT INTO transaction_sources (tx_hash, source_account, ledger)
+       SELECT * FROM unnest($1::text[], $2::text[], $3::bigint[])
+       ON CONFLICT (tx_hash) DO NOTHING`,
+      [sources.map((s) => s.txHash), sources.map((s) => s.sourceAccount), sources.map((s) => s.ledger)],
+    );
+    return result.rowCount ?? 0;
+  }
+
+  async getTransactionSources(txHashes: string[]): Promise<Map<string, string>> {
+    const found = new Map<string, string>();
+    if (txHashes.length === 0) return found;
+    const { rows } = await this.#pool.query(
+      'SELECT tx_hash, source_account FROM transaction_sources WHERE tx_hash = ANY($1::text[])',
+      [[...new Set(txHashes)]],
+    );
+    for (const row of rows as { tx_hash: string; source_account: string }[]) found.set(row.tx_hash, row.source_account);
+    return found;
+  }
+
   /**
    * Rebuilds the trigram indexes that back `search`. Unlike SQLite's separate
    * FTS table these are ordinary indexes kept in sync by Postgres itself, so
    * this is only for recovery; it is a no-op when the optional migration was skipped.
    */
   async rebuildSearchIndex(): Promise<void> {
-    const { rows } = await this.#pool.query(
+    const { rows } = await this.#readPool.query(
       `SELECT indexname FROM pg_indexes
        WHERE schemaname = current_schema() AND indexname IN ('idx_events_topics_trgm', 'idx_events_value_trgm')`,
     );
@@ -1193,7 +1657,7 @@ export class PostgresEventStore implements EventStore {
       // #155: a subset export reuses the queryEvents WHERE builder; the
       // keyset `id >` bound and the batch LIMIT take the trailing params, so
       // filter placeholders keep $1..$k.
-      const where = filter ? buildWhere(filter) : { clause: '', values: [] as unknown[] };
+      const where = filter ? buildWhere({ ...filter, includeHidden: true }) : { clause: '', values: [] as unknown[] };
       const conditions = where.clause ? `${where.clause.slice('WHERE '.length)} AND ` : '';
       const afterParam = where.values.length + 1;
       const sql =
@@ -1227,6 +1691,7 @@ export class PostgresEventStore implements EventStore {
     const BATCH_SIZE = 500;
     let batch: LensEvent[] = [];
     let inserted = 0;
+    let lineNumber = 0;
 
     const flush = async (): Promise<void> => {
       if (batch.length === 0) return;
@@ -1235,17 +1700,34 @@ export class PostgresEventStore implements EventStore {
     };
 
     for await (const line of lines) {
+      lineNumber++;
       const trimmed = line.trim();
       if (trimmed === '') continue; // NDJSON: a blank line is not a record
-      batch.push(JSON.parse(trimmed) as LensEvent);
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch (error) {
+        throw new Error(
+          `invalid NDJSON at ${srcPath}:${lineNumber}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error(`invalid NDJSON at ${srcPath}:${lineNumber}: expected a JSON object event`);
+      }
+      batch.push(parsed as LensEvent);
       if (batch.length >= BATCH_SIZE) await flush();
     }
     await flush();
     return inserted;
   }
 
+  streamEvents(query?: EventQuery): AsyncIterable<LensEvent> {
+    return streamEventsViaPaging((q) => this.queryEvents(q), query);
+  }
+
   async close(): Promise<void> {
     if (this.#ownsPool) await this.#pool.end();
+    if (this.#ownsReadPool) await this.#readPool.end();
   }
 }
 
@@ -1268,6 +1750,49 @@ const INSERT_EVENT = `
   )
   ON CONFLICT (id) DO NOTHING
 `;
+
+const INSERT_EVENT_COLUMNS = `
+    id, contract_id, type, ledger, ledger_closed_at, closed_at_unix,
+    tx_hash, transaction_index, operation_index, in_successful_call,
+    topics_json, topics_xdr_json, topic_count, topic0, topic1, topic2, topic3,
+    topic0_type, topic1_type, topic2_type, topic3_type,
+    value_type, value_json, value_xdr, decode_error, indexed_at
+`;
+const PARAMS_PER_EVENT = 26;
+/** Params at these 1-based positions (within one event's 26) need a `::jsonb` cast — same two columns as `INSERT_EVENT`. */
+const JSONB_PARAM_OFFSETS = [11, 23];
+
+/**
+ * Build a single multi-row `INSERT ... VALUES (...), (...), ... ON CONFLICT
+ * DO NOTHING RETURNING id` statement for a whole batch (#402).
+ *
+ * Plain `COPY FROM STDIN` was considered first, but it can't express
+ * `ON CONFLICT DO NOTHING` — Module 1's at-least-once delivery relies on that
+ * for idempotent replay — and doing it safely needs either a throwaway TEMP
+ * staging table per batch or the `pg-copy-streams` package, neither of which
+ * this package currently depends on. A multi-row `VALUES` insert gets the
+ * same result COPY targets here — one round trip for the whole batch instead
+ * of one per row — without either, and keeps the conflict handling this
+ * store already relies on.
+ */
+function buildBulkInsert(count: number): string {
+  const rows: string[] = [];
+  for (let r = 0; r < count; r++) {
+    const base = r * PARAMS_PER_EVENT;
+    const placeholders: string[] = [];
+    for (let i = 1; i <= PARAMS_PER_EVENT; i++) {
+      const cast = JSONB_PARAM_OFFSETS.includes(i) ? '::jsonb' : '';
+      placeholders.push(`$${base + i}${cast}`);
+    }
+    rows.push(`(${placeholders.join(', ')})`);
+  }
+  return `
+    INSERT INTO events (${INSERT_EVENT_COLUMNS})
+    VALUES ${rows.join(',\n    ')}
+    ON CONFLICT (id) DO NOTHING
+    RETURNING id
+  `;
+}
 
 function insertParams(e: LensEvent): unknown[] {
   const closedAtUnix = Math.floor(new Date(e.ledgerClosedAt).getTime() / 1000);
@@ -1392,6 +1917,10 @@ function buildWhere(query: EventQuery): { clause: string; values: unknown[] } {
       conditions.push(`contract_id IN (${query.contractIds.map((id) => param(id)).join(', ')})`);
     }
   }
+  // #389: hidden contracts drop out of every query that does not name them.
+  if (query.contractId === undefined && query.contractIds === undefined && query.includeHidden !== true) {
+    conditions.push('contract_id NOT IN (SELECT contract_id FROM hidden_contracts)');
+  }
   if (query.type !== undefined) conditions.push(`type = ${param(query.type)}`);
   if (query.txHash) conditions.push(`tx_hash = ${param(query.txHash)}`);
   if (query.search) {
@@ -1439,7 +1968,7 @@ function buildWhere(query: EventQuery): { clause: string; values: unknown[] } {
       ['<', query.typedLt],
       ['<=', query.typedLte],
     ] as const) {
-      if (value !== undefined) parts.push(`numeric_value ${operator} ${param(value)}::BIGINT`);
+      if (value !== undefined) parts.push(`decimal_value ${operator} ${param(value)}::NUMERIC`);
     }
     conditions.push(`id IN (SELECT event_id FROM typed_event_fields WHERE ${parts.join(' AND ')})`);
   }
@@ -1467,6 +1996,24 @@ function buildWhere(query: EventQuery): { clause: string; values: unknown[] } {
 
 /** The indexed topic columns, in position order — the only valid `topicN` names. */
 const TOPIC_COLUMNS = ['topic0', 'topic1', 'topic2', 'topic3'] as const;
+
+/**
+ * Stable 64-bit signed key for `pg_advisory_lock(bigint)` from an arbitrary
+ * shard name. FNV-1a over the UTF-8 bytes, folded into the signed range so the
+ * same shard name always maps to the same lock across processes and restarts.
+ */
+function advisoryLockKey(key: string): string {
+  let hash = 0xcbf29ce484222325n;
+  const prime = 0x100000001b3n;
+  const mask = 0xffffffffffffffffn;
+  for (const byte of new TextEncoder().encode(key)) {
+    hash ^= BigInt(byte);
+    hash = (hash * prime) & mask;
+  }
+  // Postgres BIGINT is signed; reinterpret the top bit as the sign.
+  const signed = hash >= 0x8000000000000000n ? hash - 0x10000000000000000n : hash;
+  return signed.toString();
+}
 
 function likeEscape(text: string): string {
   return text.replace(/[\\%_]/g, (c) => `\\${c}`);

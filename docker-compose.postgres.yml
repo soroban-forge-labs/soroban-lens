@@ -5,6 +5,16 @@
 # The same suite already runs against SQLite in `npm test`; here it runs against
 # both backends from one parameterised run, with Postgres provided by a
 # throwaway container. Exits non-zero if any test fails.
+#
+# It also includes a sharded indexer example (#365): three indexer processes
+# (`indexer-0`, `indexer-1`, `indexer-2`) each take the streams whose stable
+# hash mod 3 equals their shard id, all writing to the same Postgres database.
+# Start only the indexers with:
+#
+#   docker compose -f docker-compose.postgres.yml up --build postgres indexer-0 indexer-1 indexer-2
+#
+# To scale to M processes, add/duplicate an indexer service with `--shard N/M`
+# for each N in 0..M-1.
 services:
   postgres:
     image: postgres:17-alpine
@@ -34,6 +44,52 @@ services:
     # touching package.json or the lockfile.
     command: >
       sh -c "npm ci && npm install --no-save pg@8 && npm test -w @soroban-lens/store"
+
+  # --- Sharded indexer example (#365) ---------------------------------------
+  # Each indexer handles the streams whose stable hash mod 3 equals its shard
+  # id. All three share the same Postgres database; stream ownership is
+  # disjoint, so no stream is processed twice.
+  indexer-0:
+    image: node:24
+    working_dir: /app
+    volumes:
+      - .:/app
+      - store-node-modules:/app/node_modules
+    environment:
+      DATABASE_URL: postgres://lens:lens@postgres:5432/lens
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: >
+      sh -c "npm ci && npm install --no-save pg@8 && npm run start -w @soroban-lens/indexer -- --shard 0/3"
+
+  indexer-1:
+    image: node:24
+    working_dir: /app
+    volumes:
+      - .:/app
+      - store-node-modules:/app/node_modules
+    environment:
+      DATABASE_URL: postgres://lens:lens@postgres:5432/lens
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: >
+      sh -c "npm ci && npm install --no-save pg@8 && npm run start -w @soroban-lens/indexer -- --shard 1/3"
+
+  indexer-2:
+    image: node:24
+    working_dir: /app
+    volumes:
+      - .:/app
+      - store-node-modules:/app/node_modules
+    environment:
+      DATABASE_URL: postgres://lens:lens@postgres:5432/lens
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: >
+      sh -c "npm ci && npm install --no-save pg@8 && npm run start -w @soroban-lens/indexer -- --shard 2/3"
 
 volumes:
   store-node-modules:

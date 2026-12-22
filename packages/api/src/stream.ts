@@ -11,11 +11,34 @@ export interface EventStreamOptions {
   maxStreams?: number;
   /** Events written per query while catching a stream up. @default 100 */
   batchSize?: number;
+  /**
+   * Maximum missed events replayed on a `Last-Event-ID` reconnect before the
+   * server tells the client to refetch instead. @default 1000
+   */
+  maxReplayEvents?: number;
 }
+
+/**
+ * Turns one event into the SSE frame written for it. The plain stream writes
+ * `id:` + `data: <event JSON>`; a GraphQL subscription writes a `next` frame
+ * carrying the selected fields instead (#443).
+ */
+export type StreamFrameFormatter = (event: LensEvent) => string | Promise<string>;
+
+/** How a subscriber's frames are written: the default JSON events, or a custom format. */
+export interface SubscribeFormat {
+  frame: StreamFrameFormatter;
+  /** Written once when the server ends the stream (shutdown), e.g. a GraphQL `complete`. */
+  closing?: string;
+}
+
+/** The default frame: the event id, so `Last-Event-ID` resumes, and the event JSON. */
+const jsonFrame: StreamFrameFormatter = (event) => `id: ${event.id}\ndata: ${JSON.stringify(event)}\n\n`;
 
 interface Subscriber {
   res: ServerResponse;
   query: EventQuery;
+  format: SubscribeFormat;
   /** The last event id this stream has passed, or ''. Everything after it is still owed. */
   lastId: string;
   draining: boolean;
@@ -39,6 +62,7 @@ export class EventStreamHub {
   readonly #heartbeatMs: number;
   readonly #maxStreams: number;
   readonly #batchSize: number;
+  readonly #maxReplayEvents: number;
   readonly #subscribers = new Set<Subscriber>();
   #pollTimer: NodeJS.Timeout | undefined;
   #heartbeatTimer: NodeJS.Timeout | undefined;
@@ -57,6 +81,7 @@ export class EventStreamHub {
     this.#heartbeatMs = options.heartbeatMs ?? 15_000;
     this.#maxStreams = options.maxStreams ?? 1000;
     this.#batchSize = options.batchSize ?? 100;
+    this.#maxReplayEvents = options.maxReplayEvents ?? 1000;
   }
 
   get size(): number {
@@ -72,12 +97,11 @@ export class EventStreamHub {
     res: ServerResponse,
     query: EventQuery,
     after: string | undefined,
+    format: SubscribeFormat = { frame: jsonFrame },
   ): Promise<void> {
     if (this.#subscribers.size >= this.#maxStreams) {
       throw ApiError.unavailable(`At most ${this.#maxStreams} event streams may be open at once.`, 5);
     }
-
-    const lastId = after ?? (await this.#store.getLatestEventId()) ?? '';
 
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
@@ -96,7 +120,25 @@ export class EventStreamHub {
     // `retry` is how long a browser's EventSource waits before reconnecting.
     res.write('retry: 3000\n\n');
 
-    const subscriber: Subscriber = { res, query, lastId, draining: false };
+    let lastId = (await this.#store.getLatestEventId()) ?? '';
+    if (after) {
+      const missed = await this.#countMissed(query, after);
+      if (missed > this.#maxReplayEvents) {
+        res.write(
+          `event: resync\ndata: ${JSON.stringify({
+            code: 'resync_required',
+            message: `Missed ${missed} events, which exceeds the replay limit of ${this.#maxReplayEvents}. Refetch from GET /events.`,
+            missed,
+            limit: this.#maxReplayEvents,
+          })}\n\n`,
+        );
+        res.end();
+        return;
+      }
+      lastId = after;
+    }
+
+    const subscriber: Subscriber = { res, query, format, lastId, draining: false };
     this.#subscribers.add(subscriber);
     this.#start();
     res.on('close', () => {
@@ -111,7 +153,10 @@ export class EventStreamHub {
 
   /** End every open stream. Called on shutdown, as an open stream would otherwise hold `server.close()` forever. */
   closeAll(): void {
-    for (const { res } of this.#subscribers) res.end();
+    for (const { res, format } of this.#subscribers) {
+      if (format.closing && !res.writableEnded) res.write(format.closing);
+      res.end();
+    }
     this.#subscribers.clear();
     this.#stop();
   }
@@ -150,6 +195,30 @@ export class EventStreamHub {
   }
 
   /**
+   * Count matching events after `after` up to the replay limit plus one.
+   * Used only on reconnect to decide whether a gap can be replayed safely.
+   */
+  async #countMissed(query: EventQuery, after: string): Promise<number> {
+    const cap = this.#maxReplayEvents + 1;
+    let missed = 0;
+    let cursor = after;
+    while (missed < cap) {
+      const page = await this.#store.queryEvents({
+        ...query,
+        order: 'asc',
+        direction: 'forward',
+        limit: Math.min(this.#batchSize, cap - missed),
+        skipTotal: true,
+        cursor,
+      });
+      missed += page.events.length;
+      if (!page.nextCursor || page.events.length === 0) return missed;
+      cursor = page.nextCursor;
+    }
+    return missed;
+  }
+
+  /**
    * Write every event after the subscriber's position that matches its filter.
    *
    * `latest` was read before the query ran, so once a query comes back with
@@ -176,7 +245,7 @@ export class EventStreamHub {
 
         const annotated = await this.#annotate(page.events);
         for (const [i, event] of annotated.entries()) {
-          res.write(`id: ${event.id}\ndata: ${JSON.stringify(event)}\n\n`);
+          res.write(await subscriber.format.frame(event));
           subscriber.lastId = page.events[i]?.id ?? event.id;
         }
 
