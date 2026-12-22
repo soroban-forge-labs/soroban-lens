@@ -698,6 +698,19 @@ export const MIGRATIONS: Migration[] = [
       DROP TABLE IF EXISTS wasm_specs;
     `,
   },
+  {
+    version: 23,
+    name: 'saved-queries',
+    up: `
+      -- A saved, reusable EventQuery filter, referenced by a short id (#433).
+      CREATE TABLE saved_queries (
+        id          TEXT    PRIMARY KEY,
+        query_json  TEXT    NOT NULL,
+        created_at  TEXT    NOT NULL
+      );
+    `,
+    down: `DROP TABLE IF EXISTS saved_queries;`,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION: number = MIGRATIONS.reduce(

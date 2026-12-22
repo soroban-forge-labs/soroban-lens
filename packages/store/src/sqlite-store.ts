@@ -1,10 +1,10 @@
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { decodeContractCursor, encodeContractCursor } from './contract-cursor.js';
 import { existsSync, mkdirSync, statSync, createWriteStream, createReadStream } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { tmpdir } from 'node:os';
-import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { decodeEvent, topicKey, topicType, extractAddresses, parseMuxedAddress, transferToMuxedId } from './decode.js';
 import { decodeTypedFields, validateTypedFieldQuery, decoderFromRecord, encodeSortableDecimal } from './typed-fields.js';
@@ -66,6 +66,9 @@ import type {
   TimeBucket,
   TimeBucketCount,
   TopicCount,
+  AggregateOp,
+  AggregateResult,
+  SavedQuery,
   ContractStorageStats,
   StoreStatsOptions,
 } from './types.js';
@@ -1061,6 +1064,91 @@ export class SqliteEventStore implements EventStore {
     }
   }
 
+  async aggregateTypedField(
+    query: EventQuery,
+    fieldName: string,
+    op: AggregateOp,
+    bucket?: TimeBucket,
+  ): Promise<AggregateResult> {
+    // Build the event-level WHERE clause without any typed-field constraint,
+    // because `typedField` here names the field being aggregated, not a filter.
+    const { clause, values } = buildWhere({
+      ...query,
+      typedField: undefined,
+      typedValue: undefined,
+      typedGt: undefined,
+      typedGte: undefined,
+      typedLt: undefined,
+      typedLte: undefined,
+    });
+
+    // field_name is an extra bound value, appended after the query's own values.
+    values.push(fieldName);
+    const join = 'FROM typed_event_fields tef JOIN events e ON e.id = tef.event_id';
+    const whereSql = clause
+      ? `WHERE tef.field_name = ? AND ${clause.slice(7)}`
+      : `WHERE tef.field_name = ?`;
+
+    if (op === 'count') {
+      const row = this.#db
+        .prepare(`SELECT COUNT(*) AS n ${join} ${whereSql}`)
+        .get(...values) as { n: number };
+      return { op, typedField: fieldName, ...(bucket ? { bucket } : {}), value: String(row.n) };
+    }
+
+    const select = bucket
+      ? `SELECT tef.text_value AS v, (e.closed_at_unix / ${BUCKET_SECONDS[bucket]}) * ${BUCKET_SECONDS[bucket]} AS start`
+      : `SELECT tef.text_value AS v`;
+    const rows = this.#db
+      .prepare(`${select} ${join} ${whereSql} ORDER BY e.id`)
+      .all(...values) as { v: string | null; start?: number }[];
+
+    const byBucket = new Map<number, string[]>();
+    const all: string[] = [];
+    for (const row of rows) {
+      const v = row.v;
+      if (v === null || v === '') continue;
+      if (!/^-?(?:0|[1-9]\d*)$/.test(v)) continue;
+      if (bucket !== undefined) {
+        const start = row.start!;
+        const arr = byBucket.get(start);
+        if (arr) arr.push(v);
+        else byBucket.set(start, [v]);
+      } else {
+        all.push(v);
+      }
+    }
+
+    const compute = (values: string[]): string => {
+      const bigs = values.map((v) => BigInt(v));
+      switch (op) {
+        case 'sum':
+          return bigs.reduce((a, b) => a + b, 0n).toString();
+        case 'min':
+          return bigs.reduce((a, b) => (b < a ? b : a), bigs[0]!).toString();
+        case 'max':
+          return bigs.reduce((a, b) => (b > a ? b : a), bigs[0]!).toString();
+        case 'avg': {
+          const sum = bigs.reduce((a, b) => a + b, 0n);
+          return divideDecimal(sum, BigInt(values.length));
+        }
+      }
+    };
+
+    if (bucket !== undefined) {
+      const buckets: { start: number; value: string }[] = [];
+      for (const [start, values] of [...byBucket.entries()].sort((a, b) => a[0] - b[0])) {
+        buckets.push({ start, value: compute(values) });
+      }
+      return { op, typedField: fieldName, bucket, buckets };
+    }
+
+    if (all.length === 0) {
+      return { op, typedField: fieldName, ...(bucket ? { bucket } : {}), value: '0' };
+    }
+    return { op, typedField: fieldName, ...(bucket ? { bucket } : {}), value: compute(all) };
+  }
+
   /**
    * Bytes on disk for the database and its write-ahead log.
    *
@@ -1348,6 +1436,45 @@ export class SqliteEventStore implements EventStore {
       )
       .all() as Omit<SpecRow, 'entries_xdr'>[];
     return rows.map(specSummary);
+  }
+
+  /** Short, shareable id: 6 base64url chars. Retries on collision. */
+  #newQueryId(): string {
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const id = randomBytes(4).toString('base64url');
+      const taken = this.#db.prepare('SELECT 1 FROM saved_queries WHERE id = ?').get(id);
+      if (!taken) return id;
+    }
+    throw new Error('saved_queries: could not allocate a short id after 8 attempts');
+  }
+
+  async saveQuery(query: EventQuery): Promise<string> {
+    this.#ensureWritable('saveQuery');
+    const id = this.#newQueryId();
+    this.#db
+      .prepare(
+        `INSERT INTO saved_queries (id, query_json, created_at) VALUES (?, ?, ?)`,
+      )
+      .run(id, JSON.stringify(query), new Date().toISOString());
+    return id;
+  }
+
+  async getQuery(id: string): Promise<SavedQuery | null> {
+    const row = this.#db
+      .prepare('SELECT id, query_json, created_at FROM saved_queries WHERE id = ?')
+      .get(id) as { id: string; query_json: string; created_at: string } | undefined;
+    return row ? { id: row.id, query: JSON.parse(row.query_json) as EventQuery, createdAt: row.created_at } : null;
+  }
+
+  async listQueries(): Promise<SavedQuery[]> {
+    const rows = this.#db
+      .prepare('SELECT id, query_json, created_at FROM saved_queries ORDER BY created_at DESC')
+      .all() as { id: string; query_json: string; created_at: string }[];
+    return rows.map((row) => ({
+      id: row.id,
+      query: JSON.parse(row.query_json) as EventQuery,
+      createdAt: row.created_at,
+    }));
   }
 
   async saveStreamState(state: StreamState): Promise<void> {
@@ -2467,6 +2594,27 @@ function pruneWhere(filter: ResolvedPruneFilter): { clause: string; values: SqlP
 
 function ftsPhraseQuery(text: string): string {
   return `"${text.replace(/"/g, '""')}"`;
+}
+
+/** Divide two BigInts as a decimal string, exact when it terminates, else 12 fractional digits. */
+function divideDecimal(numerator: bigint, denominator: bigint): string {
+  const negative = numerator < 0 !== denominator < 0;
+  let n = numerator < 0 ? -numerator : numerator;
+  const d = denominator < 0 ? -denominator : denominator;
+  const q = n / d;
+  let r = n % d;
+  let digits = q.toString();
+  if (r !== 0n) {
+    digits += '.';
+    const seen: string[] = [];
+    for (let i = 0; i < 12 && r !== 0n; i++) {
+      n = r * 10n;
+      seen.push(String(n / d));
+      r = n % d;
+    }
+    digits += seen.join('');
+  }
+  return (negative ? '-' : '') + digits;
 }
 
 /** Number of topic positions that can be filtered on. */

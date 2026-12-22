@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { WebSocket } from 'ws';
 import type { EventQuery, EventStore, LensEvent, Logger } from '@soroban-lens/store';
 import { ApiError } from './errors.js';
 
@@ -38,7 +39,12 @@ export interface SubscribeFormat {
 const jsonFrame: StreamFrameFormatter = (event) => `id: ${event.id}\ndata: ${JSON.stringify(event)}\n\n`;
 
 interface Subscriber {
-  res: ServerResponse;
+  /** Deliver one annotated event to this transport. */
+  send(event: LensEvent): Promise<void>;
+  /** Close the underlying transport. */
+  close(): void;
+  /** Present for SSE subscribers, so the hub can send idle keep-alive comments. */
+  res?: ServerResponse;
   query: EventQuery;
   format: SubscribeFormat;
   /** The last event id this stream has passed, or ''. Everything after it is still owed. */
@@ -48,7 +54,7 @@ interface Subscriber {
 }
 
 /**
- * Fans newly indexed events out to Server-Sent-Event streams.
+ * Fans newly indexed events out to streams (SSE, WebSocket, …).
  *
  * The indexer is a separate process writing to the same database, so there is
  * nothing to subscribe to; instead one shared timer asks the store for its
@@ -56,6 +62,9 @@ interface Subscriber {
  * stream the state is a single id: nothing is buffered, and a client that
  * cannot keep up is skipped until its socket drains, so memory stays flat no
  * matter how many streams are open or how slow they are.
+ *
+ * Subscribers are transport-agnostic: they implement `send(event)`, so SSE
+ * and WebSocket clients share the same poll-and-drain broadcast loop.
  */
 export class EventStreamHub {
   readonly #store: EventStore;
@@ -95,7 +104,7 @@ export class EventStreamHub {
   }
 
   /**
-   * Open a stream. `after` is the `Last-Event-ID` to resume from; without one the
+   * Open an SSE stream. `after` is the `Last-Event-ID` to resume from; without one the
    * stream starts at the present and carries only events indexed from now on.
    */
   async subscribe(
@@ -149,7 +158,21 @@ export class EventStreamHub {
       lastId = after;
     }
 
-    const subscriber: Subscriber = { res, query, format, lastId, draining: false, key: clientKey };
+    const subscriber: Subscriber = {
+      send: async (event: LensEvent) => {
+        res.write(await format.frame(event));
+      },
+      close: () => {
+        if (format.closing && !res.writableEnded) res.write(format.closing);
+        res.end();
+      },
+      res,
+      query,
+      format,
+      lastId,
+      draining: false,
+      key: clientKey,
+    };
     this.#subscribers.add(subscriber);
     this.#counts.set(clientKey, current + 1);
     this.#start();
@@ -165,12 +188,52 @@ export class EventStreamHub {
     if (latest !== null) void this.#drain(subscriber, latest);
   }
 
+  /** Open a WebSocket stream (#433). It starts at the present, like an SSE stream without `Last-Event-ID`. */
+  subscribeWs(ws: WebSocket, query: EventQuery, clientKey = 'unknown'): void {
+    if (this.#subscribers.size >= this.#maxStreams) {
+      ws.close(1013, `At most ${this.#maxStreams} event streams may be open at once.`);
+      return;
+    }
+    const current = this.#counts.get(clientKey) ?? 0;
+    if (current >= this.#maxStreamsPerClient) {
+      ws.close(1013, `At most ${this.#maxStreamsPerClient} concurrent event streams are allowed per client.`);
+      return;
+    }
+
+    const subscriber: Subscriber = {
+      send: async (event: LensEvent) => {
+        ws.send(JSON.stringify(event));
+      },
+      close: () => {
+        ws.close();
+      },
+      query,
+      format: { frame: jsonFrame },
+      lastId: '',
+      draining: false,
+      key: clientKey,
+    };
+    this.#subscribers.add(subscriber);
+    this.#counts.set(clientKey, current + 1);
+    this.#start();
+    ws.on('close', () => {
+      this.#subscribers.delete(subscriber);
+      const n = (this.#counts.get(clientKey) ?? 1) - 1;
+      if (n <= 0) this.#counts.delete(clientKey); else this.#counts.set(clientKey, n);
+      if (this.#subscribers.size === 0) this.#stop();
+    });
+
+    // WebSocket upgrade is synchronous; backfill from the present on the next tick.
+    void this.#store.getLatestEventId().then((latest) => {
+      if (latest !== null) {
+        subscriber.lastId = latest;
+      }
+    });
+  }
+
   /** End every open stream. Called on shutdown, as an open stream would otherwise hold `server.close()` forever. */
   closeAll(): void {
-    for (const { res, format } of this.#subscribers) {
-      if (format.closing && !res.writableEnded) res.write(format.closing);
-      res.end();
-    }
+    for (const subscriber of this.#subscribers) subscriber.close();
     this.#subscribers.clear();
     this.#stop();
   }
@@ -179,7 +242,11 @@ export class EventStreamHub {
     if (this.#pollTimer) return;
     this.#pollTimer = setInterval(() => void this.#poll(), this.#pollIntervalMs);
     this.#heartbeatTimer = setInterval(() => {
-      for (const { res } of this.#subscribers) if (!res.writableNeedDrain) res.write(': keep-alive\n\n');
+      for (const subscriber of [...this.#subscribers]) {
+        // SSE heartbeat: only SSE subscribers have a `res`; WebSocket sends
+        // its own ping/pong.
+        if (subscriber.res && !subscriber.res.writableNeedDrain) subscriber.res.write(': keep-alive\n\n');
+      }
     }, this.#heartbeatMs);
     this.#pollTimer.unref();
     this.#heartbeatTimer.unref();
@@ -245,9 +312,6 @@ export class EventStreamHub {
     subscriber.draining = true;
     try {
       for (;;) {
-        const { res } = subscriber;
-        if (res.destroyed || res.writableEnded || res.writableNeedDrain) return;
-
         const page = await this.#store.queryEvents({
           ...subscriber.query,
           order: 'asc',
@@ -259,7 +323,7 @@ export class EventStreamHub {
 
         const annotated = await this.#annotate(page.events);
         for (const [i, event] of annotated.entries()) {
-          res.write(await subscriber.format.frame(event));
+          await subscriber.send(event);
           subscriber.lastId = page.events[i]?.id ?? event.id;
         }
 

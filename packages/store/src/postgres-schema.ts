@@ -710,4 +710,17 @@ export const POSTGRES_MIGRATIONS: PostgresMigration[] = [
       DROP TABLE IF EXISTS wasm_specs;
     `,
   },
+  {
+    version: 23,
+    name: 'saved-queries',
+    up: `
+      CREATE TABLE saved_queries (
+        id         TEXT    PRIMARY KEY,
+        query_json TEXT    NOT NULL,
+        created_at TEXT    NOT NULL
+      );
+      CREATE INDEX idx_saved_queries_created_at ON saved_queries (created_at DESC);
+    `,
+    down: `DROP TABLE IF EXISTS saved_queries;`,
+  },
 ];

@@ -1,6 +1,6 @@
 import { decodeEvent, topicKey } from './decode.js';
 import { LATEST_SCHEMA_VERSION } from './schema.js';
-import type { ContractSpecVersion } from './types.js';
+import type { AggregateOp, AggregateResult, ContractSpecVersion, SavedQuery } from './types.js';
 import type { DailyRollupRow, TypedFieldValuesPage, TypedFieldValuesQuery } from './analytics.js';
 import type { VacuumResult } from './store.js';
 import {
@@ -355,6 +355,26 @@ export class MemoryEventStore implements EventStore {
     const inLedger = [...this.events.values()].filter((e) => e.ledger === sequence);
     if (inLedger.length === 0) return null;
     return { ledger: sequence, closedAt: inLedger[0]!.ledgerClosedAt, eventCount: inLedger.length };
+  }
+
+  readonly #queries = new Map<string, SavedQuery>();
+
+  async aggregateTypedField(_query: EventQuery, fieldName: string, op: AggregateOp, bucket?: TimeBucket): Promise<AggregateResult> {
+    return { op, typedField: fieldName, ...(bucket ? { bucket, buckets: [] } : { value: '0' }) };
+  }
+
+  async saveQuery(query: EventQuery): Promise<string> {
+    const id = (this.#queries.size + 1).toString(36).padStart(6, '0');
+    this.#queries.set(id, { id, query, createdAt: new Date().toISOString() });
+    return id;
+  }
+
+  async getQuery(id: string): Promise<SavedQuery | null> {
+    return this.#queries.get(id) ?? null;
+  }
+
+  async listQueries(): Promise<SavedQuery[]> {
+    return [...this.#queries.values()].reverse();
   }
 
   async listContractSpecs(): Promise<Omit<ContractSpecRecord, 'entriesXdr'>[]> {

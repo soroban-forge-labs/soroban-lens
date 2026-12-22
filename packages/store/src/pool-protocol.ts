@@ -25,6 +25,7 @@ export const READ_METHODS = [
   'listTopics',
   'countByTopic',
   'countByTimeBucket',
+  'aggregateTypedField',
   'listTypedFieldValues',
   'listDailyRollup',
   'listHiddenContracts',

@@ -1,4 +1,5 @@
 import { createReadStream, createWriteStream } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { decodeContractCursor, encodeContractCursor } from './contract-cursor.js';
 import { createInterface } from 'node:readline';
 import { once } from 'node:events';
@@ -65,9 +66,12 @@ import type {
   RawEventInput,
   StoreStats,
   StreamState,
-  TopicCount,
   TimeBucket,
   TimeBucketCount,
+  TopicCount,
+  AggregateOp,
+  AggregateResult,
+  SavedQuery,
   ContractStorageStats,
   StoreStatsOptions,
 } from './types.js';
@@ -827,6 +831,64 @@ export class PostgresEventStore implements EventStore {
     });
   }
 
+  async aggregateTypedField(
+    query: EventQuery,
+    fieldName: string,
+    op: AggregateOp,
+    bucket?: TimeBucket,
+  ): Promise<AggregateResult> {
+    const { clause, values } = buildWhere({
+      ...query,
+      typedField: undefined,
+      typedValue: undefined,
+      typedGt: undefined,
+      typedGte: undefined,
+      typedLt: undefined,
+      typedLte: undefined,
+    });
+    values.push(fieldName);
+    const width = { minute: 60, hour: 3600, day: 86400 }[bucket ?? 'minute'];
+    const whereSql = clause
+      ? `WHERE tef.field_name = $${values.length} AND ${clause.slice(7)}`
+      : `WHERE tef.field_name = $${values.length}`;
+    const numeric = `tef.text_value ~ '^-?[0-9]+$'`;
+    const from = 'FROM typed_event_fields tef JOIN events e ON e.id = tef.event_id';
+
+    if (op === 'count') {
+      const { rows } = await this.#pool.query(
+        `SELECT COUNT(*)::int AS n ${from} ${whereSql}`,
+        values,
+      );
+      return { op, typedField: fieldName, ...(bucket ? { bucket } : {}), value: String(Number(rows[0]?.['n'] ?? 0)) };
+    }
+
+    const agg = { sum: 'SUM', min: 'MIN', max: 'MAX', avg: 'AVG' }[op];
+    const valueExpr = `${agg}(tef.text_value::numeric)`;
+
+    if (bucket !== undefined) {
+      const { rows } = await this.#pool.query(
+        `SELECT (e.closed_at_unix / ${width}) * ${width} AS start, ${valueExpr} AS value
+         ${from} ${whereSql} AND ${numeric}
+         GROUP BY start
+         ORDER BY start ASC`,
+        values,
+      );
+      return {
+        op,
+        typedField: fieldName,
+        bucket,
+        buckets: rows.map((r) => ({ start: Number(r['start']), value: String(r['value'] ?? '0') })),
+      };
+    }
+
+    const { rows } = await this.#pool.query(
+      `SELECT ${valueExpr} AS value ${from} ${whereSql} AND ${numeric}`,
+      values,
+    );
+    const raw = rows[0]?.['value'];
+    return { op, typedField: fieldName, ...(bucket ? { bucket } : {}), value: raw === null || raw === undefined ? '0' : String(raw) };
+  }
+
   async getLatestEventId(): Promise<string | null> {
     const { rows } = await this.#readPool.query('SELECT MAX(id) AS id FROM events');
     const id = rows[0]?.['id'];
@@ -1144,6 +1206,53 @@ export class PostgresEventStore implements EventStore {
        FROM contract_specs ORDER BY contract_id COLLATE "C"`,
     );
     return rows.map(specSummary);
+  }
+
+  /** Short, shareable id: 6 base64url chars. Retries on collision. */
+  async #newQueryId(): Promise<string> {
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const id = randomBytes(4).toString('base64url');
+      const { rows } = await this.#pool.query('SELECT 1 FROM saved_queries WHERE id = $1', [id]);
+      if ((rows as unknown[]).length === 0) return id;
+    }
+    throw new Error('saved_queries: could not allocate a short id after 8 attempts');
+  }
+
+  async saveQuery(query: EventQuery): Promise<string> {
+    const id = await this.#newQueryId();
+    await this.#tx(async (db) => {
+      await db.query(
+        `INSERT INTO saved_queries (id, query_json, created_at) VALUES ($1, $2, $3)`,
+        [id, JSON.stringify(query), new Date().toISOString()],
+      );
+    });
+    return id;
+  }
+
+  async getQuery(id: string): Promise<SavedQuery | null> {
+    const { rows } = await this.#pool.query(
+      'SELECT id, query_json, created_at FROM saved_queries WHERE id = $1',
+      [id],
+    );
+    const row = rows[0];
+    return row
+      ? {
+          id: String(row.id),
+          query: JSON.parse(String(row['query_json'])) as EventQuery,
+          createdAt: String(row.created_at),
+        }
+      : null;
+  }
+
+  async listQueries(): Promise<SavedQuery[]> {
+    const { rows } = await this.#pool.query(
+      'SELECT id, query_json, created_at FROM saved_queries ORDER BY created_at DESC',
+    );
+    return rows.map((row) => ({
+      id: String(row.id),
+      query: JSON.parse(String(row['query_json'])) as EventQuery,
+      createdAt: String(row.created_at),
+    }));
   }
 
   async saveStreamState(state: StreamState): Promise<void> {

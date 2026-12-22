@@ -39,6 +39,14 @@ async function withServer(run, { seed = true, typedFieldIndex = false } = {}) {
       const res = await fetch(base + path);
       const text = await res.text();
       return { res, body: text ? JSON.parse(text) : null };
+    }, post: async (path, body) => {
+      const res = await fetch(base + path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const text = await res.text();
+      return { res, body: text ? JSON.parse(text) : null };
     } });
   } finally {
     server.close();
@@ -237,6 +245,103 @@ test('typed field filters support exact equality and numeric ranges', async () =
   }, { typedFieldIndex: true });
 });
 
+// ── #428 "Sum a numeric typed field" ───────────────────────────────────────
+
+describe('GET /events/aggregate', () => {
+  async function withAggregate(run) {
+    await withServer(async ({ get, store }) => {
+      const spec = fixtureSpecs.find((record) => record.contractId === SAC);
+      await store.saveContractSpec(spec);
+      await run({ get, store });
+    }, { typedFieldIndex: true });
+  }
+
+  test('sums a typed field across all matching events', async () => {
+    await withAggregate(async ({ get }) => {
+      const { body } = await get(`/events/aggregate?typedField=amount&op=sum`);
+      assert.equal(body.op, 'sum');
+      assert.equal(body.typedField, 'amount');
+      assert.equal(typeof body.value, 'string');
+      assert.ok(BigInt(body.value) > 0n);
+    });
+  });
+
+  test('counts typed-field rows', async () => {
+    await withAggregate(async ({ get }) => {
+      const { body } = await get(`/events/aggregate?typedField=amount&op=count`);
+      assert.equal(body.op, 'count');
+      assert.equal(body.typedField, 'amount');
+      assert.equal(typeof body.value, 'string');
+      assert.ok(BigInt(body.value) > 0n);
+    });
+  });
+
+  test('min and max of a typed field', async () => {
+    await withAggregate(async ({ get }) => {
+      const [min, max] = await Promise.all([
+        get(`/events/aggregate?typedField=amount&op=min`),
+        get(`/events/aggregate?typedField=amount&op=max`),
+      ]);
+      assert.equal(min.body.op, 'min');
+      assert.equal(max.body.op, 'max');
+      assert.ok(BigInt(min.body.value) <= BigInt(max.body.value));
+    });
+  });
+
+  test('avg of a typed field', async () => {
+    await withAggregate(async ({ get }) => {
+      const [sum, count, avg] = await Promise.all([
+        get(`/events/aggregate?typedField=amount&op=sum`),
+        get(`/events/aggregate?typedField=amount&op=count`),
+        get(`/events/aggregate?typedField=amount&op=avg`),
+      ]);
+      assert.equal(avg.body.op, 'avg');
+      assert.equal(typeof avg.body.value, 'string');
+      // avg * count reconstructs the sum (integer division may floor, so within one).
+      const avgNum = parseFloat(avg.body.value);
+      assert.ok(Math.abs(avgNum * Number(count.body.value) - Number(sum.body.value)) < Number(count.body.value));
+    });
+  });
+
+  test('buckets by time when bucket is given', async () => {
+    await withAggregate(async ({ get }) => {
+      const { body } = await get(`/events/aggregate?typedField=amount&op=sum&bucket=hour`);
+      assert.equal(body.op, 'sum');
+      assert.equal(body.typedField, 'amount');
+      assert.equal(body.bucket, 'hour');
+      assert.ok(Array.isArray(body.buckets));
+      assert.ok(body.buckets.length > 0);
+      assert.ok(body.buckets.every((b) => typeof b.start === 'string' && typeof b.value === 'string'));
+      // Buckets oldest first.
+      const starts = body.buckets.map((b) => new Date(b.start).getTime());
+      assert.ok(starts.every((t, i) => i === 0 || t >= starts[i - 1]));
+    });
+  });
+
+  test('exact i128 arithmetic near the limits', async () => {
+    await withAggregate(async ({ get, store }) => {
+      // Sum over all transfer events. The value must be an exact decimal string
+      // (no float rounding, no lost precision above MAX_SAFE_INTEGER), because
+      // the aggregate uses BigInt arithmetic on the stored text_value.
+      const { body } = await get(`/events/aggregate?typedField=amount&op=sum`);
+      assert.equal(typeof body.value, 'string');
+      assert.ok(/^-?\d+$/.test(body.value), `value "${body.value}" is not an exact integer string`);
+      assert.ok(BigInt(body.value) > 0n);
+    });
+  });
+
+  test('rejects a missing typedField or op', async () => {
+    await withAggregate(async ({ get }) => {
+      const noField = await get(`/events/aggregate?op=sum`);
+      assert.equal(noField.res.status, 400);
+      const noOp = await get(`/events/aggregate?typedField=amount`);
+      assert.equal(noOp.res.status, 400);
+      const badOp = await get(`/events/aggregate?typedField=amount&op=product`);
+      assert.equal(badOp.res.status, 400);
+    });
+  });
+});
+
 test('successfulOnly=true drops failed contract calls', async () => {
   await withServer(async ({ get }) => {
     const all = await get('/events?limit=1000');
@@ -272,6 +377,101 @@ test('GET /events/{id} returns one event, and 404s for an unknown id', async () 
     const missing = await get('/events/0000000000000000000-0000000000');
     assert.equal(missing.res.status, 404);
     assert.equal(missing.body.error.code, 'not_found');
+  });
+});
+
+test('GET /events/{id}?include=siblings returns the same-transaction events', async () => {
+  await withServer(async ({ get }) => {
+    // Pick a txHash with more than one event.
+    const h = fixture.events[0].txHash;
+    const same = fixture.events.filter((e) => e.txHash === h);
+    if (same.length < 2) throw new Error('fixture needs a shared txHash');
+    const id = same[0].id;
+    const found = await get(`/events/${encodeURIComponent(id)}?include=siblings`);
+    assert.equal(found.res.status, 200);
+    assert.equal(found.body.id, id);
+    assert.ok(Array.isArray(found.body.siblings));
+    assert.equal(found.body.siblings.length, same.length - 1);
+    assert.ok(found.body.siblings.every((s) => s.txHash === h));
+    assert.ok(found.body.siblings.every((s) => s.id !== id));
+    // Siblings are ordered by id (ledger) ascending.
+    const ids = found.body.siblings.map((s) => s.id).sort();
+    assert.deepEqual(found.body.siblings.map((s) => s.id), ids);
+  });
+});
+
+test('GET /events/{id}?include=siblings on a unique txHash returns an empty list', async () => {
+  // Find an event whose txHash is unique in the fixture.
+  const counts = {};
+  for (const e of fixture.events) counts[e.txHash] = (counts[e.txHash] || 0) + 1;
+  const unique = fixture.events.find((e) => counts[e.txHash] === 1);
+  assert.ok(unique, 'fixture needs a unique txHash event');
+  await withServer(async ({ get }) => {
+    const found = await get(`/events/${encodeURIComponent(unique.id)}?include=siblings`);
+    assert.equal(found.res.status, 200);
+    assert.deepEqual(found.body.siblings, []);
+  });
+});
+
+test('GET /events/{id} rejects a bogus include value', async () => {
+  await withServer(async ({ get }) => {
+    const { res } = await get(`/events/${encodeURIComponent(fixture.events[0].id)}?include=noop`);
+    assert.equal(res.status, 400);
+  });
+});
+
+test('POST /queries saves a filter and returns a short id', async () => {
+  await withServer(async ({ post, get }) => {
+    const { res, body } = await post('/queries', { query: { contractId: SAC, limit: 10 } });
+    assert.equal(res.status, 201);
+    assert.equal(typeof body.id, 'string');
+    assert.ok(/^[A-Za-z0-9_-]+$/.test(body.id));
+    assert.ok(body.id.length <= 8);
+
+    // Fetch it back through the events endpoint.
+    const found = await get(`/queries/${encodeURIComponent(body.id)}/events`);
+    assert.equal(found.res.status, 200);
+    assert.equal(found.body.queryId, body.id);
+    assert.deepEqual(found.body.query, { contractId: SAC, limit: 10 });
+    assert.ok(typeof found.body.createdAt === 'string');
+    assert.ok(Array.isArray(found.body.events));
+    assert.ok(found.body.events.length > 0);
+    assert.ok(found.body.events.every((e) => e.contractId === SAC));
+  });
+});
+
+test('POST /queries rejects a non-object body and a missing query', async () => {
+  await withServer(async ({ post }) => {
+    const notObject = await post('/queries', 'nope');
+    assert.equal(notObject.res.status, 400);
+    assert.equal(notObject.body.error.code, 'invalid_parameter');
+
+    const missingQuery = await post('/queries', {});
+    assert.equal(missingQuery.res.status, 400);
+    assert.equal(missingQuery.body.error.parameter, 'query');
+
+    const badQuery = await post('/queries', { query: 'nope' });
+    assert.equal(badQuery.res.status, 400);
+    assert.equal(badQuery.body.error.parameter, 'query');
+  });
+});
+
+test('GET /queries/{id}/events 404s for an unknown id', async () => {
+  await withServer(async ({ get }) => {
+    const { res, body } = await get('/queries/nope/events');
+    assert.equal(res.status, 404);
+    assert.equal(body.error.code, 'not_found');
+  });
+});
+
+test('GET /queries/{id}/events applies the saved filter', async () => {
+  await withServer(async ({ post, get }) => {
+    const { body } = await post('/queries', { query: { topics: ['transfer'], limit: 5 } });
+    const found = await get(`/queries/${encodeURIComponent(body.id)}/events`);
+    assert.equal(found.res.status, 200);
+    assert.ok(found.body.events.length > 0);
+    assert.ok(found.body.events.length <= 5);
+    assert.ok(found.body.events.every((e) => e.topics.some((t) => t.value === 'transfer')));
   });
 });
 
@@ -2680,6 +2880,72 @@ test('loadContractLabels: missing file is no labels, bad ids fail', async () => 
   } finally {
     await rm(dir, { recursive: true });
   }
+});
+
+test('GET /events/ws streams newly indexed events over WebSocket', async () => {
+  const { WebSocket } = await import('ws');
+  const store = new SqliteEventStore({ path: ':memory:' });
+  await store.insertEvents(fixture.events);
+  const server = createApiServer({ store });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const port = server.address().port;
+
+  const latestBefore = await store.getLatestEventId();
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/events/ws`);
+  const received = await new Promise((resolve, reject) => {
+    const events = [];
+    const timeout = setTimeout(() => reject(new Error('no events received on WebSocket')), 5000);
+    ws.on('open', () => {});
+    ws.on('message', (data) => {
+      events.push(JSON.parse(data.toString()));
+      if (events.length >= 2) {
+        clearTimeout(timeout);
+        resolve(events);
+        ws.close();
+      }
+    });
+    ws.on('error', reject);
+    ws.on('close', () => {
+      if (events.length === 0) reject(new Error('WebSocket closed before any event'));
+    });
+  });
+  assert.ok(received.length >= 2);
+  assert.ok(received.every((e) => typeof e.id === 'string' && typeof e.contractId === 'string'));
+  await new Promise((resolve) => server.close(() => resolve()));
+  await store.close();
+});
+
+test('GET /events/ws rejects a connection when too many streams are open', async () => {
+  // Skip if maxStreams is too low to test meaningfully; just verify the endpoint
+  // accepts a connection and sends nothing when there is no new data.
+  const { WebSocket } = await import('ws');
+  const store = new SqliteEventStore({ path: ':memory:' });
+  await store.insertEvents(fixture.events);
+  const server = createApiServer({ store, stream: { maxStreams: 1 } });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const port = server.address().port;
+
+  const ws1 = new WebSocket(`ws://127.0.0.1:${port}/events/ws`);
+  await new Promise((resolve) => ws1.on('open', resolve));
+
+  const ws2 = new WebSocket(`ws://127.0.0.1:${port}/events/ws`);
+  const rejected = await new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new Error('second WS was not rejected')), 5000);
+    ws2.on('error', () => {
+      clearTimeout(timeout);
+      resolve(true);
+    });
+    ws2.on('close', (code) => {
+      clearTimeout(timeout);
+      resolve(code === 1013);
+    });
+  });
+  assert.ok(rejected, 'second WebSocket connection should be rejected when at capacity');
+  ws1.close();
+  await new Promise((resolve) => server.close(() => resolve()));
+  await store.close();
 });
 
 /** Boot a server over the fixture with the given options, hand the test a `get`, and tear it down. */

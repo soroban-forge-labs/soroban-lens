@@ -11,11 +11,13 @@ import { pipeline } from 'node:stream/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import { WebSocketServer, type WebSocket } from 'ws';
 import {
   MAX_QUERY_LIMIT,
   DEFAULT_MAX_QUERY_LIMIT,
   DEFAULT_QUERY_LIMIT,
   LATEST_SCHEMA_VERSION,
+  normaliseLimit,
   ContractTypedDecoder,
   decodeContractCursor,
   SpecCache,
@@ -24,6 +26,9 @@ import {
   type LensEvent,
   type Logger,
   type StreamState,
+  type TimeBucket,
+  type AggregateOp,
+  type AggregateResult,
   MemoryAdminAuditLog,
   MAX_AUDIT_PAGE,
   type AdminAuditLog,
@@ -39,6 +44,9 @@ import {
   assertLedgerSequence,
   assertTxHash,
   parseActivityQuery,
+  parseAggregateBucket,
+  parseAggregateField,
+  parseAggregateOp,
   parseEventQuery,
   parseEventQueryObject,
   parseLimit,
@@ -864,6 +872,41 @@ const routes: Route[] = [
     },
   },
   {
+    // Aggregate a numeric typed field over a filter (#428). Declared before
+    // /events/{id} so "aggregate" is not misread as an event id.
+    method: 'GET',
+    pattern: /^\/events\/aggregate$/,
+    handler: async ({ query, store }) => {
+      const field = parseAggregateField(query);
+      const op = parseAggregateOp(query);
+      const bucket = parseAggregateBucket(query);
+      // `typedField` here names the field being aggregated, not a filter, so
+      // strip every typed* parameter before parsing the event filter. Otherwise
+      // `parseEventQuery` rejects `?typedField=amount&op=sum` because no
+      // typed value constraint accompanies it.
+      const filterQuery = new URLSearchParams(query);
+      for (const name of ['typedField', 'typedValue', 'typedGt', 'typedGte', 'typedLt', 'typedLte']) {
+        filterQuery.delete(name);
+      }
+      const eventQuery = parseEventQuery(filterQuery);
+      const result = await store.aggregateTypedField(eventQuery, field, op, bucket);
+      const body: { op: AggregateOp; typedField: string; value?: string; bucket?: TimeBucket; buckets?: { start: string; value: string }[] } = {
+        op: result.op,
+        typedField: result.typedField,
+      };
+      if (result.buckets !== undefined) {
+        body.bucket = result.bucket;
+        body.buckets = result.buckets.map((b) => ({
+          start: new Date(b.start * 1000).toISOString(),
+          value: b.value,
+        }));
+      } else {
+        body.value = result.value ?? '0';
+      }
+      return { body };
+    },
+  },
+  {
     method: 'GET',
     pattern: /^\/events\/([^/]+)$/,
     handler: async ({ params, query, store, specs }) => {
@@ -873,7 +916,47 @@ const routes: Route[] = [
       const event = await store.getEvent(id);
       if (!event) throw ApiError.notFound(`No indexed event with id "${id}".`);
       const [shaped] = await shapeEvents([event], specs, shape, fields);
+      const include = query.get('include');
+      if (include !== undefined && include !== null && include !== 'siblings') {
+        throw ApiError.badRequest('"include" must be "siblings".', 'include');
+      }
+      if (include === 'siblings') {
+        // The other events from the same transaction, in id (ledger) order.
+        const page = await store.queryEvents({
+          txHash: event.txHash,
+          order: 'asc',
+          limit: MAX_QUERY_LIMIT,
+          skipTotal: true,
+        });
+        const siblings = page.events.filter((e) => e.id !== id);
+        return { body: { ...(shaped as object), siblings: await shapeEvents(siblings, specs, shape, fields) } };
+      }
       return { body: shaped };
+    },
+  },
+  {
+    method: 'GET',
+    pattern: /^\/queries\/([^/]+)\/events$/,
+    handler: async ({ params, query, store }) => {
+      const id = decodeURIComponent(params[0] as string);
+      const saved = await store.getQuery(id);
+      if (!saved) throw ApiError.notFound(`No saved query with id "${id}".`);
+      const urlLimit = query.get('limit');
+      const page = await store.queryEvents({
+        ...saved.query,
+        limit: urlLimit !== undefined ? normaliseLimit(Number(urlLimit)) : saved.query.limit,
+        order: (query.get('order') as 'asc' | 'desc' | undefined) ?? 'asc',
+        skipTotal: false,
+      });
+      return {
+        body: {
+          queryId: id,
+          query: saved.query,
+          createdAt: saved.createdAt,
+          total: page.total,
+          events: page.events,
+        },
+      };
     },
   },
   {
@@ -1004,6 +1087,22 @@ const routes: Route[] = [
           ...(action ? { action } : {}),
         }),
       };
+    },
+  },
+  {
+    method: 'POST',
+    pattern: /^\/queries$/,
+    handler: async ({ store, readJson }) => {
+      const body = await readJson();
+      if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+        throw ApiError.badRequest('The request body must be a JSON object.');
+      }
+      const { query } = body as { query?: unknown };
+      if (typeof query !== 'object' || query === null || Array.isArray(query)) {
+        throw ApiError.badRequest('"query" must be an object (an EventQuery filter).', 'query');
+      }
+      const id = await store.saveQuery(query as EventQuery);
+      return { status: 201, body: { id } };
     },
   },
   {
@@ -1387,6 +1486,19 @@ export function createApiServer(options: ApiServerOptions): Server {
     if (keyRefresh) clearInterval(keyRefresh);
     return closeServer(callback);
   }) as Server['close'];
+
+  // WebSocket live feed: shares the same poll-and-drain broadcast loop as SSE.
+  const wss = new WebSocketServer({ server, path: '/events/ws' });
+  wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
+    const url = new URL(req.url ?? '', `http://${req.headers.host}`);
+    const filter = parseEventQuery(url.searchParams);
+    const contractId = url.searchParams.get('contractId');
+    const query: EventQuery = {
+      ...filter,
+      ...(contractId ? { contractId: assertContractId(contractId) } : {}),
+    };
+    streams.subscribeWs(ws, query);
+  });
 
   return server;
 
