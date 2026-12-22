@@ -618,6 +618,11 @@ export class EventPoller {
       if (saved) {
         await this.#warnAboutRetentionGap(saved);
         this.#log(`resuming from cursor ${saved.cursor} (ledger ${saved.ledger}) [${s.contractId}]`);
+        if (this.#options.fromNow) {
+          this.#log(
+            `--from-now ignored for [${s.contractId}]: stream already has a saved cursor (ledger ${saved.ledger})`,
+          );
+        }
         s.cursor = saved.cursor;
       } else {
         anyNeedBackfill = true;
@@ -625,7 +630,12 @@ export class EventPoller {
     }
     if (anyNeedBackfill) {
       const { latestLedger, oldestLedger } = await this.#client.retention();
-      const requested = this.#options.startLedger ?? oldestLedger;
+      // --from-now: start streams with no cursor at the node's latest ledger
+      // instead of backfilling from retention. `startLedger`, when also set,
+      // wins — but the CLI rejects both together, so this is defence in depth
+      // for a programmatic caller.
+      const requested =
+        this.#options.startLedger ?? (this.#options.fromNow ? latestLedger : oldestLedger);
       const startLedger = Math.min(Math.max(requested, oldestLedger), latestLedger);
       if (startLedger !== requested) {
         this.#log(

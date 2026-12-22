@@ -723,4 +723,43 @@ export const POSTGRES_MIGRATIONS: PostgresMigration[] = [
     `,
     down: `DROP TABLE IF EXISTS saved_queries;`,
   },
+  {
+    version: 24,
+    name: 'index-in-successful-call',
+    up: `
+      -- #357: the API excludes unsuccessful events by default, so the list
+      -- path filters on in_successful_call = TRUE every time. Partial, for the
+      -- same reason as the SQLite index: the failed-call minority is only read
+      -- when a caller opts in.
+      CREATE INDEX idx_events_successful_id
+        ON events (id DESC) WHERE in_successful_call;
+    `,
+    down: `
+      DROP INDEX IF EXISTS idx_events_successful_id;
+    `,
+  },
+  {
+    version: 25,
+    name: 'transactions',
+    up: `
+      CREATE TABLE transactions (
+        tx_hash         TEXT COLLATE "C" PRIMARY KEY,
+        ledger          INTEGER NOT NULL,
+        fee_charged     TEXT,
+        resource_fee    TEXT,
+        instructions    BIGINT,
+        disk_read_bytes BIGINT,
+        write_bytes     BIGINT,
+        result_meta_xdr TEXT,
+        captured_at     TEXT NOT NULL,
+        decode_error    TEXT
+      );
+
+      CREATE INDEX idx_transactions_ledger ON transactions (ledger);
+    `,
+    down: `
+      DROP INDEX IF EXISTS idx_transactions_ledger;
+      DROP TABLE IF EXISTS transactions;
+    `,
+  },
 ];

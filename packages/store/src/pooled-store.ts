@@ -31,6 +31,7 @@ import type {
   TimeBucket,
   TimeBucketCount,
   TopicCount,
+  TransactionRecord,
   AggregateOp,
   AggregateResult,
   SavedQuery,
@@ -624,6 +625,14 @@ export class PooledSqliteEventStore implements EventStore {
 
   async saveStreamState(state: StreamState): Promise<void> {
     return this.#writer.saveStreamState(state);
+  }
+
+  async saveTransaction(record: TransactionRecord): Promise<void> {
+    return this.#writer.saveTransaction(record);
+  }
+
+  async getTransaction(txHash: string): Promise<TransactionRecord | null> {
+    return this.#read('getTransaction', [txHash]);
   }
 
   /** Writes on purpose, and takes the write lock. Never a read worker's job. */

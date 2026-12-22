@@ -882,6 +882,49 @@ test('getNetwork is called once, not once per page', async () => {
   assert.equal(called, 1, 'the check runs before the first poll and never again');
 });
 
+// ── #361 --from-now
+
+test('--from-now starts an uncursored stream at the latest ledger (#361)', async () => {
+  const retention = { latestLedger: 4697317, oldestLedger: 4576358 };
+  const client = fakeClient([{ events: [rawEvent(4697317, 0)], cursor: 'cur-1' }], retention);
+  const poller = new EventPoller({ contractIds: [SAC], fromNow: true }, {
+    client, cursors: new MemoryCursorStore(), sleep: async () => {},
+  });
+
+  await take(poller.stream(), 1);
+
+  // The point of --from-now: startLedger is the tip, not oldestLedger.
+  assert.equal(client.requests[0].startLedger, retention.latestLedger);
+  assert.equal(client.requests[0].cursor, undefined);
+});
+
+test('--from-now is ignored, with a log line, for a stream that already has a cursor (#361)', async () => {
+  const retention = { latestLedger: 4697317, oldestLedger: 4576358 };
+  const cursors = new MemoryCursorStore();
+  await cursors.save(K('from-now-warm', SAC), {
+    cursor: 'saved-cursor',
+    ledger: 4695317,
+    updatedAt: '',
+    retention,
+  });
+  const client = fakeClient([{ events: [rawEvent(4695318, 0)], cursor: 'cur-2' }], retention);
+  const logs = [];
+  const poller = new EventPoller(
+    { contractIds: [SAC], fromNow: true },
+    { client, cursors, cursorKey: 'from-now-warm', sleep: async () => {}, log: (m) => logs.push(m) },
+  );
+
+  await take(poller.stream(), 1);
+
+  // Resume uses the saved cursor, never a startLedger.
+  assert.equal(client.requests[0].cursor, 'saved-cursor');
+  assert.equal(client.requests[0].startLedger, undefined);
+  // And the operator is told --from-now did nothing for this stream.
+  const ignored = logs.find((m) => m.includes('--from-now ignored'));
+  assert.ok(ignored, `expected a --from-now ignored log line, got: ${logs.join(' | ')}`);
+  assert.match(ignored, /already has a saved cursor/);
+});
+
 // ── #142 add a contract without replaying the others ─────────────────────────
 
 test('adding a contract does not reset the others (#142)', async () => {

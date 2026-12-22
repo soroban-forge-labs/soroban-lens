@@ -207,6 +207,108 @@ test('the destination path can come before or after --db — positionals are not
   await rm(dir, { recursive: true, force: true });
 });
 
+// ── #360 --dry-run
+
+/**
+ * A fake Soroban RPC answering the calls the indexer makes: getHealth,
+ * getNetwork, getLatestLedger and getEvents. getEvents returns one fixed
+ * page of one event and then an empty page, so --once finishes after one
+ * poll without any real network.
+ */
+async function fakeIndexRpc(event) {
+  const { createServer } = await import('node:http');
+  let served = 0;
+  const server = createServer(async (request, response) => {
+    let body = '';
+    for await (const chunk of request) body += chunk;
+    const { method, id } = JSON.parse(body);
+    response.setHeader('content-type', 'application/json');
+    let result;
+    if (method === 'getHealth') {
+      result = { status: 'healthy', latestLedger: 10, oldestLedger: 1, ledgerRetentionWindow: 9 };
+    } else if (method === 'getNetwork') {
+      result = { passphrase: 'Test SDF Network ; September 2015', protocolVersion: 23, friendbotUrl: '' };
+    } else if (method === 'getLatestLedger') {
+      result = { id: 'x', sequence: 10, protocolVersion: 23, closeTime: String(Math.floor(Date.now() / 1000)) };
+    } else if (method === 'getEvents') {
+      // One page of one event, then an empty page: --once sees the short page and stops.
+      if (served === 0) {
+        served = 1;
+        result = { events: [event], cursor: 'c1', latestLedger: 10, oldestLedger: 1 };
+      } else {
+        result = { events: [], cursor: 'c1', latestLedger: 10, oldestLedger: 1 };
+      }
+    } else {
+      throw new Error(`fakeIndexRpc: unhandled method ${method}`);
+    }
+    response.end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return {
+    url: `http://127.0.0.1:${server.address().port}`,
+    close: () => new Promise((r) => server.close(r)),
+  };
+}
+
+const ONE_EVENT = {
+  id: '0000000000000000001-0000000000',
+  type: 'contract',
+  ledger: 5,
+  ledgerClosedAt: '2026-09-15T19:22:52Z',
+  contractId: SAC,
+  topic: ['AAAADwAAAAh0cmFuc2Zlcg=='],
+  value: 'AAAACgAAAAAAAAAAAAAAAAAAAGQ=',
+  txHash: 'a'.repeat(64),
+  transactionIndex: 0,
+  operationIndex: 0,
+  inSuccessfulContractCall: true,
+};
+
+test('--dry-run: store has no rows after a dry run (#360)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'lens-dry-run-'));
+  const dbPath = join(dir, 'lens.db');
+  const rpc = await fakeIndexRpc(ONE_EVENT);
+  try {
+    // Pre-create the database (empty, migrated) so the run has a schema to
+    // read against; a dry run must not create any *rows* on top of it.
+    const store = new SqliteEventStore({ path: dbPath });
+    await store.close();
+
+    const run = await cli([
+      'index', '--dry-run', '--once',
+      '-c', SAC,
+      '--db', dbPath,
+      '--rpc-url', rpc.url,
+      '--start-ledger', '1',
+      '--poll-interval', '10',
+    ]);
+    assert.equal(run.code, 0, run.stderr);
+
+    // Acceptance criterion: no rows in the store after the dry run.
+    const after = new SqliteEventStore({ path: dbPath });
+    try {
+      assert.equal((await after.getStats()).eventCount, 0, 'dry-run wrote events');
+      // Cursors are left as they were — empty.
+      assert.deepEqual(await after.listStreamStates(), []);
+    } finally {
+      await after.close();
+    }
+
+    // The summary was printed, and it names the dry-run mode.
+    assert.match(run.stderr, /\[dry-run\]/);
+    assert.match(run.stderr, /would be new of 1/);
+  } finally {
+    await rpc.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('--dry-run: documented in the lens help text (#360)', async () => {
+  const { code, stdout } = await cli(['index', '--help']);
+  assert.equal(code, 0);
+  assert.ok(stdout.includes('--dry-run'), 'lens help is missing --dry-run');
+});
+
 // ── #87 lens config ──────────────────────────────────────────────────────────
 
 test('lens config reports each setting with the source it came from', async () => {

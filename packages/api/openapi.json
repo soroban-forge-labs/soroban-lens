@@ -4,7 +4,7 @@
     "title": "soroban-lens Query API",
     "version": "0.1.0",
     "summary": "Read-only HTTP API over indexed Soroban contract events.",
-    "description": "Serves events indexed from a Soroban RPC node. Read-only. Unauthenticated and unlimited by default; an operator can turn on per-IP rate limiting (`LENS_RATE_LIMIT_RPS`) and API keys (`LENS_API_KEYS`), in which case every route except `/health`, `/openapi.json` and `/docs` requires a key sent as `X-API-Key` or `Authorization: Bearer`, and a client over its limit receives `429` with `Retry-After`.\n\nPagination is keyset-based: pass the `nextCursor` from a response back as `cursor`. Pass the `prevCursor` back as `cursor` together with `direction=backward` to return to the previous page; paging forward and then back returns the original page exactly. Pages stay stable while the indexer writes new events behind them, which offset pagination cannot promise.\n\n`GET /events` and `GET /contracts/{contractId}/events` carry an `ETag` derived from the newest indexed event id and the request's filter. Send it back as `If-None-Match` and an unchanged poll is answered with `304` and no body. `GET /events/stream` pushes new events as Server-Sent Events instead of polling.\n\nDecoded integer values are JSON **strings**, not numbers. Soroban `i128`/`u128` amounts routinely exceed `Number.MAX_SAFE_INTEGER`, so treating them as numbers loses precision on large transfers. Decoded `bytes` are lower-case hex strings.\n\nEvery route below also accepts `HEAD`, which returns the same status and headers as `GET` with an empty body — including the `Content-Length` the body would have had. The `head` operations are not listed separately.\n\nResponses of 1KB or more are gzip- or deflate-compressed when the request's `Accept-Encoding` header allows it, with `Vary: Accept-Encoding` set so a cache in front of this API knows the body varies by that header. A request sending no `Accept-Encoding` — or `identity` — always gets uncompressed JSON.\n\nTwo features are **off by default** because they widen what the server does: `/graphql` (a query endpoint over the same data) and `/webhooks` (the server POSTs events to client-supplied URLs). Both answer `404` until an operator enables them; see the API README. When API keys are also enabled, send the key as `X-API-Key` so `Authorization: Bearer` stays free for the webhook token.",
+    "description": "Serves events indexed from a Soroban RPC node. Read-only. Unauthenticated and unlimited by default; an operator can turn on per-IP rate limiting (`LENS_RATE_LIMIT_RPS`) and API keys (`LENS_API_KEYS`), in which case every route except `/health`, `/openapi.json` and `/docs` requires a key sent as `X-API-Key` or `Authorization: Bearer`, and a client over its limit receives `429` with `Retry-After`.\n\nPagination is keyset-based: pass the `nextCursor` from a response back as `cursor`. Pass the `prevCursor` back as `cursor` together with `direction=backward` to return to the previous page; paging forward and then back returns the original page exactly. Pages stay stable while the indexer writes new events behind them, which offset pagination cannot promise.\n\n`GET /events` and `GET /contracts/{contractId}/events` carry an `ETag` derived from the newest indexed event id and the request's filter. Send it back as `If-None-Match` and an unchanged poll is answered with `304` and no body. `GET /events/stream` pushes new events as Server-Sent Events instead of polling.\n\nDecoded integer values are JSON **strings**, not numbers. Soroban `i128`/`u128` amounts routinely exceed `Number.MAX_SAFE_INTEGER`, so treating them as numbers loses precision on large transfers. Decoded `bytes` are lower-case hex strings.\n\nEvery route below also accepts `HEAD`, which returns the same status and headers as `GET` with an empty body — including the `Content-Length` the body would have had. The `head` operations are not listed separately.\n\nResponses of 1KB or more are gzip- or deflate-compressed when the request's `Accept-Encoding` header allows it, with `Vary: Accept-Encoding` set so a cache in front of this API knows the body varies by that header. A request sending no `Accept-Encoding` — or `identity` — always gets uncompressed JSON.\n\nEvents emitted by unsuccessful contract calls are **excluded by default** from `GET /events`, `GET /contracts/{contractId}/events`, `GET /events/stream` and `GET /contracts/{contractId}/activity` (#357). Pass `includeUnsuccessful=true` to include them; the `inSuccessfulContractCall` field on every event says which kind it is.\n\nTwo features are **off by default** because they widen what the server does: `/graphql` (a query endpoint over the same data) and `/webhooks` (the server POSTs events to client-supplied URLs). Both answer `404` until an operator enables them; see the API README. When API keys are also enabled, send the key as `X-API-Key` so `Authorization: Bearer` stays free for the webhook token.",
     "license": {
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
@@ -430,6 +430,9 @@
           },
           {
             "$ref": "#/components/parameters/Types"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeUnsuccessful"
           }
         ],
         "responses": {
@@ -602,6 +605,9 @@
           },
           {
             "$ref": "#/components/parameters/Pretty"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeUnsuccessful"
           }
         ],
         "responses": {
@@ -1014,6 +1020,9 @@
           },
           {
             "$ref": "#/components/parameters/Types"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeUnsuccessful"
           }
         ],
         "responses": {
@@ -1440,6 +1449,9 @@
           },
           {
             "$ref": "#/components/parameters/Pretty"
+          },
+          {
+            "$ref": "#/components/parameters/IncludeUnsuccessful"
           }
         ],
         "responses": {
@@ -3164,7 +3176,7 @@
       "SuccessfulOnly": {
         "name": "successfulOnly",
         "in": "query",
-        "description": "Exclude events from unsuccessful contract calls. Omitted returns both.",
+        "description": "Exclude events from unsuccessful contract calls. Still accepted for compatibility, but the event routes already exclude them by default (#357); use `includeUnsuccessful=true` to include them. Omitted and `includeUnsuccessful` both unset is the default successful-only view.",
         "schema": {
           "type": "boolean"
         }
@@ -3472,6 +3484,15 @@
         "in": "query",
         "required": false,
         "description": "`1` or `true` adds `topicsScVal` and `valueScVal`: every topic and the value as a tree in which each node carries its ScVal type, so a symbol is told from a string and a `u32` from an `i128` at any depth. Cannot be combined with `decode=false`.",
+        "schema": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "IncludeUnsuccessful": {
+        "name": "includeUnsuccessful",
+        "in": "query",
+        "description": "Include events emitted by failed contract calls. By default `/events`, `/contracts/{contractId}/events`, `/events/stream` and `/contracts/{contractId}/activity` exclude them; pass `includeUnsuccessful=true` to see every stored event. Mutually exclusive with `successfulOnly`.",
         "schema": {
           "type": "boolean",
           "default": false

@@ -575,6 +575,24 @@ test('--contracts-file: account id on line 2 reports line 2', async () => {
   }
 });
 
+// ── #361 --from-now
+
+test('--from-now and --start-ledger are mutually exclusive (#361)', () => {
+  assert.throws(
+    () => resolveConfig({ fromNow: true, startLedger: 100 }, {}),
+    /mutually exclusive/,
+  );
+});
+
+test('LENS_FROM_NOW=1 is equivalent to --from-now (#361)', () => {
+  const config = resolveConfig({}, { LENS_FROM_NOW: '1' });
+  assert.equal(config.fromNow, true);
+});
+
+test('fromNow defaults to false (#361)', () => {
+  assert.equal(resolveConfig({}, {}).fromNow, false);
+});
+
 // ── #215 lens.config.json ─────────────────────────────────────────────────────
 
 test('a lens.config.json file drives the resolved config', async () => {

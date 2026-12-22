@@ -238,7 +238,7 @@ export function parseEventQuery(params: URLSearchParams, resolve: ContractResolv
     throw ApiError.badRequest(`"type" must be "contract" or "system", got "${type}".`, 'type');
   }
 
-  const successfulOnly = boolParam(params, 'successfulOnly');
+  const { successfulOnly } = parseSuccessFilter(params);
   const topics = parseTopics(params);
   const topicTypes = parseTopicTypes(params);
   const cursor = params.get('cursor');
@@ -709,7 +709,7 @@ export function parseActivityQuery(params: URLSearchParams): ActivityQuery {
     throw ApiError.badRequest('"from" must not be after "to".', 'from');
   }
   const topics = parseTopics(params);
-  const successfulOnly = boolParam(params, 'successfulOnly');
+  const { successfulOnly } = parseSuccessFilter(params);
   return {
     bucket: bucket as TimeBucket,
     ...(from !== undefined ? { from } : {}),
@@ -717,6 +717,34 @@ export function parseActivityQuery(params: URLSearchParams): ActivityQuery {
     ...(topics ? { topics } : {}),
     ...(successfulOnly !== undefined ? { successfulOnly } : {}),
   };
+}
+
+/**
+ * Resolve the success-filter pair (#357): unsuccessful events are excluded by
+ * default and `includeUnsuccessful=true` opts back in. `successfulOnly` still
+ * works and is honoured when given; combining it with `includeUnsuccessful` is
+ * contradictory and rejected rather than silently resolved one way.
+ *
+ * Returns `{ successfulOnly: true }` when neither parameter is present, so the
+ * store sees the same filter every caller used to get by passing
+ * `successfulOnly=true` explicitly.
+ */
+function parseSuccessFilter(params: URLSearchParams): { successfulOnly: boolean | undefined } {
+  const successfulOnly = boolParam(params, 'successfulOnly');
+  const includeUnsuccessful = boolParam(params, 'includeUnsuccessful');
+  if (includeUnsuccessful !== undefined && successfulOnly !== undefined) {
+    throw ApiError.badRequest(
+      'Use either "successfulOnly" or "includeUnsuccessful", not both.',
+      'includeUnsuccessful',
+    );
+  }
+  if (includeUnsuccessful !== undefined) {
+    return { successfulOnly: includeUnsuccessful ? false : true };
+  }
+  if (successfulOnly !== undefined) {
+    return { successfulOnly };
+  }
+  return { successfulOnly: true };
 }
 
 const AGGREGATE_OPS: readonly AggregateOp[] = ['sum', 'count', 'min', 'max', 'avg'];

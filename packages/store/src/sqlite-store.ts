@@ -66,6 +66,7 @@ import type {
   TimeBucket,
   TimeBucketCount,
   TopicCount,
+  TransactionRecord,
   AggregateOp,
   AggregateResult,
   SavedQuery,
@@ -1477,6 +1478,43 @@ export class SqliteEventStore implements EventStore {
     }));
   }
 
+  async saveTransaction(record: TransactionRecord): Promise<void> {
+    this.#ensureWritable('saveTransaction');
+    this.#db
+      .prepare(
+        `INSERT INTO transactions (tx_hash, ledger, fee_charged, resource_fee, instructions, disk_read_bytes, write_bytes, result_meta_xdr, captured_at, decode_error)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(tx_hash) DO UPDATE SET ledger = excluded.ledger,
+                                             fee_charged = excluded.fee_charged,
+                                             resource_fee = excluded.resource_fee,
+                                             instructions = excluded.instructions,
+                                             disk_read_bytes = excluded.disk_read_bytes,
+                                             write_bytes = excluded.write_bytes,
+                                             result_meta_xdr = excluded.result_meta_xdr,
+                                             captured_at = excluded.captured_at,
+                                             decode_error = excluded.decode_error`,
+      )
+      .run(
+        record.txHash,
+        record.ledger,
+        record.feeCharged,
+        record.resourceFee,
+        record.instructions,
+        record.diskReadBytes,
+        record.writeBytes,
+        record.resultMetaXdr,
+        record.capturedAt,
+        record.decodeError ?? null,
+      );
+  }
+
+  async getTransaction(txHash: string): Promise<TransactionRecord | null> {
+    const row = this.#db.prepare('SELECT * FROM transactions WHERE tx_hash = ?').get(txHash) as
+      | TransactionRow
+      | undefined;
+    return row ? transactionOf(row) : null;
+  }
+
   async saveStreamState(state: StreamState): Promise<void> {
     this.#ensureWritable('saveStreamState');
     this.#db
@@ -2675,6 +2713,34 @@ function specSummary(row: Omit<SpecRow, 'entries_xdr'>): Omit<ContractSpecRecord
     eventCount: row.event_count,
     ...(row.error !== null ? { error: row.error } : {}),
     fetchedAt: row.fetched_at,
+  };
+}
+
+interface TransactionRow {
+  tx_hash: string;
+  ledger: number;
+  fee_charged: string | null;
+  resource_fee: string | null;
+  instructions: number | null;
+  disk_read_bytes: number | null;
+  write_bytes: number | null;
+  result_meta_xdr: string | null;
+  captured_at: string;
+  decode_error: string | null;
+}
+
+function transactionOf(row: TransactionRow): TransactionRecord {
+  return {
+    txHash: row.tx_hash,
+    ledger: row.ledger,
+    feeCharged: row.fee_charged,
+    resourceFee: row.resource_fee,
+    instructions: row.instructions,
+    diskReadBytes: row.disk_read_bytes,
+    writeBytes: row.write_bytes,
+    resultMetaXdr: row.result_meta_xdr,
+    capturedAt: row.captured_at,
+    ...(row.decode_error !== null ? { decodeError: row.decode_error } : {}),
   };
 }
 

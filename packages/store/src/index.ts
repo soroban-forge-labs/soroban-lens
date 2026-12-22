@@ -26,6 +26,7 @@ export type {
   TypedEvent,
   TypedField,
   ListTopicsOptions,
+  TransactionRecord,
   AggregateOp,
   AggregateBucket,
   AggregateResult,
@@ -144,3 +145,6 @@ export type { Logger, LogLevel, LogRecord, LogFields, LogFormat, LoggerOptions }
 export type { Migration } from './schema.js';
 
 export { decodeContractCursor, encodeContractCursor } from './contract-cursor.js';
+
+export { decodeTransactionUsage, EMPTY_TRANSACTION_USAGE } from './transaction-decode.js';
+export type { TransactionUsage } from './transaction-decode.js';
