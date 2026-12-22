@@ -639,6 +639,18 @@ export const MIGRATIONS: Migration[] = [
       DROP TABLE IF EXISTS transaction_sources;
     `,
   },
+  {
+    version: 21,
+    name: 'written-by-version',
+    up: `
+      -- The store package's own version at insert time (#184), so "which
+      -- Lens build wrote this row" survives an upgrade without a side table.
+      -- Nullable: every row written before this migration has no recorded
+      -- writer and stays that way rather than being backfilled with a guess.
+      ALTER TABLE events ADD COLUMN written_by_version TEXT;
+    `,
+    down: `ALTER TABLE events DROP COLUMN written_by_version;`,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION: number = MIGRATIONS.reduce(

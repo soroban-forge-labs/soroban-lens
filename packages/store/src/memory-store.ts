@@ -331,6 +331,7 @@ export class MemoryEventStore implements EventStore {
       minLedger,
       maxLedger,
       schemaVersion: LATEST_SCHEMA_VERSION,
+      xdrCompressionRatio: null,
       decodeErrorCount,
       sizeBytes: null,
       walSizeBytes: null,

@@ -71,6 +71,13 @@ export interface LensEvent {
   decodeError?: string | undefined;
   /** When this row was written, ISO 8601. */
   indexedAt: string;
+  /**
+   * `@soroban-lens/store`'s own version when this row was written (#184),
+   * from `LENS_VERSION`. `undefined` for a row written before this column
+   * existed — there is no way to recover that after the fact, so it is left
+   * unattributed rather than guessed.
+   */
+  writtenByVersion?: string | undefined;
 }
 
 /** One named, typed field of a spec-decoded event (#33). */
@@ -241,6 +248,21 @@ export interface EventQuery {
   skipTotal?: boolean | undefined;
   /** "desc" (newest first, the default) or "asc". */
   order?: 'asc' | 'desc' | undefined;
+  /**
+   * Postgres-only (#410): a SQL/JSON path expression matched against the
+   * decoded `topics_json` array via `jsonb_path_exists`, e.g.
+   * `'$[*].value ? (@ == "transfer")'` or `'$[2].value.to ? (@ starts with "G")'`.
+   * `topics`/`topicTypes` only let a filter name a fixed position's exact
+   * rendered value; this reaches into nested map/vec topics and supports
+   * jsonpath's own predicates, at the cost of being un-indexed (a sequential
+   * `jsonb_path_exists` scan, not the GIN index `topics_json @>` uses).
+   * `PostgresEventStore` rejects an empty string with `RangeError`; any other
+   * malformed expression surfaces as Postgres' own "invalid input syntax for
+   * type jsonpath" error from the query itself. `SqliteEventStore` rejects
+   * this field outright, since SQLite's `json_extract` has no equivalent
+   * predicate language.
+   */
+  topicsJsonPath?: string | undefined;
 }
 
 /** A page of query results plus the token for the next page. */
@@ -372,6 +394,13 @@ export interface StoreStats {
    * the case where the total on disk surprises someone whose volume filled up.
    */
   walSizeBytes: number | null;
+  /**
+   * Compression ratio (stored / raw bytes) of `value_xdr` and
+   * `topics_xdr_json` over a recent sample of rows (#187), via
+   * `compressionRatioOf`. Below 1 means compression is winning on the
+   * sample; `null` when there are no events to sample.
+   */
+  xdrCompressionRatio: number | null;
   /**
    * Largest contracts first, at most PER_CONTRACT_STATS_LIMIT of them. Only
    * present when asked for with `getStats({ perContract: true })` (#387).

@@ -85,7 +85,13 @@ export {
   specEntriesFromWasm,
   typeName,
 } from './spec.js';
-export { compressXdrColumn, decompressXdrColumn, encodeXdrColumn } from './xdr-compression.js';
+export {
+  compressXdrColumn,
+  decompressXdrColumn,
+  encodeXdrColumn,
+  storedByteLength,
+  compressionRatioOf,
+} from './xdr-compression.js';
 export {
   batchChecksum,
   DEFAULT_TYPED_FIELD_VALUES_LIMIT,

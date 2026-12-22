@@ -32,6 +32,7 @@ import {
 import type { Logger } from './logger.js';
 import { LATEST_SCHEMA_VERSION } from './schema.js';
 import { POSTGRES_MIGRATIONS } from './postgres-schema.js';
+import { LENS_VERSION } from './lens-version.js';
 import {
   normaliseLimit,
   MAX_QUERY_CONTRACT_IDS,
@@ -987,6 +988,10 @@ export class PostgresEventStore implements EventStore {
       sizeBytes: nullable(size.rows[0]?.['bytes']),
       // Postgres' WAL is cluster-wide and managed by the server, not a file beside the data.
       walSizeBytes: null,
+      // #35's gzip-or-plain-text compression only applies to SQLite's raw-XDR
+      // columns; `value_xdr`/`topics_xdr_json` here are always plain TEXT,
+      // so there is no ratio to report.
+      xdrCompressionRatio: null,
       ...(options.perContract ? await this.#perContractStats() : {}),
     };
   }
@@ -1741,12 +1746,12 @@ const INSERT_EVENT = `
     tx_hash, transaction_index, operation_index, in_successful_call,
     topics_json, topics_xdr_json, topic_count, topic0, topic1, topic2, topic3,
     topic0_type, topic1_type, topic2_type, topic3_type,
-    value_type, value_json, value_xdr, decode_error, indexed_at
+    value_type, value_json, value_xdr, decode_error, indexed_at, written_by_version
   ) VALUES (
     $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
     $11::jsonb, $12, $13, $14, $15, $16, $17,
     $18, $19, $20, $21,
-    $22, $23::jsonb, $24, $25, $26
+    $22, $23::jsonb, $24, $25, $26, $27
   )
   ON CONFLICT (id) DO NOTHING
 `;
@@ -1823,6 +1828,7 @@ function insertParams(e: LensEvent): unknown[] {
     e.valueXdr,
     e.decodeError ?? null,
     e.indexedAt,
+    LENS_VERSION,
   ];
 }
 
@@ -1853,6 +1859,7 @@ function rowToEvent(row: Record<string, unknown>): LensEvent {
     valueXdr: String(row['value_xdr']),
     decodeError: (row['decode_error'] as string | null) ?? undefined,
     indexedAt: String(row['indexed_at']),
+    writtenByVersion: (row['written_by_version'] as string | null) ?? undefined,
   };
 }
 
@@ -1989,6 +1996,17 @@ function buildWhere(query: EventQuery): { clause: string; values: unknown[] } {
     }
     if (topic !== null) conditions.push(`${column} = ${param(topic)}`);
     if (type !== null) conditions.push(`${column}_type = ${param(type)}`);
+  }
+
+  if (query.topicsJsonPath !== undefined) {
+    if (query.topicsJsonPath.trim() === '') {
+      throw new RangeError('topicsJsonPath must not be empty');
+    }
+    // A malformed path otherwise fails deep inside query execution with a
+    // driver-specific "invalid input syntax for type jsonpath" message;
+    // jsonb_path_exists is still what performs the real parse/validation,
+    // this just rejects the one trivially-wrong input up front.
+    conditions.push(`jsonb_path_exists(topics_json, ${param(query.topicsJsonPath)}::jsonpath)`);
   }
 
   return { clause: conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '', values };

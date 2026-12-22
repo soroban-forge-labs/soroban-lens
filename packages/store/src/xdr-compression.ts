@@ -45,3 +45,31 @@ export function decompressXdrColumn(value: string | Uint8Array): string {
   if (typeof value === 'string') return value;
   return gunzipSync(Buffer.from(value.buffer, value.byteOffset, value.byteLength)).toString('utf8');
 }
+
+/**
+ * Bytes a raw-XDR column value actually occupies as stored: the BLOB length
+ * for a compressed row, or the UTF-8 byte length for a plain-text row (every
+ * row written before #35, and any row too small for compression to win).
+ */
+export function storedByteLength(value: string | Uint8Array): number {
+  return typeof value === 'string' ? Buffer.byteLength(value, 'utf8') : value.byteLength;
+}
+
+/**
+ * Compression ratio (stored / raw) over a sample of raw-XDR column values —
+ * `storedXdrCompressionRatio` in `StoreStats` (#187). Below 1 means the
+ * sample is smaller stored than decompressed; 1 means compression bought
+ * nothing (every value in the sample stored as plain text). `null` when the
+ * sample is empty, since there is nothing to divide.
+ */
+export function compressionRatioOf(values: Array<string | Uint8Array>): number | null {
+  if (values.length === 0) return null;
+  let storedBytes = 0;
+  let rawBytes = 0;
+  for (const value of values) {
+    storedBytes += storedByteLength(value);
+    rawBytes += Buffer.byteLength(decompressXdrColumn(value), 'utf8');
+  }
+  if (rawBytes === 0) return null;
+  return storedBytes / rawBytes;
+}

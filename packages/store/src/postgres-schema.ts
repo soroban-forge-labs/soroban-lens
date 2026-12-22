@@ -652,4 +652,15 @@ export const POSTGRES_MIGRATIONS: PostgresMigration[] = [
       DROP TABLE IF EXISTS transaction_sources;
     `,
   },
+  {
+    version: 21,
+    name: 'written-by-version',
+    up: `
+      -- The store package's own version at insert time (#184), mirroring
+      -- the SQLite migration of the same number/name. Nullable: every row
+      -- written before this migration has no recorded writer.
+      ALTER TABLE events ADD COLUMN written_by_version TEXT;
+    `,
+    down: `ALTER TABLE events DROP COLUMN written_by_version;`,
+  },
 ];

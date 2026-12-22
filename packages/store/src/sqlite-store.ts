@@ -1,15 +1,15 @@
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { decodeContractCursor, encodeContractCursor } from './contract-cursor.js';
-import { existsSync, mkdirSync, statSync, createWriteStream } from 'node:fs';
+import { existsSync, mkdirSync, statSync, createWriteStream, createReadStream } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
-import { createReadStream } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { decodeEvent, topicKey, topicType, extractAddresses, parseMuxedAddress, transferToMuxedId } from './decode.js';
-import { decodeTypedFields, decoderFromRecord, encodeSortableDecimal, validateTypedFieldQuery } from './typed-fields.js';
-import { encodeXdrColumn, decompressXdrColumn } from './xdr-compression.js';
+import { decodeTypedFields, decoderFromRecord, validateTypedFieldQuery, encodeSortableDecimal } from './typed-fields.js';
+import { encodeXdrColumn, decompressXdrColumn, compressionRatioOf } from './xdr-compression.js';
+import { LENS_VERSION } from './lens-version.js';
 import { PER_CONTRACT_STATS_LIMIT, PER_CONTRACT_STATS_TTL_MS, type PruneOptions, type VacuumResult } from './store.js';
 import {
   ROLLUP_DAY_SECONDS,
@@ -1069,6 +1069,17 @@ export class SqliteEventStore implements EventStore {
       .prepare('SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations')
       .get() as { v: number };
 
+    // Sample the most recent rows rather than every row: decompressing the
+    // whole table on every `getStats()` call would make the one cheap
+    // diagnostic query in this method an O(n) scan.
+    const sample = this.#db
+      .prepare('SELECT value_xdr, topics_xdr_json FROM events ORDER BY id DESC LIMIT 500')
+      .all() as Array<{ value_xdr: string | Uint8Array; topics_xdr_json: string | Uint8Array }>;
+    const xdrValues: Array<string | Uint8Array> = [];
+    for (const r of sample) {
+      xdrValues.push(r.value_xdr, r.topics_xdr_json);
+    }
+
     return {
       eventCount: row.event_count,
       contractCount: row.contract_count,
@@ -1076,6 +1087,7 @@ export class SqliteEventStore implements EventStore {
       maxLedger: row.max_ledger,
       schemaVersion: version.v,
       decodeErrorCount: row.decode_error_count,
+      xdrCompressionRatio: compressionRatioOf(xdrValues),
       ...this.#sizes(),
       ...(options.perContract ? this.#perContractStats() : {}),
     };
@@ -2006,6 +2018,7 @@ interface EventRow {
   value_xdr: string | Uint8Array;
   decode_error: string | null;
   indexed_at: string;
+  written_by_version: string | null;
 }
 
 interface Statements {
@@ -2026,8 +2039,8 @@ function buildStatements(db: DatabaseSync): Statements {
         tx_hash, transaction_index, operation_index, in_successful_call,
         topics_json, topics_xdr_json, topic_count, topic0, topic1, topic2, topic3,
         topic0_type, topic1_type, topic2_type, topic3_type,
-        value_type, value_json, value_xdr, decode_error, indexed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        value_type, value_json, value_xdr, decode_error, indexed_at, written_by_version
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `),
     byId: db.prepare('SELECT * FROM events WHERE id = ?'),
     insertAddress: db.prepare(`
@@ -2076,6 +2089,7 @@ function insertParams(e: LensEvent): SqlParam[] {
     encodeXdrColumn(e.valueXdr),
     e.decodeError ?? null,
     e.indexedAt,
+    LENS_VERSION,
   ];
 }
 
@@ -2096,6 +2110,7 @@ function rowToEvent(row: EventRow): LensEvent {
     valueXdr: decompressXdrColumn(row.value_xdr),
     decodeError: row.decode_error ?? undefined,
     indexedAt: row.indexed_at,
+    writtenByVersion: row.written_by_version ?? undefined,
   };
 }
 
@@ -2106,6 +2121,15 @@ function buildWhere(query: EventQuery): { clause: string; values: SqlParam[] } {
   const conditions: string[] = [];
   const values: SqlParam[] = [];
   validateTypedFieldQuery(query);
+
+  if (query.topicsJsonPath !== undefined) {
+    // SQLite's json_extract takes a path to one value, not a predicate
+    // language (#410): there is no SQLite equivalent of Postgres'
+    // jsonb_path_exists over a jsonpath with its own `?` filter expressions.
+    // Rejected outright rather than silently ignored, so a query written
+    // against Postgres fails loudly here instead of quietly matching too much.
+    throw new RangeError('topicsJsonPath is only supported on PostgresEventStore');
+  }
 
   // contractId and contractIds are the same restriction written two ways —
   // honouring both would AND them, which silently means "the overlap only".
