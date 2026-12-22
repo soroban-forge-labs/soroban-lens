@@ -20,3 +20,8 @@ data:
   LENS_MAX_QUERY_LIMIT: "1000"
   LENS_API_PORT: "8080"
   LENS_CORS_ORIGIN: "*"
+  # Peers allowed to set X-Forwarded-For: the ingress controller's pod CIDR
+  # (often 10.0.0.0/8). Empty: the header is ignored. See deploy/README.md.
+  LENS_TRUSTED_PROXIES: ""
+  # Networks allowed to reach /webhooks and /admin/*. Empty: no restriction.
+  LENS_ADMIN_ALLOWLIST: ""

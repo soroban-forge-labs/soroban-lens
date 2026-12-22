@@ -32,10 +32,12 @@ const TITLES: Record<number, string> = {
   401: 'Unauthorized',
   404: 'Not Found',
   405: 'Method Not Allowed',
+  409: 'Conflict',
   413: 'Payload Too Large',
   429: 'Too Many Requests',
   500: 'Internal Server Error',
   503: 'Service Unavailable',
+  504: 'Gateway Timeout',
 };
 
 /**
@@ -83,11 +85,21 @@ export class ApiError extends Error {
     return new ApiError(404, 'not_found', message);
   }
 
+  /** The request names something that matches more than one thing. */
+  static conflict(code: string, message: string, parameter?: string): ApiError {
+    return new ApiError(409, code, message, parameter);
+  }
+
   /** No valid API key was presented. */
   static unauthorized(message: string): ApiError {
     const error = new ApiError(401, 'unauthorized', message);
     error.wwwAuthenticate = 'Bearer realm="soroban-lens"';
     return error;
+  }
+
+  /** The key is valid but lacks the scope the route needs. */
+  static forbidden(message: string): ApiError {
+    return new ApiError(403, 'forbidden', message);
   }
 
   /** The client exhausted its token bucket, with the wait before one token is available. */
@@ -102,6 +114,16 @@ export class ApiError extends Error {
     const error = new ApiError(503, 'unavailable', message);
     error.retryAfterSeconds = retryAfterSeconds;
     return error;
+  }
+
+  /** A query ran past its time limit and was cancelled (#459). */
+  static queryTimeout(): ApiError {
+    return new ApiError(
+      504,
+      'query_timeout',
+      'The query took too long and was cancelled. Narrow the filter — add a contractId, a topic, ' +
+        'or a smaller ledger or time range — or lower the limit, and try again.',
+    );
   }
 
   toProblem(requestId?: string): ProblemDetails {
@@ -126,4 +148,15 @@ export class ApiError extends Error {
       },
     };
   }
+}
+
+/**
+ * Whether a store failure means a query was cancelled for running too long
+ * (#459): a store's own `QueryTimeoutError`, or Postgres `query_canceled`
+ * (SQLSTATE 57014), which `statement_timeout` raises.
+ */
+export function isQueryTimeout(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const { name, code } = error as { name?: unknown; code?: unknown };
+  return name === 'QueryTimeoutError' || code === '57014';
 }

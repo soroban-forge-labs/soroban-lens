@@ -1,0 +1,36 @@
+# OpenTelemetry tracing (#456) with Jaeger, on top of the normal stack:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.tracing.yml up --build
+#
+# Then make a few requests (http://localhost:8080/contracts, the UI at
+# http://localhost:5173) and open Jaeger at http://localhost:16686, service
+# "soroban-lens-api". Each request is a SERVER span named by its route, with a
+# `store.<method>` child span per database call.
+#
+# Tracing is off in the plain docker-compose.yml: the OpenTelemetry packages
+# are an optional dependency, so this file builds the image with LENS_OTEL=1
+# to install them, and only the standard OTEL_* variables below turn it on.
+
+services:
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0
+    ports:
+      - "16686:16686" # UI
+      # OTLP (4317 gRPC, 4318 HTTP) is reached over the compose network only.
+
+  api:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.node
+      args:
+        LENS_OTEL: "1"
+    depends_on:
+      jaeger:
+        condition: service_started
+    environment:
+      OTEL_SERVICE_NAME: soroban-lens-api
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
+      # Sample everything: this is a local example. In production prefer e.g.
+      # OTEL_TRACES_SAMPLER=parentbased_traceidratio, OTEL_TRACES_SAMPLER_ARG=0.1
+      OTEL_TRACES_SAMPLER: parentbased_always_on

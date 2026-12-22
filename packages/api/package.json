@@ -9,6 +9,14 @@
   "exports": { ".": "./dist/index.js" },
   "bin": { "soroban-lens-api": "./dist/bin.js" },
   "files": ["dist", "openapi.json"],
+  "peerDependencies": {
+    "@opentelemetry/api": "^1.9.0",
+    "@opentelemetry/sdk-node": ">=0.200.0"
+  },
+  "peerDependenciesMeta": {
+    "@opentelemetry/api": { "optional": true },
+    "@opentelemetry/sdk-node": { "optional": true }
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "watch": "tsc -p tsconfig.json --watch",

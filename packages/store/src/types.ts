@@ -22,6 +22,18 @@ export interface RawEventInput {
   inSuccessfulContractCall: boolean;
 }
 
+/**
+ * A decoded `ScVal` that keeps its type at every level (#463). Scalars carry
+ * their JSON-safe value; a `vec` carries a list of nodes; a `map` carries a
+ * list of `{ key, value }` node pairs (never a plain object, so key types
+ * survive too).
+ */
+export interface TypedScVal {
+  /** ScVal arm, lower-cased: "symbol", "string", "u32", "i128", "vec", "map", ... */
+  type: string;
+  value: JsonValue | TypedScVal[] | { key: TypedScVal; value: TypedScVal }[];
+}
+
 /** One decoded XDR `ScVal`. */
 export interface DecodedValue {
   /** ScVal arm, lower-cased: "symbol", "i128", "address", "map", "vec", "bytes", ... */
@@ -59,6 +71,13 @@ export interface LensEvent {
   decodeError?: string | undefined;
   /** When this row was written, ISO 8601. */
   indexedAt: string;
+  /**
+   * `@soroban-lens/store`'s own version when this row was written (#184),
+   * from `LENS_VERSION`. `undefined` for a row written before this column
+   * existed — there is no way to recover that after the fact, so it is left
+   * unattributed rather than guessed.
+   */
+  writtenByVersion?: string | undefined;
 }
 
 /** One named, typed field of a spec-decoded event (#33). */
@@ -229,6 +248,20 @@ export interface EventQuery {
   typedGte?: string | undefined;
   typedLt?: string | undefined;
   typedLte?: string | undefined;
+  /**
+   * Order results by one typed field instead of by event id (#398). Needs the
+   * typed field index; events without the field are left out. Ties fall back
+   * to the event id, and `cursor` is then the opaque `nextCursor` of the
+   * previous page (typed value plus event id), not an event id.
+   */
+  sortTypedField?: string | undefined;
+  /** Compare `sortTypedField` as a 64-bit integer (default) or as text. */
+  sortTypedAs?: 'numeric' | 'text' | undefined;
+  /**
+   * Include hidden contracts (#389) when no contract is named. A query that
+   * names a contract with `contractId` / `contractIds` always sees it.
+   */
+  includeHidden?: boolean | undefined;
   /** Restrict to successful contract calls. Omitted means "both". */
   successfulOnly?: boolean | undefined;
   /** 1..1000. Defaults to 50. */
@@ -254,6 +287,21 @@ export interface EventQuery {
   skipTotal?: boolean | undefined;
   /** "desc" (newest first, the default) or "asc". */
   order?: 'asc' | 'desc' | undefined;
+  /**
+   * Postgres-only (#410): a SQL/JSON path expression matched against the
+   * decoded `topics_json` array via `jsonb_path_exists`, e.g.
+   * `'$[*].value ? (@ == "transfer")'` or `'$[2].value.to ? (@ starts with "G")'`.
+   * `topics`/`topicTypes` only let a filter name a fixed position's exact
+   * rendered value; this reaches into nested map/vec topics and supports
+   * jsonpath's own predicates, at the cost of being un-indexed (a sequential
+   * `jsonb_path_exists` scan, not the GIN index `topics_json @>` uses).
+   * `PostgresEventStore` rejects an empty string with `RangeError`; any other
+   * malformed expression surfaces as Postgres' own "invalid input syntax for
+   * type jsonpath" error from the query itself. `SqliteEventStore` rejects
+   * this field outright, since SQLite's `json_extract` has no equivalent
+   * predicate language.
+   */
+  topicsJsonPath?: string | undefined;
 }
 
 /** A page of query results plus the token for the next page. */
@@ -345,6 +393,23 @@ export interface TimeBucketCount {
   lastLedger: number;
 }
 
+/** One contract's share of the database (#387). */
+export interface ContractStorageStats {
+  contractId: string;
+  eventCount: number;
+  /**
+   * Approximate bytes: raw XDR (as stored, so after compression) plus the
+   * decoded JSON columns. Excludes indexes and side tables, so it ranks
+   * contracts by size rather than adding up to the file size.
+   */
+  approxBytes: number;
+}
+
+export interface StoreStatsOptions {
+  /** Include `perContract` (#387). Computed by one grouped scan, then cached. */
+  perContract?: boolean;
+}
+
 export interface StoreStats {
   eventCount: number;
   contractCount: number;
@@ -368,4 +433,18 @@ export interface StoreStats {
    * the case where the total on disk surprises someone whose volume filled up.
    */
   walSizeBytes: number | null;
+  /**
+   * Compression ratio (stored / raw bytes) of `value_xdr` and
+   * `topics_xdr_json` over a recent sample of rows (#187), via
+   * `compressionRatioOf`. Below 1 means compression is winning on the
+   * sample; `null` when there are no events to sample.
+   */
+  xdrCompressionRatio: number | null;
+  /**
+   * Largest contracts first, at most PER_CONTRACT_STATS_LIMIT of them. Only
+   * present when asked for with `getStats({ perContract: true })` (#387).
+   */
+  perContract?: ContractStorageStats[];
+  /** When `perContract` was computed; it is cached for a few minutes. */
+  perContractComputedAt?: string;
 }
