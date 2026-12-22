@@ -3,7 +3,7 @@ const BUCKETS = [0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30];
 /** Distinct `contract` label values before further contracts fold into `other`. */
 export const MAX_CONTRACT_LABELS = 50;
 const OTHER_CONTRACT = 'other';
-type RpcMethod = 'getHealth' | 'getLatestLedger' | 'getEvents' | 'getNetwork';
+type RpcMethod = 'getHealth' | 'getLatestLedger' | 'getEvents' | 'getNetwork' | 'getLedgers';
 type Histogram = { count: number; sum: number; buckets: number[] };
 /** Label value for an endpoint nobody named, e.g. a client built without a URL. */
 const UNKNOWN_ENDPOINT = 'unknown';
@@ -28,6 +28,12 @@ export class IngestMetrics {
   #providers = new Set<number>([0]);
   #failovers = 0;
   #providerErrors = new Map<string, number>();
+  #streamModeTransitions = new Map<'live' | 'backfill', number>();
+  #streamMode: 'live' | 'backfill' = 'backfill';
+  #lastSeenTip = 0;
+  #lastSeenTipStale = false;
+  #protocolVersion: string | undefined;
+  #protocolVersionChanges = 0;
   /** Latest ledger each pool provider reported at the last lag check (#353). */
   #providerLatestLedger = new Map<number, number>();
   #providerLagging = new Map<number, boolean>();
@@ -127,6 +133,26 @@ export class IngestMetrics {
 
   rpcStalled(stalled: boolean): void { this.#stalled = stalled; }
 
+  /** Counts a backfill/live transition (#381). */
+  streamModeChanged(to: 'live' | 'backfill'): void {
+    this.#streamMode = to;
+    this.#streamModeTransitions.set(to, (this.#streamModeTransitions.get(to) ?? 0) + 1);
+  }
+
+  /** Remembers the last observed network tip so lag survives a restart (#382). */
+  setLastSeenTip(tip: number, stale: boolean): void {
+    this.#lastSeenTip = tip;
+    this.#lastSeenTipStale = stale;
+  }
+
+  /** Records the network protocol version, counting changes (#384). */
+  setProtocolVersion(version: string): void {
+    if (this.#protocolVersion !== undefined && this.#protocolVersion !== version) {
+      this.#protocolVersionChanges++;
+    }
+    this.#protocolVersion = version;
+  }
+
   render(): string {
     return [
       '# HELP lens_events_ingested_total Events acknowledged by the consumer, including replay.',
@@ -188,6 +214,27 @@ export class IngestMetrics {
       '# TYPE lens_rpc_provider_errors_total counter',
       ...[...this.#providerErrors].sort(([a], [b]) => a.localeCompare(b))
         .map(([index, count]) => `lens_rpc_provider_errors_total{index="${index}"} ${count}`),
+      '# HELP lens_stream_mode_transitions_total Transitions between backfill and live mode.',
+      '# TYPE lens_stream_mode_transitions_total counter',
+      ...(['backfill', 'live'] as const)
+        .map((to) => `lens_stream_mode_transitions_total{to="${to}"} ${this.#streamModeTransitions.get(to) ?? 0}`),
+      '# HELP lens_stream_mode Current stream mode: 0=backfill, 1=live.',
+      '# TYPE lens_stream_mode gauge',
+      `lens_stream_mode ${Number(this.#streamMode === 'live')}`,
+      '# HELP lens_last_seen_tip Last observed network tip persisted across restarts.',
+      '# TYPE lens_last_seen_tip gauge',
+      `lens_last_seen_tip ${this.#lastSeenTip}`,
+      '# HELP lens_last_seen_tip_stale Whether the last seen tip predates the current process.',
+      '# TYPE lens_last_seen_tip_stale gauge',
+      `lens_last_seen_tip_stale ${Number(this.#lastSeenTipStale)}`,
+      '# HELP lens_protocol_version_changes_total Times the network protocol version changed.',
+      '# TYPE lens_protocol_version_changes_total counter',
+      `lens_protocol_version_changes_total ${this.#protocolVersionChanges}`,
+      '# HELP lens_protocol_version_info Network protocol version reported by the RPC node.',
+      '# TYPE lens_protocol_version_info gauge',
+      ...(this.#protocolVersion === undefined
+        ? []
+        : [`lens_protocol_version_info{version="${this.#protocolVersion}"} 1`]),
       '# HELP lens_rpc_provider_latest_ledger Latest ledger each RPC provider reported at the last lag check.',
       '# TYPE lens_rpc_provider_latest_ledger gauge',
       ...[...this.#providerLatestLedger].sort(([a], [b]) => a - b)

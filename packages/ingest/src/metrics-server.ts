@@ -1,6 +1,14 @@
 import { createServer, type Server } from 'node:http';
 import type { IngestMetrics } from './metrics.js';
 
+export interface IngestStatus {
+  mode: string;
+  lag: number | null;
+  lastSeenTip: number | null;
+  stale: boolean;
+  protocolVersion: number | null;
+}
+
 export function parseMetricsPort(raw: string | undefined): number | undefined {
   if (raw === undefined) return undefined;
   const port = Number(raw);
@@ -16,6 +24,7 @@ export async function startMetricsServer(
   port = 9090,
   host = '127.0.0.1',
   readinessMaxAgeMs = 6_000,
+  statusProvider?: () => IngestStatus,
 ): Promise<Server> {
   const server = createServer((request, response) => {
     if (request.method !== 'GET' && request.method !== 'HEAD') {
@@ -31,6 +40,12 @@ export async function startMetricsServer(
       const ready = metrics.isReady(readinessMaxAgeMs);
       response.writeHead(ready ? 200 : 503, { 'Content-Type': 'application/json; charset=utf-8' });
       response.end(request.method === 'HEAD' ? undefined : JSON.stringify({ status: ready ? 'ready' : 'not_ready' }));
+      return;
+    }
+    if (request.url === '/status') {
+      const status = statusProvider ? statusProvider() : defaultStatus(metrics);
+      response.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      response.end(request.method === 'HEAD' ? undefined : JSON.stringify(status));
       return;
     }
     if (request.url !== '/metrics') {
@@ -49,6 +64,17 @@ export async function startMetricsServer(
     });
   });
   return server;
+}
+
+function defaultStatus(metrics: IngestMetrics): IngestStatus {
+  const snapshot = metrics as unknown as Partial<IngestStatus>;
+  return {
+    mode: snapshot.mode ?? 'unknown',
+    lag: snapshot.lag ?? null,
+    lastSeenTip: snapshot.lastSeenTip ?? null,
+    stale: snapshot.stale ?? true,
+    protocolVersion: snapshot.protocolVersion ?? null,
+  };
 }
 
 export async function closeMetricsServer(server: Server): Promise<void> {

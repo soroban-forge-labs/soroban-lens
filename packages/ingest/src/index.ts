@@ -68,6 +68,8 @@ export type {
   StreamFailure,
   SummaryLogEntry,
 } from './poller.js';
+export { DEFAULT_LIVE_LAG_THRESHOLD, DEFAULT_VERSION_CHECK_INTERVAL_MS } from './poller.js';
+export type { StreamMode, ProtocolVersionInfo } from './types.js';
 
 export {
   measureClockSkew,

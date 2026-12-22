@@ -177,6 +177,16 @@ export interface PollerOptions {
    */
   chunkConcurrency?: number;
   /**
+   * Lag (in ledgers) below which a stream is considered caught up to the tip
+   * and therefore "live" (#381). Defaults to 5.
+   */
+  liveLagThreshold?: number;
+  /**
+   * How often to re-check the node's protocol version via `getVersionInfo` /
+   * `getNetwork` (#384). Defaults to 60000 (one minute).
+   */
+  versionCheckIntervalMs?: number;
+  /**
    * Maximum in-memory size of a batch, measured on the raw XDR size of the
    * events (base64-decoded topic and value bytes, plus the event's other
    * fields). The poller flushes the batch when either this limit or the
@@ -202,6 +212,22 @@ export interface PollerOptions {
    * route it to their own logger.
    */
   onSummary?: (summary: StreamSummary) => void;
+}
+
+/**
+ * Whether a stream is still catching up on historical ledgers or has reached
+ * the network tip (#381).
+ */
+export type StreamMode = 'backfill' | 'live';
+
+/**
+ * Protocol version and network passphrase reported by the RPC node (#384).
+ */
+export interface ProtocolVersionInfo {
+  /** Protocol version reported by `getVersionInfo`, e.g. 23. */
+  protocolVersion: number;
+  /** Network passphrase reported by `getNetwork`. */
+  networkPassphrase: string;
 }
 
 /**
