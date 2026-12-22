@@ -107,6 +107,134 @@ SELECT count(*) FROM pg_stat_activity WHERE datname = 'lens';
 If you run several Lens instances against one database, put PgBouncer in front
 in transaction pooling mode and keep the per-instance pool small.
 
+## Sharding streams across indexer processes
+
+By default a single indexer process handles every stream, so decoding is
+CPU-bound on one core. With hundreds of contracts, split the work across `M`
+indexer processes with `--shard N/M`: each process takes the streams whose
+stable hash modulo `M` equals `N` (`0 <= N < M`). Every stream is assigned to
+exactly one shard, so the processes never overlap and no stream is skipped.
+
+```sh
+# Four indexer processes sharing one Postgres database
+lens index --shard 0/4 &
+lens index --shard 1/4 &
+lens index --shard 2/4 &
+lens index --shard 3/4 &
+```
+
+The shard assignment is derived from a stable hash of the stream id, so it does
+not change between restarts or across machines. Keep `M` the same for all
+processes; if you change `M`, restart all of them together so the assignment is
+consistent.
+
+### Compose example
+
+Add one indexer service per shard to your compose file, each with a distinct
+`--shard` value and the same `LENS_DATABASE_URL`:
+
+```yaml
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: lens
+      POSTGRES_PASSWORD: lens
+      POSTGRES_DB: lens
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  indexer-0:
+    image: lens:latest
+    command: ["lens", "index", "--shard", "0/4"]
+    environment:
+      LENS_DATABASE_URL: postgres://lens:lens@db:5432/lens
+    depends_on: [db]
+
+  indexer-1:
+    image: lens:latest
+    command: ["lens", "index", "--shard", "1/4"]
+    environment:
+      LENS_DATABASE_URL: postgres://lens:lens@db:5432/lens
+    depends_on: [db]
+
+  indexer-2:
+    image: lens:latest
+    command: ["lens", "index", "--shard", "2/4"]
+    environment:
+      LENS_DATABASE_URL: postgres://lens:lens@db:5432/lens
+    depends_on: [db]
+
+  indexer-3:
+    image: lens:latest
+    command: ["lens", "index", "--shard", "3/4"]
+    environment:
+      LENS_DATABASE_URL: postgres://lens:lens@db:5432/lens
+    depends_on: [db]
+
+  api:
+    image: lens:latest
+    command: ["lens", "serve"]
+    environment:
+      LENS_DATABASE_URL: postgres://lens:lens@db:5432/lens
+    ports:
+      - "8080:8080"
+    depends_on: [db]
+
+volumes:
+  pgdata:
+```
+
+Scale the number of indexer services with the number of contracts you index;
+each shard is an independent process, so you can also run shards on separate
+hosts as long as they share the same Postgres database.
+
+## High availability with advisory locks
+
+To run a standby indexer that takes over automatically, start a second indexer
+with the same `--shard` value. On Postgres, each shard takes a session-level
+advisory lock keyed by the shard. The active process holds the lock; the standby
+blocks waiting on it and does not write anything. When the active process dies,
+Postgres releases the lock and the standby acquires it, resuming from the same
+`stream_state` cursor the active process left behind — no double-writes and no
+lost progress.
+
+```sh
+# Active indexer for shard 0/4
+lens index --shard 0/4
+
+# Standby on another host or container, same shard
+lens index --shard 0/4
+```
+
+In compose, run a second set of indexer services with the same `--shard`
+values (for example `indexer-0-standby` with `--shard 0/4`). The standby logs
+that it is waiting for the shard lock and becomes active when the primary
+exits. Advisory locks are a Postgres feature; the SQLite backend has no
+equivalent and should not be run with duplicate shards.
+
+## Rotating RPC credentials with SIGHUP
+
+To rotate an RPC provider's API key without restarting the indexer (and paying
+the catch-up cost), send `SIGHUP` to the indexer process. On `SIGHUP` the
+indexer re-reads RPC URLs and headers from config and environment and swaps the
+client between pages, so the next request uses the new credentials.
+
+```sh
+# Update the environment or config file with the new key, then:
+kill -HUP "$(pgrep -f 'lens index')"
+```
+
+With Docker Compose:
+
+```sh
+docker compose -f docker-compose.postgres.yml kill -s HUP indexer
+```
+
+The swap happens at a page boundary, so in-flight requests finish with the old
+credentials and subsequent requests use the new ones. If the new configuration
+is invalid, the indexer logs the error and keeps using the previous client.
+
 ## Backup and restore
 
 Use the standard Postgres tools. Take a consistent logical dump while the
@@ -134,8 +262,42 @@ primary instead of `pg_dump`.
 
 ## Moving data from SQLite
 
-If you already have a SQLite database, export it with the CLI and import into
-Postgres. The export is the portable form of the `events` and `stream_state`
+### `lens store copy` (recommended)
+
+```sh
+lens store copy --from sqlite:./data/lens.db --to postgres:postgres://lens:lens@localhost:5432/lens
+```
+
+What it copies, in this order:
+
+1. **Contract specs**, so a target with `LENS_TYPED_FIELD_INDEX=1` indexes
+   typed fields as rows arrive.
+2. **Events**, in event-id order, in batches (`--batch-size`, default 500, max
+   1000). Each batch is one target transaction.
+3. **Stream cursors** (`stream_state`), copied last, so an indexer pointed at
+   Postgres resumes where the SQLite indexer stopped.
+
+The target is migrated first. Labels are not in the database: they live in the
+labels file (`LENS_CONTRACT_LABELS`) and carry over unchanged when you point the new
+deployment at the same file.
+
+**Resuming.** After every batch the copy saves a checkpoint in the target's
+`stream_state` under `copy:<source>`. If it fails part-way (network, disk,
+Ctrl-C), run the same command again: it resumes after the last committed batch.
+Every write is idempotent on the event id, so a batch that was written but not
+checkpointed is harmlessly skipped. You can delete the `copy:` row afterwards;
+indexers ignore it.
+
+**Verification.** Unless you pass `--skip-verify`, the command recounts both
+sides and compares a SHA-256 over every event's raw XDR in id order. It exits 1
+on any mismatch. Stop the indexer writing to SQLite before copying, or the
+counts will differ by whatever arrived in the meantime. Expect the verify pass
+to take about as long as reading the database once.
+
+### Export and import
+
+If you already have a SQLite database, you can also export it with the CLI and
+import it into Postgres. The export is the portable form of the `events` and `stream_state`
 tables.
 
 ```sh

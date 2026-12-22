@@ -6,6 +6,12 @@ Please report security problems privately through
 [GitHub private vulnerability reporting](https://github.com/soroban-forge-labs/soroban-lens/security/advisories/new)
 rather than a public issue. You should get a reply within 72 hours.
 
+## Data at rest
+
+Lens stores indexed event data on disk. For deployment guidance on encrypted
+volumes, encrypted Postgres storage, and what each option protects against, see
+[docs/operations/encryption-at-rest.md](docs/operations/encryption-at-rest.md).
+
 ## Supply-chain safety for contributors
 
 On 2026-10-22, malware reached `main` through a pull request. See

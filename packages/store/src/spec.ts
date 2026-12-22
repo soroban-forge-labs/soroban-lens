@@ -1,6 +1,6 @@
-import { contract, xdr } from '@stellar/stellar-sdk';
-import { toJsonSafe } from './decode.js';
-import type { ContractSpecRecord, LensEvent, TypedEvent, TypedField } from './types.js';
+import { contract, scValToNative, xdr } from '@stellar/stellar-sdk';
+import { scValTypeName, toJsonSafe } from './decode.js';
+import type { ContractSpecRecord, ContractSpecVersion, LensEvent, TypedEvent, TypedField } from './types.js';
 
 /**
  * Spec-aware decoding (#33).
@@ -106,11 +106,14 @@ function buildStellarAssetSpec(): xdr.ScSpecEntry[] {
  */
 export class ContractTypedDecoder {
   readonly source: TypedEvent['source'];
+  /** The Wasm this spec was read from, reported on every typed view it produces (#157). */
+  readonly wasmHash: string | undefined;
   readonly #spec: contract.Spec;
   readonly #events: xdr.ScSpecEventV0[];
 
-  constructor(source: TypedEvent['source'], entries: readonly xdr.ScSpecEntry[]) {
+  constructor(source: TypedEvent['source'], entries: readonly xdr.ScSpecEntry[], wasmHash?: string) {
     this.source = source;
+    this.wasmHash = wasmHash;
     this.#spec = new contract.Spec([...entries]);
     this.#events = this.#spec.events();
   }
@@ -120,7 +123,14 @@ export class ContractTypedDecoder {
     if (record.source === 'stellar-asset') return new ContractTypedDecoder('stellar-asset', STELLAR_ASSET_SPEC_ENTRIES);
     if (record.source !== 'wasm' || record.entriesXdr.length === 0) return null;
     const entries = record.entriesXdr.map((e) => xdr.ScSpecEntry.fromXDR(e, 'base64'));
-    return new ContractTypedDecoder('wasm', entries);
+    return new ContractTypedDecoder('wasm', entries, record.wasmHash);
+  }
+
+  /** From one stored Wasm version (#157). `null` when that Wasm carries no readable spec. */
+  static fromVersion(version: ContractSpecVersion): ContractTypedDecoder | null {
+    if (version.entriesXdr.length === 0) return null;
+    const entries = version.entriesXdr.map((e) => xdr.ScSpecEntry.fromXDR(e, 'base64'));
+    return new ContractTypedDecoder('wasm', entries, version.wasmHash);
   }
 
   /** How many SEP-48 events this spec declares. Zero means nothing can ever match. */
@@ -173,7 +183,153 @@ export class ContractTypedDecoder {
         value: toJsonSafe(parsed.data[name]),
       });
     }
-    return { name: parsed.name, source: this.source, fields };
+    return {
+      name: parsed.name,
+      source: this.source,
+      ...(this.wasmHash !== undefined ? { wasmHash: this.wasmHash } : {}),
+      fields,
+    };
+  }
+}
+
+/**
+ * Every spec a contract has had, resolved by ledger (#157).
+ *
+ * A contract upgraded to new Wasm can rename an event's fields, retype them,
+ * or drop the event altogether, so reading an old event with the new spec
+ * gives wrong names or no typed view at all. A timeline holds one decoder per
+ * stored Wasm version and picks the one that was live at the event's ledger.
+ *
+ * With no versions stored — a Stellar Asset Contract, or a record written
+ * without a Wasm hash — it falls back to the contract's current record, which
+ * is exactly how decoding worked before versions existed.
+ */
+export class ContractSpecTimeline {
+  readonly #current: ContractTypedDecoder | null;
+  /** Ascending by `fromLedger`. */
+  readonly #versions: { fromLedger: number; decoder: ContractTypedDecoder | null }[];
+
+  private constructor(
+    current: ContractTypedDecoder | null,
+    versions: { fromLedger: number; decoder: ContractTypedDecoder | null }[],
+  ) {
+    this.#current = current;
+    this.#versions = versions;
+  }
+
+  /** A timeline that decodes nothing. */
+  static readonly empty: ContractSpecTimeline = new ContractSpecTimeline(null, []);
+
+  /**
+   * Build from what the store holds. Never throws: stored entries that no
+   * longer parse are reported through `onInvalid` and that version decodes
+   * nothing, so one bad spec cannot fail a request or an insert.
+   */
+  static build(
+    current: ContractSpecRecord | null,
+    versions: readonly ContractSpecVersion[],
+    onInvalid: (error: unknown, wasmHash: string | undefined) => void = () => {},
+  ): ContractSpecTimeline {
+    const parse = <T>(build: () => T | null, wasmHash: string | undefined): T | null => {
+      try {
+        return build();
+      } catch (error) {
+        onInvalid(error, wasmHash);
+        return null;
+      }
+    };
+    const sorted = [...versions].sort((a, b) => a.fromLedger - b.fromLedger);
+    // A shared Wasm is parsed once, however many versions point at it.
+    const byHash = new Map<string, ContractTypedDecoder | null>();
+    return new ContractSpecTimeline(
+      // The current record only matters when there are no versions to go by.
+      sorted.length === 0 && current ? parse(() => ContractTypedDecoder.fromRecord(current), current.wasmHash) : null,
+      sorted.map((version) => {
+        if (!byHash.has(version.wasmHash)) {
+          byHash.set(version.wasmHash, parse(() => ContractTypedDecoder.fromVersion(version), version.wasmHash));
+        }
+        return { fromLedger: version.fromLedger, decoder: byHash.get(version.wasmHash) ?? null };
+      }),
+    );
+  }
+
+  /**
+   * The decoder for an event at `ledger`: the last version that started at or
+   * before it. An event older than the first recorded version is read with
+   * that first version — the oldest spec known for the contract.
+   */
+  at(ledger: number): ContractTypedDecoder | null {
+    const versions = this.#versions;
+    if (versions.length === 0) return this.#current;
+    let lo = 0;
+    let hi = versions.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (versions[mid]!.fromLedger <= ledger) lo = mid;
+      else hi = mid - 1;
+    }
+    return versions[lo]!.decoder;
+  }
+
+  /** Whether any version can decode anything; when not, there is nothing to index. */
+  hasDecoder(): boolean {
+    return this.#current !== null || this.#versions.some((v) => v.decoder !== null);
+  }
+
+  /** The newest decoder: what a contract's events decode with from now on. */
+  latest(): ContractTypedDecoder | null {
+    return this.#versions.length === 0 ? this.#current : (this.#versions.at(-1)?.decoder ?? null);
+  }
+
+  /** The typed view of `event`, read with the spec that was live at its ledger. */
+  decode(event: Pick<LensEvent, 'ledger' | 'topicsXdr' | 'valueXdr'>): TypedEvent | null {
+    return this.at(event.ledger)?.decode(event) ?? null;
+  }
+}
+
+/**
+ * The Wasm hash an `executable_update` system event switched its contract to,
+ * or `null` when the event is anything else (#157).
+ *
+ * Since protocol 23 the host emits this event on every upgrade, with topics
+ * `[executable_update, old executable, new executable]`. The executable is
+ * walked rather than matched on one exact shape: the new Wasm's hash is the
+ * only 32-byte value it carries, and a switch to a non-Wasm executable carries
+ * none.
+ */
+export function executableUpdateWasmHash(event: Pick<LensEvent, 'type' | 'topicsXdr'>): string | null {
+  if (event.type !== 'system' || event.topicsXdr.length < 3) return null;
+  try {
+    const name = xdr.ScVal.fromXDR(event.topicsXdr[0]!, 'base64');
+    if (scValTypeName(name) !== 'symbol' || scValToNative(name) !== 'executable_update') return null;
+    return findHash(xdr.ScVal.fromXDR(event.topicsXdr[2]!, 'base64'));
+  } catch {
+    return null;
+  }
+}
+
+// stellar-sdk v17 hands back concrete arm classes with no `.switch()`, so the
+// walk dispatches on the arm name the same way decode.ts does.
+function findHash(value: xdr.ScVal): string | null {
+  switch (scValTypeName(value)) {
+    case 'bytes': {
+      const bytes = scValToNative(value) as Uint8Array;
+      return bytes.length === 32 ? Buffer.from(bytes).toString('hex') : null;
+    }
+    case 'vec':
+      for (const item of ((value as xdr.ScValVec).value as xdr.ScVal[] | null | undefined) ?? []) {
+        const hash = findHash(item);
+        if (hash) return hash;
+      }
+      return null;
+    case 'map':
+      for (const entry of ((value as xdr.ScValMap).value as xdr.ScMapEntry[] | null | undefined) ?? []) {
+        const hash = findHash(entry.val);
+        if (hash) return hash;
+      }
+      return null;
+    default:
+      return null;
   }
 }
 
@@ -230,54 +386,69 @@ export function specEntriesFromWasm(wasm: Uint8Array): string[] {
 }
 
 /**
- * Per-process cache of parsed decoders, keyed by contract id.
+ * Per-process cache of parsed specs, keyed by contract id.
  *
  * Entries expire so a spec the indexer fetches after the API started — or a
  * `lens spec` refresh — is picked up without a restart. A miss (no record) is
  * cached too, for the same TTL: most contracts never have a spec, and asking
  * the store again for every row of every page would cost more than the decode.
+ *
+ * With `loadVersions` (#157), each contract's whole spec history is cached and
+ * every event is decoded with the version live at its ledger. Without it, the
+ * current record decodes everything, as before versions existed.
  */
 export class SpecCache {
   readonly #load: (contractId: string) => Promise<ContractSpecRecord | null>;
+  readonly #loadVersions: (contractId: string) => Promise<ContractSpecVersion[]>;
   readonly #ttlMs: number;
   readonly #now: () => number;
-  readonly #entries = new Map<string, { at: number; decoder: Promise<ContractTypedDecoder | null> }>();
+  readonly #entries = new Map<string, { at: number; timeline: Promise<ContractSpecTimeline> }>();
 
   constructor(
     load: (contractId: string) => Promise<ContractSpecRecord | null>,
-    options: { ttlMs?: number; now?: () => number } = {},
+    options: {
+      ttlMs?: number;
+      now?: () => number;
+      loadVersions?: (contractId: string) => Promise<ContractSpecVersion[]>;
+    } = {},
   ) {
     this.#load = load;
+    this.#loadVersions = options.loadVersions ?? (async () => []);
     this.#ttlMs = options.ttlMs ?? 60_000;
     this.#now = options.now ?? Date.now;
   }
 
-  get(contractId: string): Promise<ContractTypedDecoder | null> {
+  /** Every spec version the contract has had, ready to pick one by ledger. */
+  timeline(contractId: string): Promise<ContractSpecTimeline> {
     const hit = this.#entries.get(contractId);
-    if (hit && this.#now() - hit.at < this.#ttlMs) return hit.decoder;
-    const decoder = this.#load(contractId).then(
-      (record) => {
-        if (!record) return null;
-        try {
-          return ContractTypedDecoder.fromRecord(record);
-        } catch {
-          // Stored entries that no longer parse: show the generic view
-          // rather than failing the request that wanted the typed one.
-          return null;
-        }
-      },
-      () => null,
+    if (hit && this.#now() - hit.at < this.#ttlMs) return hit.timeline;
+    const timeline = Promise.all([
+      this.#load(contractId).catch(() => null),
+      this.#loadVersions(contractId).catch(() => []),
+    ]).then(
+      // Stored entries that no longer parse decode nothing (build never
+      // throws): show the generic view rather than failing the request.
+      ([record, versions]) => ContractSpecTimeline.build(record, versions),
+      () => ContractSpecTimeline.empty,
     );
-    this.#entries.set(contractId, { at: this.#now(), decoder });
-    return decoder;
+    this.#entries.set(contractId, { at: this.#now(), timeline });
+    return timeline;
   }
 
-  /** Attach a typed view to every event whose contract has a matching spec. */
+  /** The decoder for the contract's current spec: its newest version. */
+  async get(contractId: string): Promise<ContractTypedDecoder | null> {
+    return (await this.timeline(contractId)).latest();
+  }
+
+  /**
+   * Attach a typed view to every event whose contract has a matching spec,
+   * each read with the spec that was live at the event's ledger.
+   */
   async annotate<E extends LensEvent>(events: E[]): Promise<(E & { typed?: TypedEvent })[]> {
-    const decoders = new Map<string, ContractTypedDecoder | null>();
-    for (const id of new Set(events.map((e) => e.contractId))) decoders.set(id, await this.get(id));
+    const timelines = new Map<string, ContractSpecTimeline>();
+    for (const id of new Set(events.map((e) => e.contractId))) timelines.set(id, await this.timeline(id));
     return events.map((event) => {
-      const typed = decoders.get(event.contractId)?.decode(event);
+      const typed = timelines.get(event.contractId)?.decode(event);
       return typed ? { ...event, typed } : event;
     });
   }

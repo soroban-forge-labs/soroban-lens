@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { mkdtemp, rm, readFile } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SqliteEventStore } from '@soroban-lens/store';
@@ -95,6 +95,49 @@ test('lens stats reports a decode error count and points at lens redecode (#160)
     assert.equal(code, 0, stderr);
     assert.equal(JSON.parse(stdout).decodeErrorCount, 1);
     assert.match(stderr, /redecode/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('lens store export --ndjson and store import round-trip on the fixture (#423 #424)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'lens-cli-store-'));
+  const dbPath = join(dir, 'source.db');
+  const snapshotPath = join(dir, 'out.ndjson');
+  const targetPath = join(dir, 'target.db');
+  try {
+    const seeded = await cli(['seed', '--db', dbPath]);
+    assert.equal(seeded.code, 0, seeded.stderr);
+
+    // Export via `lens store export --ndjson` to a file (acceptance: fixture + contract/ledger filters).
+    const exported = await cli(['store', 'export', '--ndjson', '--db', dbPath, '-c', SAC, snapshotPath]);
+    assert.equal(exported.code, 0, exported.stderr);
+    assert.match(exported.stderr, /exported \d+ event\(s\)/);
+
+    const lines = (await readFile(snapshotPath, 'utf8')).trim().split('\n').filter(Boolean);
+    assert.ok(lines.length > 0);
+    const events = lines.map((l) => JSON.parse(l));
+    assert.ok(events.every((e) => e.contractId === SAC));
+
+    // Round-trip import.
+    const imported = await cli(['store', 'import', '--db', targetPath, snapshotPath]);
+    assert.equal(imported.code, 0, imported.stderr);
+    const m = imported.stderr.match(/imported (\d+) new event\(s\)/);
+    assert.ok(m);
+    assert.equal(Number(m[1]), events.length);
+
+    // Idempotent: importing again skips duplicates.
+    const imported2 = await cli(['store', 'import', '--db', targetPath, snapshotPath]);
+    assert.equal(imported2.code, 0, imported2.stderr);
+    assert.match(imported2.stderr, /imported 0 new event\(s\)/);
+
+    // Malformed line reports line number.
+    const badPath = join(dir, 'bad.ndjson');
+    await (await import('node:fs/promises')).writeFile(badPath, lines[0] + '\n{not json\n', 'utf8');
+    const bad = await cli(['store', 'import', '--db', join(dir, 'bad.db'), badPath]);
+    assert.notEqual(bad.code, 0);
+    assert.match(bad.stderr, /invalid NDJSON/);
+    assert.match(bad.stderr, /:2:/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -289,4 +332,53 @@ test('lens config reports each setting with the source it came from', async () =
   // Header values are redacted, like everywhere else.
   assert.ok(!stdout.includes(secret), 'secret header value leaked to stdout');
   assert.ok(!stderr.includes(secret), 'secret header value leaked to stderr');
+});
+
+// ── #157: a contract's spec per Wasm version ─────────────────────────────────
+
+/** The smallest module `contract.Spec.fromWasm` accepts: a header and a `contractspecv0` section. */
+function wasmWithSpec(entriesXdr) {
+  const leb = (n) => {
+    const out = [];
+    do {
+      let byte = n & 0x7f;
+      n >>>= 7;
+      if (n) byte |= 0x80;
+      out.push(byte);
+    } while (n);
+    return Buffer.from(out);
+  };
+  const name = Buffer.from('contractspecv0');
+  const body = Buffer.concat([leb(name.length), name, ...entriesXdr.map((e) => Buffer.from(e, 'base64'))]);
+  return Buffer.concat([Buffer.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 0]), leb(body.length), body]);
+}
+
+test('lens spec import --from-ledger records a second Wasm version, and lens spec versions lists both (#157)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'lens-spec-versions-'));
+  try {
+    const db = join(dir, 'lens.db');
+    const specs = JSON.parse(await readFile(join(REPO_ROOT, 'fixtures', 'testnet-specs.json'), 'utf8')).specs;
+    const contract = 'CA7FJ4GGN24VDBV544EFKIOKYX6MVOFPU64Z4KAWYP2RAJDFVGOFY5ZA';
+    const v1 = join(dir, 'v1.wasm');
+    const v2 = join(dir, 'v2.wasm');
+    await writeFile(v1, wasmWithSpec(specs.find((s) => s.contractId === contract).entriesXdr));
+    await writeFile(v2, wasmWithSpec(specs.find((s) => s.contractId.startsWith('CB25X5IS')).entriesXdr));
+
+    assert.equal((await cli(['spec', 'import', '-c', contract, v1, '--db', db])).code, 0);
+    const second = await cli(['spec', 'import', '-c', contract, v2, '--from-ledger', '4695319', '--db', db]);
+    assert.equal(second.code, 0, second.stderr);
+
+    const { code, stdout } = await cli(['spec', 'versions', '-c', contract, '--db', db]);
+    assert.equal(code, 0);
+    const lines = stdout.trim().split('\n');
+    assert.equal(lines.length, 2);
+    assert.match(lines[0], /from ledger 0: Wasm [0-9a-f]{12}… declares 67 event\(s\)/);
+    assert.match(lines[1], /from ledger 4695319: Wasm [0-9a-f]{12}… declares 20 event\(s\)/);
+
+    const bad = await cli(['spec', 'import', '-c', contract, v2, '--from-ledger=-5', '--db', db]);
+    assert.equal(bad.code, 2);
+    assert.match(bad.stderr, /--from-ledger must be a non-negative integer/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

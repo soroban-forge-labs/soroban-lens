@@ -6,7 +6,7 @@ import {
   STELLAR_ASSET_SPEC_ENTRIES,
   specEntriesFromWasm,
 } from '@soroban-lens/store';
-import type { ContractSpecRecord, EventStore } from '@soroban-lens/store';
+import type { ContractSpecRecord, ContractSpecVersion, EventStore } from '@soroban-lens/store';
 
 /**
  * Fetching contract specs for typed decoding (#33).
@@ -233,6 +233,13 @@ export function describeSpecRecord(record: Omit<ContractSpecRecord, 'entriesXdr'
     case 'none':
       return `${record.contractId}: no spec — ${record.error ?? 'unknown reason'}`;
   }
+}
+
+/** One line per Wasm version (#157): from which ledger, which Wasm, how many events. */
+export function describeSpecVersion(version: Omit<ContractSpecVersion, 'entriesXdr'>): string {
+  const events =
+    version.eventCount > 0 ? `declares ${version.eventCount} event(s)` : 'declares no events — generic decoding only';
+  return `${version.contractId}: from ledger ${version.fromLedger}: Wasm ${version.wasmHash.slice(0, 12)}… ${events}`;
 }
 
 /**

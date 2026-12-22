@@ -21,12 +21,18 @@ export const READ_METHODS = [
   'listContracts',
   'listContractsPage',
   'summarizeAddress',
+  'getLedgerSummary',
   'listTopics',
   'countByTopic',
   'countByTimeBucket',
+  'aggregateTypedField',
+  'listTypedFieldValues',
+  'listDailyRollup',
+  'listHiddenContracts',
   'getStats',
   'healthCheck',
   'getContractSpec',
+  'listContractSpecVersions',
   'listContractSpecs',
   'loadStreamState',
   'listStreamStates',
@@ -41,6 +47,20 @@ export interface PoolRequest {
   method: ReadMethod;
   args: unknown[];
 }
+
+/**
+ * A request to decode raw XDR event payloads off the main thread.
+ *
+ * `raw` is the array of base64-encoded XDR blobs exactly as they were read from
+ * the database; the worker decodes each one and replies with the decoded
+ * events in the same order.
+ */
+export interface DecodeRequest {
+  seq: number;
+  raw: string[];
+}
+
+export type WorkerRequest = PoolRequest | DecodeRequest;
 
 /**
  * An `Error` flattened for `postMessage`.
@@ -61,7 +81,11 @@ export type PoolResponse =
   /** Sent once, when opening the connection threw: `open()` rejects with it. */
   | { kind: 'failed'; error: SerialisedError }
   | { kind: 'result'; seq: number; value: unknown }
-  | { kind: 'error'; seq: number; error: SerialisedError };
+  | { kind: 'error'; seq: number; error: SerialisedError }
+  /** Reply to a `DecodeRequest`: decoded events, in the order they were sent. */
+  | { kind: 'decoded'; seq: number; events: unknown[] }
+  /** Reply to a `DecodeRequest` that failed to decode. */
+  | { kind: 'decode-error'; seq: number; error: SerialisedError };
 
 export interface ReadWorkerData {
   path: string;
