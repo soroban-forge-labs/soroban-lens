@@ -468,6 +468,14 @@ export class PooledSqliteEventStore implements EventStore {
     return this.#read('getLedgerSummary', [sequence]);
   }
 
+  async listTopAddresses(
+    contractId: string,
+    field: string,
+    limit?: number,
+  ): Promise<{ address: string; count: number }[]> {
+    return this.#read('listTopAddresses', [contractId, field, limit]);
+  }
+
   async listTopics(
     contractId: string,
     options?: number | ListTopicsOptions,

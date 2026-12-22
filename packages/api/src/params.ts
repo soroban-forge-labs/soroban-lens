@@ -84,23 +84,62 @@ export function boolParam(params: URLSearchParams, name: string): boolean | unde
 }
 
 /**
- * An ISO-8601 timestamp, or epoch seconds, as epoch seconds.
+ * Parse an ISO 8601 duration string (e.g. "PT1H", "PT30M", "P1D") into seconds.
+ * Returns null if the string is not a valid duration.
+ */
+function parseIso8601Duration(value: string): number | null {
+  // Match ISO 8601 duration: P[n]Y[n]M[n]DT[n]H[n]M[n]S
+  const durationRegex = /^P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/;
+  const match = value.match(durationRegex);
+  if (!match) return null;
+
+  const [, years = '0', months = '0', days = '0', hours = '0', minutes = '0', seconds = '0'] = match;
+
+  // Convert to seconds using approximate values:
+  // 1 year = 365 days, 1 month = 30 days (for simplicity)
+  const daySeconds = 60 * 60 * 24;
+  const yearSeconds = 365 * daySeconds;
+  const monthSeconds = 30 * daySeconds;
+
+  const totalSeconds =
+    Number(years) * yearSeconds +
+    Number(months) * monthSeconds +
+    Number(days) * daySeconds +
+    Number(hours) * 60 * 60 +
+    Number(minutes) * 60 +
+    Number(seconds);
+
+  return totalSeconds;
+}
+
+/**
+ * An ISO-8601 timestamp, or epoch seconds, or ISO 8601 duration, as epoch seconds.
  *
  * Both forms are accepted because both are natural: a UI has a Date, a shell
  * script has `date +%s`. A bare integer is unambiguous — no ISO-8601 timestamp
  * is all digits — so accepting it costs nothing.
+ *
+ * ISO 8601 durations (e.g. "PT1H", "P2D") are resolved against the server's
+ * current time so the caller does not need to compute "one hour ago" themselves.
  */
 function timeParam(params: URLSearchParams, name: string): number | undefined {
   const raw = params.get(name);
   if (raw === null || raw.trim() === '') return undefined;
   const value = raw.trim();
 
+  // Try ISO 8601 duration first (e.g. "PT1H", "P2D")
+  const durationSeconds = parseIso8601Duration(value);
+  if (durationSeconds !== null) {
+    // Resolve against server time: subtract duration from now
+    return Math.floor((Date.now() / 1000) - durationSeconds);
+  }
+
   if (/^-?\d+$/.test(value)) return Number(value);
 
   const parsed = Date.parse(value);
   if (Number.isNaN(parsed)) {
     throw ApiError.badRequest(
-      `"${name}" must be an ISO-8601 timestamp or epoch seconds, got "${value}".`,
+      `"${name}" must be an ISO-8601 timestamp, epoch seconds, or duration (e.g. "PT1H"), got "${value}".`,
       name,
     );
   }
