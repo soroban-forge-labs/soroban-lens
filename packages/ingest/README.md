@@ -85,6 +85,25 @@ warning, and a stored cursor that has aged out triggers a restart from
 `oldestLedger` — with a log line saying the gap is unrecoverable from that node,
 because it is. Long backfills need an archive source, not an RPC node.
 
+**A cursor that falls out of retention is a recorded gap.** When a saved cursor
+is refused as out of range, the poller logs the missing ledgers (from the saved
+position to the node's oldest ledger), reports them through `onGap`, and
+carries on from the oldest ledger. With an `archive` source it first reads the
+missing ledgers from the archive and reports the gap again as backfilled. Only
+the stream whose cursor aged out restarts; its siblings keep their positions.
+
+**Each contract is scheduled on its own.** A contract with history pending pages
+straight on; an idle one waits its own interval (`pollIntervalMs`, or its entry
+in `streamPollIntervalMs`) before it is asked again. Every idle wait carries up
+to ±10% of random jitter (`pollJitter`, 0 to turn off; `random` to seed it), so
+contracts on the same interval do not reach the node at the same instant.
+
+**A stream can be stopped after repeated failures.** With
+`maxConsecutiveFailures` set, a stream whose polls fail that many times in a row
+is stopped and reported through `onStreamFailed`, while the others carry on; a
+success resets the count. Unset, exhausted retries are retried forever and any
+other error ends the stream, as before.
+
 **A restart checks the window before it fetches.** Every saved cursor carries
 the window the node reported when it was written (`CursorState.retention`). On
 resume the poller compares that with what the node holds now: if the node moved

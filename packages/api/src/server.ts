@@ -444,14 +444,22 @@ function ndjsonExport(
  * `lagLedgers` is as of the sample, and `sampleAgeSeconds` says how stale that
  * sample is — so a stopped indexer shows a growing age rather than a frozen
  * "0 behind". Both are null for rows saved before the sample existed.
+ *
+ * `status` is `failed` for a stream the indexer stopped after repeated
+ * failures (#352), with `lastError` saying why, and `ok` otherwise.
  */
-function withLag(state: StreamState, now: number): StreamState & { lagLedgers: number | null; sampleAgeSeconds: number | null } {
+function withLag(
+  state: StreamState,
+  now: number,
+): StreamState & { status: 'ok' | 'failed'; lagLedgers: number | null; sampleAgeSeconds: number | null } {
+  const status = state.failedAt !== undefined ? 'failed' as const : 'ok' as const;
   if (state.latestLedger === undefined || state.latestLedgerSeenAt === undefined) {
-    return { ...state, lagLedgers: null, sampleAgeSeconds: null };
+    return { ...state, status, lagLedgers: null, sampleAgeSeconds: null };
   }
   const seen = Date.parse(state.latestLedgerSeenAt);
   return {
     ...state,
+    status,
     lagLedgers: Math.max(0, state.latestLedger - state.ledger),
     sampleAgeSeconds: Number.isFinite(seen) ? Math.max(0, Math.round((now - seen) / 1000)) : null,
   };

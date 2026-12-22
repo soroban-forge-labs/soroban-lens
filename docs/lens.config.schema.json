@@ -10,8 +10,16 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "olderThanDays": { "type": "number", "exclusiveMinimum": 0, "description": "Prune events whose ledger closed more than this many days ago." },
-        "beforeLedger": { "type": "number", "exclusiveMinimum": 0, "description": "Prune events below this ledger sequence." }
+        "olderThanDays": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Prune events whose ledger closed more than this many days ago."
+        },
+        "beforeLedger": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Prune events below this ledger sequence."
+        }
       }
     }
   },
@@ -29,7 +37,12 @@
     },
     "network": {
       "type": "string",
-      "enum": ["testnet", "mainnet", "futurenet", "local"],
+      "enum": [
+        "testnet",
+        "mainnet",
+        "futurenet",
+        "local"
+      ],
       "description": "Named network preset. Mirrors LENS_NETWORK.",
       "default": "testnet"
     },
@@ -42,15 +55,23 @@
       "description": "Contracts to index. Each entry may be a contract id string or an object with an optional per-contract retention override (overrides global retention).",
       "items": {
         "anyOf": [
-          { "type": "string" },
+          {
+            "type": "string"
+          },
           {
             "type": "object",
             "additionalProperties": false,
             "properties": {
-              "id": { "type": "string" },
-              "retention": { "$ref": "#/definitions/retentionPolicy" }
+              "id": {
+                "type": "string"
+              },
+              "retention": {
+                "$ref": "#/definitions/retentionPolicy"
+              }
             },
-            "required": ["id"]
+            "required": [
+              "id"
+            ]
           }
         ]
       },
@@ -124,7 +145,10 @@
     },
     "output": {
       "type": "string",
-      "enum": ["text", "json"],
+      "enum": [
+        "text",
+        "json"
+      ],
       "description": "Output format for command results. Mirrors LENS_OUTPUT.",
       "default": "text"
     },
@@ -141,6 +165,59 @@
     "configPath": {
       "type": "string",
       "description": "Path to an alternate config file. Mirrors LENS_CONFIG. When unset, ./lens.config.json is used if present."
+    },
+    "contractIds": {
+      "type": "array",
+      "description": "Contracts to index. Each entry is a contract id, or an object that also sets that contract's own idle poll interval. Mirrors LENS_CONTRACT_IDS (comma-separated ids).",
+      "items": {
+        "oneOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "Contract id (C... StrKey)."
+              },
+              "pollIntervalMs": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Milliseconds this contract's stream waits after catching up. Falls back to the global pollIntervalMs."
+              }
+            }
+          }
+        ]
+      },
+      "default": []
+    },
+    "pollIntervalMs": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Milliseconds every stream waits after catching up to the tip, unless its contractIds entry sets its own. Mirrors LENS_POLL_INTERVAL_MS.",
+      "default": 2000
+    },
+    "pollMaxIntervalMs": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Ceiling of the idle wait after repeated empty polls. Mirrors LENS_POLL_MAX_INTERVAL_MS.",
+      "default": 30000
+    },
+    "pollJitter": {
+      "type": "boolean",
+      "description": "Spread every idle wait by up to ±10% so streams do not reach the RPC node at the same instant. Turn off for tests that need exact waits. Mirrors LENS_POLL_JITTER.",
+      "default": true
+    },
+    "maxConsecutiveFailures": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Stop a stream after this many consecutive failed polls, mark it failed on /status with its last error, and keep the other streams running. 0 retries forever. Mirrors LENS_MAX_CONSECUTIVE_FAILURES.",
+      "default": 0
     }
   }
 }

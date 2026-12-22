@@ -111,7 +111,7 @@ test('a fixed RPC tip warns once after the threshold and clears on advancement',
     { events: [], cursor: 'five', latestLedger: 4697318 },
   ]);
   const poller = new EventPoller({
-    contractIds: [SAC], pollIntervalMs: 10, maxPollIntervalMs: 10, stalledThresholdMs: 20,
+    contractIds: [SAC], pollIntervalMs: 10, maxPollIntervalMs: 10, stalledThresholdMs: 20, pollJitter: 0,
   }, {
     client,
     metrics,
@@ -239,7 +239,7 @@ test('consecutive empty polls use capped exponential idle backoff', async () => 
     { events: [rawEvent(4695320, 0)], cursor: 'event' },
   ]);
   const poller = new EventPoller(
-    { contractIds: [SAC], startLedger: 4695000, pollIntervalMs: 100, maxPollIntervalMs: 250 },
+    { contractIds: [SAC], startLedger: 4695000, pollIntervalMs: 100, maxPollIntervalMs: 250, pollJitter: 0 },
     { client, signal: controller.signal, sleep: async (ms) => sleeps.push(ms) },
   );
 
@@ -258,7 +258,7 @@ test('an event resets idle backoff before the next quiet poll', async () => {
     { events: [rawEvent(4695318, 1)], cursor: 'event-2' },
   ]);
   const poller = new EventPoller(
-    { contractIds: [SAC], startLedger: 4695000, pollIntervalMs: 100, maxPollIntervalMs: 400 },
+    { contractIds: [SAC], startLedger: 4695000, pollIntervalMs: 100, maxPollIntervalMs: 400, pollJitter: 0 },
     {
       client,
       signal: controller.signal,
@@ -282,7 +282,7 @@ test('a cap equal to the base interval preserves fixed polling', async () => {
     { events: [], cursor: 'empty-3' },
   ]);
   const poller = new EventPoller(
-    { contractIds: [SAC], startLedger: 4695000, pollIntervalMs: 100, maxPollIntervalMs: 100 },
+    { contractIds: [SAC], startLedger: 4695000, pollIntervalMs: 100, maxPollIntervalMs: 100, pollJitter: 0 },
     {
       client,
       signal: controller.signal,

@@ -36,6 +36,7 @@ export const READ_METHODS = [
   'listContractSpecs',
   'loadStreamState',
   'listStreamStates',
+  'listIngestGaps',
   'getTransaction',
   'checkIntegrity',
   'verifyCursors',

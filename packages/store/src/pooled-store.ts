@@ -29,6 +29,7 @@ import type {
   RawEventInput,
   StoreStats,
   StreamState,
+  IngestGapRecord,
   TimeBucket,
   TimeBucketCount,
   TopicCount,
@@ -639,6 +640,14 @@ export class PooledSqliteEventStore implements EventStore {
   async getTransaction(txHash: string): Promise<TransactionRecord | null> {
     return this.#read('getTransaction', [txHash]);
   }
+
+  async recordIngestGap(gap: IngestGapRecord): Promise<void> {
+    return this.#writer.recordIngestGap(gap);
+  }
+  async listIngestGaps(): Promise<IngestGapRecord[]> {
+    return this.#read('listIngestGaps', []);
+  }
+
 
   /** Writes on purpose, and takes the write lock. Never a read worker's job. */
   async writeProbe(): Promise<{ ok: boolean; detail: string }> {

@@ -146,6 +146,27 @@ export interface PollerOptions {
   pollIntervalMs?: number;
   /** Maximum idle-poll interval after repeated empty pages. Defaults to 30000. */
   maxPollIntervalMs?: number;
+  /**
+   * Idle-poll interval for individual contracts, keyed by contract id (#347).
+   * A contract not listed here uses `pollIntervalMs`. Each contract is
+   * scheduled on its own, so a quiet contract polled every minute does not
+   * hold back a busy one polled every second.
+   */
+  streamPollIntervalMs?: Record<string, number>;
+  /**
+   * Random spread applied to every idle wait, as a fraction of the interval
+   * (#346): 0.1 means each wait lands anywhere in ±10% of it. Without it,
+   * every stream on the same interval hits the RPC node at the same instant.
+   * Defaults to 0.1; 0 turns it off, for tests that assert exact waits.
+   */
+  pollJitter?: number;
+  /**
+   * Consecutive failed polls after which one stream is marked failed and
+   * stopped, while the others carry on (#352). Counts every failed poll,
+   * including exhausted retries during an RPC outage. Undefined or 0 retries
+   * forever, which is the behaviour before this option existed.
+   */
+  maxConsecutiveFailures?: number;
   /** Milliseconds without RPC tip advancement before reporting a stall. Defaults to 60000. */
   stalledThresholdMs?: number;
   /** Extra topic filters, base64 ScVal segments or "*". */

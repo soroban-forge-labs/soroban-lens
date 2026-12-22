@@ -754,6 +754,33 @@ export const MIGRATIONS: Migration[] = [
       DROP TABLE IF EXISTS transactions;
     `,
   },
+  {
+    version: 26,
+    name: 'stream-failures-and-gaps',
+    up: `
+      -- A stream stopped after repeated failures (#352), so /status can say
+      -- so. Cleared by the stream's next successful save.
+      ALTER TABLE stream_state ADD COLUMN failed_at TEXT;
+      ALTER TABLE stream_state ADD COLUMN last_error TEXT;
+
+      -- Ledgers a stream skipped because the RPC node had already forgotten
+      -- them (#345), so lens doctor can report them after the log is gone.
+      CREATE TABLE ingest_gaps (
+        stream_key  TEXT    NOT NULL,
+        contract_id TEXT    NOT NULL,
+        from_ledger INTEGER NOT NULL,
+        to_ledger   INTEGER NOT NULL,
+        detected_at TEXT    NOT NULL,
+        backfilled  INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (stream_key, from_ledger)
+      ) WITHOUT ROWID;
+    `,
+    down: `
+      DROP TABLE IF EXISTS ingest_gaps;
+      ALTER TABLE stream_state DROP COLUMN last_error;
+      ALTER TABLE stream_state DROP COLUMN failed_at;
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION: number = MIGRATIONS.reduce(

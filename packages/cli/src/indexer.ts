@@ -1,12 +1,14 @@
 import {
   EventPoller, FailoverRpcClient, StellarArchiveSource, buildFilters, describeClockSkew, IngestMetrics,
-  startMetricsServer, closeMetricsServer, parseMetricsPort,
+  startMetricsServer, closeMetricsServer, parseMetricsPort, DEFAULT_POLL_JITTER,
 } from '@soroban-lens/ingest';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import type { CursorStore, CursorState, ReorgDiff, ReorgStore, StoredEventRef } from '@soroban-lens/ingest';
+import type {
+  CursorStore, CursorState, IngestGap, PollerOptions, ReorgDiff, ReorgStore, StoredEventRef, StreamFailure,
+} from '@soroban-lens/ingest';
 import { SqliteEventStore, MAX_QUERY_LIMIT } from '@soroban-lens/store';
 import type { EventStore } from '@soroban-lens/store';
 import type { LensConfig, RetentionPolicy } from './config.js';
@@ -66,6 +68,35 @@ export class DryRunCursorStore implements CursorStore {
    * dry-run swallows them so cursors are left exactly as they were (#360). */
   async save(): Promise<void> {}
   async clear(): Promise<void> {}
+}
+
+/**
+ * Persists a retention gap (#345), so `lens doctor` can report it once the
+ * log line that announced it is long gone.
+ */
+export async function recordGap(store: EventStore, gap: IngestGap): Promise<void> {
+  await store.recordIngestGap({
+    streamKey: gap.cursorKey,
+    contractId: gap.contractId,
+    fromLedger: gap.fromLedger,
+    toLedger: gap.toLedger,
+    detectedAt: gap.detectedAt,
+    backfilled: gap.backfilled,
+  });
+}
+
+/**
+ * Marks a stream failed on its saved state (#352), keeping its position, so
+ * `/status` reports it as failed with the error that stopped it. The next
+ * save of the stream's position — after a restart — clears the mark.
+ */
+export async function markStreamFailed(store: EventStore, failure: StreamFailure): Promise<void> {
+  const saved = await store.loadStreamState(failure.cursorKey);
+  await store.saveStreamState({
+    ...(saved ?? { key: failure.cursorKey, cursor: '', ledger: 0, updatedAt: failure.failedAt }),
+    failedAt: failure.failedAt,
+    lastError: failure.error,
+  });
 }
 
 /**
@@ -384,6 +415,32 @@ export async function pruneToSize(
   return result.ledgersRemoved;
 }
 
+/** What the indexer asks of the poller, from the resolved configuration. */
+export function pollerOptionsFor(config: LensConfig): PollerOptions {
+  return {
+    contractIds: config.contractIds,
+    pageSize: config.pageSize,
+    pollIntervalMs: config.pollIntervalMs,
+    maxPollIntervalMs: config.maxPollIntervalMs,
+    // Each contract on its own schedule (#347), jittered (#346), and stopped
+    // on its own after repeated failures when a limit is set (#352).
+    streamPollIntervalMs: config.streamPollIntervalMs,
+    pollJitter: config.pollJitter ? DEFAULT_POLL_JITTER : 0,
+    maxConsecutiveFailures: config.maxConsecutiveFailures,
+    // Fail fast when `--network` and the node disagree (#139). This is the
+    // exact combination that otherwise indexes testnet data as mainnet.
+    networkPassphrase: config.network.networkPassphrase,
+    reorgDepth: config.reorgDepth,
+    ...(config.pageSizeBounds ? { pageSizeBounds: config.pageSizeBounds } : {}),
+    ...(config.startLedger !== undefined ? { startLedger: config.startLedger } : {}),
+    ...(config.fromNow ? { fromNow: true } : {}),
+    ...(config.endLedger !== undefined ? { endLedger: config.endLedger } : {}),
+    ...(config.topics && config.topics.length > 0 ? { topics: config.topics } : {}),
+    ...(config.eventType !== undefined ? { eventType: config.eventType } : {}),
+    ...(config.summaryIntervalMs !== undefined ? { summaryIntervalMs: config.summaryIntervalMs } : {}),
+  };
+}
+
 /**
  * Runs the full pipeline: Module 1 polls, Module 2 decodes and stores.
  *
@@ -538,22 +595,8 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
   // disturb anyone else's resume point (#142) and a single-contract run keeps
   // the key earlier versions produced (#127).
   const poller = new EventPoller(
-    {
-      contractIds,
-      pageSize: config.pageSize,
-      pollIntervalMs: config.pollIntervalMs,
-      maxPollIntervalMs: config.maxPollIntervalMs,
-      // Fail fast when `--network` and the node disagree (#139). This is the
-      // exact combination that otherwise indexes testnet data as mainnet.
-      networkPassphrase: config.network.networkPassphrase,
-      reorgDepth: config.reorgDepth,
-      ...(config.pageSizeBounds ? { pageSizeBounds: config.pageSizeBounds } : {}),
-      ...(config.startLedger !== undefined ? { startLedger: config.startLedger } : {}),
-      ...(config.endLedger !== undefined ? { endLedger: config.endLedger } : {}),
-      ...(config.topics && config.topics.length > 0 ? { topics: config.topics } : {}),
-      ...(config.eventType !== undefined ? { eventType: config.eventType } : {}),
-      ...(config.summaryIntervalMs !== undefined ? { summaryIntervalMs: config.summaryIntervalMs } : {}),
-    },
+    // `contractIds` is the resolved set (factories and shard applied), not the raw config list.
+    { ...pollerOptionsFor(config), contractIds },
     {
       // Each page is stored here, before its cursor moves; a failed write is
       // retried from the same cursor rather than ending the run (#364).
@@ -578,6 +621,11 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
       // Written on every completed poll, even when the page yielded no events,
       // so a quiet contract at the tip does not look unhealthy (#207).
       onPoll: (progress) => writeHeartbeat(progress.cursorKey, progress.ledger, progress.latestLedger),
+      // Ledgers lost to RPC retention are read back from the archive when one
+      // is configured, and recorded either way (#345).
+      ...(config.archiveUrl ? { archive: new StellarArchiveSource({ archiveUrl: config.archiveUrl }) } : {}),
+      onGap: (gap) => recordGap(store, gap),
+      onStreamFailed: (failure) => markStreamFailed(store, failure),
     },
   );
 

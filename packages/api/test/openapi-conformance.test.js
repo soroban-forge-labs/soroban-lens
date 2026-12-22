@@ -58,6 +58,16 @@ async function withServer(run) {
     latestLedger: 105,
     latestLedgerSeenAt: new Date().toISOString(),
   });
+  // A stream the indexer stopped after repeated failures (#352), so the
+  // failed shape of a stream is checked against the spec too.
+  await store.saveStreamState({
+    key: 'testnet-def',
+    cursor: 'c9',
+    ledger: 90,
+    updatedAt: new Date().toISOString(),
+    failedAt: new Date().toISOString(),
+    lastError: 'invalid filter',
+  });
   const server = createApiServer({ store });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');

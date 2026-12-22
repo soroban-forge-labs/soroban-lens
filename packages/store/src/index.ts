@@ -18,6 +18,7 @@ export type {
   TimeBucket,
   TimeBucketCount,
   StreamState,
+  IngestGapRecord,
   StoreStats,
   StoreStatsOptions,
   ContractStorageStats,

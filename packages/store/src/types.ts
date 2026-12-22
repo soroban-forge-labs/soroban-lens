@@ -402,6 +402,31 @@ export interface StreamState {
   latestLedger?: number;
   /** When `latestLedger` was observed (ISO). */
   latestLedgerSeenAt?: string;
+  /**
+   * When the indexer stopped this stream after repeated failures (#352).
+   * Absent on a healthy stream; cleared by the next save of its position.
+   */
+  failedAt?: string;
+  /** The error that stopped the stream. Present only with `failedAt`. */
+  lastError?: string;
+}
+
+/**
+ * Ledgers one stream skipped because the RPC node no longer held them (#345),
+ * recorded so `lens doctor` can report them after the log line is gone.
+ */
+export interface IngestGapRecord {
+  /** The stream's saved-position key, as in `StreamState.key`. */
+  streamKey: string;
+  contractId: string;
+  /** First missing ledger, inclusive. */
+  fromLedger: number;
+  /** Last missing ledger, inclusive. */
+  toLedger: number;
+  /** When the gap was first detected (ISO). */
+  detectedAt: string;
+  /** The gap's events were read back from an archive. */
+  backfilled: boolean;
 }
 
 /**

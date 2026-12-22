@@ -699,6 +699,50 @@ export function runEventStoreSuite(options: EventStoreSuiteOptions): void {
     await store.close();
   });
 
+  test(`[${name}] a failed stream keeps its error until its next save (#352)`, async () => {
+    const store = await createStore();
+    await store.saveStreamState({ key: 'k', cursor: 'c1', ledger: 1, updatedAt: '2026-01-01T00:00:00Z' });
+    await store.saveStreamState({
+      key: 'k', cursor: 'c1', ledger: 1, updatedAt: '2026-01-01T00:00:00Z',
+      failedAt: '2026-01-02T00:00:00Z', lastError: 'invalid filter',
+    });
+    assert.deepEqual(await store.loadStreamState('k'), {
+      key: 'k', cursor: 'c1', ledger: 1, updatedAt: '2026-01-01T00:00:00Z',
+      failedAt: '2026-01-02T00:00:00Z', lastError: 'invalid filter',
+    });
+    assert.equal((await store.listStreamStates()).find((s) => s.key === 'k')?.lastError, 'invalid filter');
+    // A restarted indexer that saves a position again clears the failure.
+    await store.saveStreamState({ key: 'k', cursor: 'c2', ledger: 2, updatedAt: '2026-01-03T00:00:00Z' });
+    assert.deepEqual(await store.loadStreamState('k'), {
+      key: 'k', cursor: 'c2', ledger: 2, updatedAt: '2026-01-03T00:00:00Z',
+    });
+    await store.close();
+  });
+
+  test(`[${name}] ingest gaps upsert on stream and first ledger, and list in order (#345)`, async () => {
+    const store = await createStore();
+    assert.deepEqual(await store.listIngestGaps(), []);
+    const gap = {
+      streamKey: 'k:B', contractId: 'B', fromLedger: 100, toLedger: 199,
+      detectedAt: '2026-01-01T00:00:00Z', backfilled: false,
+    };
+    await store.recordIngestGap(gap);
+    await store.recordIngestGap({ ...gap, streamKey: 'k:A', contractId: 'A', fromLedger: 500, toLedger: 599 });
+    await store.recordIngestGap({ ...gap, streamKey: 'k:A', contractId: 'A', fromLedger: 50, toLedger: 60 });
+    // Reporting the same gap again — once backfilled — updates it in place
+    // and keeps the first detection time.
+    await store.recordIngestGap({ ...gap, detectedAt: '2026-02-01T00:00:00Z', backfilled: true });
+    assert.deepEqual(
+      (await store.listIngestGaps()).map((g) => [g.streamKey, g.fromLedger, g.toLedger, g.backfilled, g.detectedAt]),
+      [
+        ['k:A', 50, 60, false, '2026-01-01T00:00:00Z'],
+        ['k:A', 500, 599, false, '2026-01-01T00:00:00Z'],
+        ['k:B', 100, 199, true, '2026-01-01T00:00:00Z'],
+      ],
+    );
+    await store.close();
+  });
+
   test(`[${name}] contract specs round-trip, upsert, and list without their entries`, async () => {
     const store = await createStore();
     const id = 'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC';

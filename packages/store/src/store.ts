@@ -14,6 +14,7 @@ import type {
   RawEventInput,
   StoreStats,
   StreamState,
+  IngestGapRecord,
   CursorCheck,
   TransactionRecord,
   AggregateOp,
@@ -154,6 +155,16 @@ export interface EventStore {
     contractId: string,
     options?: number | ListTopicsOptions,
   ): Promise<{ topic: string; count: number }[]>;
+
+  /**
+   * Record a retention gap (#345). Keyed by stream and first missing ledger,
+   * so reporting the same gap again — once backfilled, say — updates it
+   * rather than adding a row. The first `detectedAt` is kept.
+   */
+  recordIngestGap(gap: IngestGapRecord): Promise<void>;
+
+  /** Every recorded gap, ordered by stream key then first missing ledger. */
+  listIngestGaps(): Promise<IngestGapRecord[]>;
 
   /**
    * Distinct first-topic values across every indexed contract, most frequent

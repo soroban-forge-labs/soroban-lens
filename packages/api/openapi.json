@@ -4262,6 +4262,23 @@
               "null"
             ],
             "description": "Seconds since the sample was taken. Grows while the indexer is stopped, so a stale lagLedgers is visible as stale."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "failed"
+            ],
+            "description": "failed when the indexer stopped this stream after maxConsecutiveFailures consecutive failed polls; the other streams carry on. Cleared when the stream next saves its position, after a restart."
+          },
+          "failedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the stream was stopped. Present only when status is failed."
+          },
+          "lastError": {
+            "type": "string",
+            "description": "The error that stopped the stream. Present only when status is failed."
           }
         }
       },

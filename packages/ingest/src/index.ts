@@ -54,9 +54,20 @@ export {
   APPROX_LEDGER_SECONDS,
   DEFAULT_POLL_INTERVAL_MS,
   DEFAULT_MAX_POLL_INTERVAL_MS,
+  DEFAULT_POLL_JITTER,
+  ARCHIVE_BACKFILL_WINDOW_LEDGERS,
+  jitteredInterval,
   DEFAULT_SUMMARY_INTERVAL_MS,
 } from './poller.js';
-export type { PollerDeps, PollerProgress, SummaryLogEntry } from './poller.js';
+export type {
+  PollerDeps,
+  PollerProgress,
+  PollerPollProgress,
+  ArchiveEventSource,
+  IngestGap,
+  StreamFailure,
+  SummaryLogEntry,
+} from './poller.js';
 
 export {
   measureClockSkew,
