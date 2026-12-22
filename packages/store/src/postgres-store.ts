@@ -437,14 +437,21 @@ export class PostgresEventStore implements EventStore {
   /** Store an undecodable raw event with its payload and error, idempotently. */
   async #quarantine(db: PgQueryable, raw: RawEventInput, error: string): Promise<void> {
     await db.query(
-      `INSERT INTO event_quarantine (event_id, contract_id, ledger, payload, error, quarantined_at)
-       VALUES ($1, $2, $3, $4::jsonb, $5, $6)
-       ON CONFLICT (event_id) DO NOTHING`,
+      `INSERT INTO quarantine_events
+         (id, contract_id, ledger, ledger_closed_at, closed_at_unix, tx_hash,
+          transaction_index, operation_index, raw_xdr, error, quarantined_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+       ON CONFLICT (id) DO NOTHING`,
       [
         raw.id,
         raw.contractId,
         raw.ledger,
-        JSON.stringify(raw),
+        raw.ledgerClosedAt,
+        Math.floor((Date.parse(raw.ledgerClosedAt) || 0) / 1000),
+        raw.txHash,
+        raw.transactionIndex,
+        raw.operationIndex,
+        JSON.stringify({ topic: raw.topic, value: raw.value }),
         error,
         new Date().toISOString(),
       ],
@@ -1108,9 +1115,9 @@ export class PostgresEventStore implements EventStore {
     );
     const version = await this.#readPool.query('SELECT COALESCE(MAX(version), 0)::int AS v FROM schema_migrations');
     const size = await this.#readPool.query('SELECT pg_database_size(current_database())::text AS bytes');
-    // No migration creates `event_quarantine` yet, so a missing table reads as zero (#375).
-    const quarantine = await this.#pool
-      .query('SELECT COUNT(*)::int AS n FROM event_quarantine')
+    // `quarantine_events` comes from migration 27; before it runs the count reads as zero (#375).
+    const quarantine = await this.#readPool
+      .query('SELECT COUNT(*)::int AS n FROM quarantine_events')
       .catch(() => ({ rows: [{ n: 0 }] }));
     const row: Record<string, unknown> = rows[0] ?? {};
     const nullable = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
