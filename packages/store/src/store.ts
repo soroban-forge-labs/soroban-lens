@@ -14,6 +14,7 @@ import type {
   RawEventInput,
   StoreStats,
   StreamState,
+  CursorCheck,
   TransactionRecord,
   AggregateOp,
   AggregateBucket,
@@ -281,6 +282,23 @@ export interface EventStore {
   listStreamStates(): Promise<StreamState[]>;
 
   /**
+   * For `lens verify` (#415/#190): compares every saved stream cursor's
+   * ledger against the newest ledger actually present in `events`. A cursor
+   * ahead of storage means a crash or a reordered write left the resume
+   * position pointing past data that was never written, so a restart would
+   * skip those events rather than refetch them.
+   */
+  verifyCursors(): Promise<CursorCheck[]>;
+
+  /**
+   * Drop the decoded form (`topics`/`value`) for events closed more than
+   * `olderThanDays` ago, keeping the raw XDR so they can be re-decoded on
+   * read (#413/#188). A no-op rerun only touches rows not already cold.
+   * @returns the number of rows marked cold.
+   */
+  dropDecodedBefore(olderThanDays: number): Promise<number>;
+
+  /**
    * Read-only liveness: the store is readable and at the expected schema.
    *
    * Safe to call on every request, so this is what the API's `/health` serves.
@@ -425,6 +443,17 @@ export interface EventStore {
    * @returns A release function. Calling it more than once is a no-op.
    */
   acquireAdvisoryLock?(key: string): Promise<() => Promise<void>>;
+
+  /**
+   * Recompute every contract summary that checkIntegrity() flags as
+   * mismatched, in one pass. Pruning updates summaries for affected
+   * contracts as part of the same transaction as the delete, but this
+   * gives `lens verify`/`lens repair` a way to recover the counters if a
+   * summary ever drifts (e.g. from an older build, a direct DB edit, or a
+   * crash that rolled back the delete but not a concurrent writer's view).
+   * @returns the contract ids that were repaired.
+   */
+  repairAllContractSummaries(): Promise<string[]>;
 
   close(): Promise<void>;
 }

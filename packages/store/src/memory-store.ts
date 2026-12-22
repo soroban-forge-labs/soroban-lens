@@ -1,6 +1,6 @@
 import { decodeEvent, topicKey } from './decode.js';
 import { LATEST_SCHEMA_VERSION } from './schema.js';
-import type { AggregateOp, AggregateResult, ContractSpecVersion, SavedQuery, TransactionRecord } from './types.js';
+import type { AggregateOp, AggregateResult, ContractSpecVersion, SavedQuery, TransactionRecord, CursorCheck } from './types.js';
 import type { DailyRollupRow, TypedFieldValuesPage, TypedFieldValuesQuery } from './analytics.js';
 import type { VacuumResult } from './store.js';
 import {
@@ -385,6 +385,18 @@ export class MemoryEventStore implements EventStore {
 
   async getTransaction(txHash: string): Promise<TransactionRecord | null> {
     return this.#transactions.get(txHash) ?? null;
+  }
+
+  async verifyCursors(): Promise<CursorCheck[]> {
+    return [];
+  }
+
+  async dropDecodedBefore(_olderThanDays: number): Promise<number> {
+    return 0;
+  }
+
+  async repairAllContractSummaries(): Promise<string[]> {
+    return [];
   }
 
   async listContractSpecs(): Promise<Omit<ContractSpecRecord, 'entriesXdr'>[]> {

@@ -107,6 +107,8 @@ export interface WebhookFilter {
   contractId?: string;
   /** Topic prefix, as on the REST routes; `null` is a wildcard for that position. */
   topics?: (string | null)[];
+  /** ScVal type per topic position, parallel to `topics` (#189/#146), as on the REST routes. */
+  topicTypes?: (string | null)[];
   address?: string;
   typedField?: string;
   typedValue?: string;
@@ -490,7 +492,7 @@ function parsePositiveIntOpt(
   return value;
 }
 
-const FILTER_KEYS = new Set(['contractId', 'topics', 'address', 'typedField', 'typedValue', 'typedGt', 'typedGte', 'typedLt', 'typedLte']);
+const FILTER_KEYS = new Set(['contractId', 'topics', 'topicTypes', 'address', 'typedField', 'typedValue', 'typedGt', 'typedGte', 'typedLt', 'typedLte']);
 
 export class WebhookManager {
   private readonly subs = new Map<string, Subscription>();
@@ -680,7 +682,7 @@ export class WebhookManager {
     for (const key of Object.keys(input)) {
       if (!FILTER_KEYS.has(key)) {
         throw ApiError.badRequest(
-          `Unknown filter field "${key}". Supported: contractId, topics, address, typedField, typedValue, typedGt, typedGte, typedLt, typedLte.`,
+          `Unknown filter field "${key}". Supported: contractId, topics, topicTypes, address, typedField, typedValue, typedGt, typedGte, typedLt, typedLte.`,
           'filter',
         );
       }
@@ -710,12 +712,20 @@ export class WebhookManager {
         params.set(key, value);
       }
     }
+    if (input['topicTypes'] !== undefined) {
+      const topicTypes = input['topicTypes'];
+      if (!Array.isArray(topicTypes) || topicTypes.some((t) => t !== null && typeof t !== 'string')) {
+        throw ApiError.badRequest('"filter.topicTypes" must be an array of strings (null for a wildcard).', 'filter');
+      }
+      for (const type of topicTypes as (string | null)[]) params.append('topicType', type ?? '*');
+    }
     const query = parseEventQuery(params);
     const contractId =
       typeof input['contractId'] === 'string' ? assertContractId(input['contractId']) : undefined;
     return {
       ...(contractId !== undefined ? { contractId } : {}),
       ...(query.topics ? { topics: query.topics } : {}),
+      ...(query.topicTypes ? { topicTypes: query.topicTypes } : {}),
       ...(query.address ? { address: query.address } : {}),
       ...(query.typedField !== undefined ? { typedField: query.typedField } : {}),
       ...(query.typedValue !== undefined ? { typedValue: query.typedValue } : {}),

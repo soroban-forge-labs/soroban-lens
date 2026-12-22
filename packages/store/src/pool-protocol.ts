@@ -38,6 +38,7 @@ export const READ_METHODS = [
   'listStreamStates',
   'getTransaction',
   'checkIntegrity',
+  'verifyCursors',
 ] as const satisfies readonly (keyof EventStore)[];
 
 export type ReadMethod = (typeof READ_METHODS)[number];

@@ -5,11 +5,13 @@ import { createInterface } from 'node:readline';
 import { once } from 'node:events';
 import {
   decodeEvent,
+  decodeScVal,
   topicKey,
   topicType,
   extractAddresses,
   parseMuxedAddress,
   transferToMuxedId,
+  COLD_MARKER,
 } from './decode.js';
 import { decodeTypedFields, validateTypedFieldQuery, decoderFromRecord } from './typed-fields.js';
 import { ContractSpecTimeline, executableUpdateWasmHash } from './spec.js';
@@ -58,6 +60,7 @@ import type {
   AddressContractSummary,
   ContractPage,
   ContractSummary,
+  CursorCheck,
   DecodedValue,
   EventPage,
   EventQuery,
@@ -1376,6 +1379,22 @@ export class PostgresEventStore implements EventStore {
     return release;
   }
 
+  async verifyCursors(): Promise<CursorCheck[]> {
+    const states = await this.listStreamStates();
+    const { rows } = await this.#pool.query('SELECT MAX(ledger) AS max_ledger FROM events');
+    const maxLedger = rows[0]?.['max_ledger'] === null || rows[0]?.['max_ledger'] === undefined
+      ? null
+      : Number(rows[0]['max_ledger']);
+    return states
+      .filter((s) => s.cursor !== '')
+      .map((s) => ({
+        key: s.key,
+        cursorLedger: s.ledger,
+        maxStoredLedger: maxLedger,
+        aheadOfStorage: maxLedger !== null ? s.ledger > maxLedger : s.ledger > 0,
+      }));
+  }
+
   // ---------------------------------------------------------------------------
   // health and maintenance
   // ---------------------------------------------------------------------------
@@ -1545,6 +1564,23 @@ export class PostgresEventStore implements EventStore {
     return rows.length;
   }
 
+  /**
+   * Replace `topics_json`/`value_json` with `COLD_MARKER` for every row whose
+   * `closed_at_unix` is older than `olderThanDays` (#413/#188). Raw XDR is
+   * untouched, so `rowToEvent` can re-decode it on read.
+   * @returns the number of rows marked cold.
+   */
+  async dropDecodedBefore(olderThanDays: number): Promise<number> {
+    const cutoffUnix = Math.floor(this.#now() / 1000) - olderThanDays * 86400;
+    const marker = JSON.stringify(COLD_MARKER);
+    const result = await this.#pool.query(
+      `UPDATE events SET topics_json = $1::jsonb, value_json = $1::jsonb
+       WHERE closed_at_unix < $2 AND topics_json != $1::jsonb AND value_json != $1::jsonb`,
+      [marker, cutoffUnix],
+    );
+    return result.rowCount ?? 0;
+  }
+
   async repairRow(id: string): Promise<void> {
     const rows = await this.#rawRows('WHERE id = $1', [id]);
     if (rows.length === 0) return;
@@ -1553,6 +1589,14 @@ export class PostgresEventStore implements EventStore {
 
   async repairContractSummary(contractId: string): Promise<void> {
     await this.#tx((db) => this.#refreshContractSummaries(db, [contractId]));
+  }
+
+  async repairAllContractSummaries(): Promise<string[]> {
+    const problems = await this.#contractSummaryProblems();
+    const ids = problems.map((p) => p.id);
+    if (ids.length === 0) return [];
+    await this.#tx((db) => this.#refreshContractSummaries(db, ids));
+    return ids;
   }
 
   async #refreshContractSummaries(db: PgQueryable, contractIds: string[]): Promise<void> {
@@ -1637,6 +1681,9 @@ export class PostgresEventStore implements EventStore {
 
     const results: IntegrityProblem[] = [];
     for (const row of rows) {
+      // A cold row (#413/#188) deliberately holds the marker instead of a
+      // decoded shape; see the matching skip in the SQLite store.
+      if (row['topics_json'] === COLD_MARKER || row['value_json'] === COLD_MARKER) continue;
       const problems: string[] = [];
       // JSONB guarantees the columns parse; what is left to check is their shape.
       const topics = parseJson(row['topics_json']) as DecodedValue[] | undefined;
@@ -2021,9 +2068,40 @@ function parseJson(value: unknown): unknown {
   }
 }
 
+/**
+ * Tiny read-through cache for cold rows' re-decoded form (#413/#188), keyed
+ * by event id. Module-level rather than per-store: `rowToEvent` is a plain
+ * function called from several methods, and the cache only ever holds a
+ * convenience copy of data the raw XDR columns can always reproduce.
+ */
+const coldDecodeCache = new Map<string, { topics: DecodedValue[]; value: DecodedValue }>();
+const COLD_CACHE_MAX = 500;
+
 function rowToEvent(row: Record<string, unknown>): LensEvent {
+  const topicsXdr = JSON.parse(String(row['topics_xdr_json'])) as string[];
+  const valueXdr = String(row['value_xdr']);
+  const id = String(row['id']);
+  let topics: DecodedValue[];
+  let value: DecodedValue;
+  if (row['topics_json'] === COLD_MARKER || row['value_json'] === COLD_MARKER) {
+    const cached = coldDecodeCache.get(id);
+    if (cached) {
+      ({ topics, value } = cached);
+    } else {
+      topics = topicsXdr.map((t) => decodeScVal(t));
+      value = decodeScVal(valueXdr);
+      if (coldDecodeCache.size >= COLD_CACHE_MAX) {
+        const oldest = coldDecodeCache.keys().next().value;
+        if (oldest !== undefined) coldDecodeCache.delete(oldest);
+      }
+      coldDecodeCache.set(id, { topics, value });
+    }
+  } else {
+    topics = parseJson(row['topics_json']) as DecodedValue[];
+    value = parseJson(row['value_json']) as DecodedValue;
+  }
   return {
-    id: String(row['id']),
+    id,
     contractId: String(row['contract_id']),
     type: row['type'] as 'contract' | 'system',
     ledger: Number(row['ledger']),
@@ -2032,10 +2110,10 @@ function rowToEvent(row: Record<string, unknown>): LensEvent {
     transactionIndex: Number(row['transaction_index']),
     operationIndex: Number(row['operation_index']),
     inSuccessfulContractCall: row['in_successful_call'] === true,
-    topics: parseJson(row['topics_json']) as DecodedValue[],
-    topicsXdr: JSON.parse(String(row['topics_xdr_json'])) as string[],
-    value: parseJson(row['value_json']) as DecodedValue,
-    valueXdr: String(row['value_xdr']),
+    topics,
+    topicsXdr,
+    value,
+    valueXdr,
     decodeError: (row['decode_error'] as string | null) ?? undefined,
     indexedAt: String(row['indexed_at']),
     writtenByVersion: (row['written_by_version'] as string | null) ?? undefined,

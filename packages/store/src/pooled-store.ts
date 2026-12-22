@@ -22,6 +22,7 @@ import type {
   ContractPage,
   ContractSpecRecord,
   ContractSummary,
+  CursorCheck,
   EventPage,
   EventQuery,
   LensEvent,
@@ -534,6 +535,10 @@ export class PooledSqliteEventStore implements EventStore {
     return this.#read('checkIntegrity', []);
   }
 
+  async verifyCursors(): Promise<CursorCheck[]> {
+    return this.#read('verifyCursors', []);
+  }
+
   // ---------------------------------------------------------------------------
   // Kept on the calling thread.
   // ---------------------------------------------------------------------------
@@ -670,6 +675,14 @@ export class PooledSqliteEventStore implements EventStore {
 
   streamEvents(query?: EventQuery): AsyncIterable<LensEvent> {
     return streamEventsViaPaging((q) => this.queryEvents(q), query);
+  }
+
+  async repairAllContractSummaries(): Promise<string[]> {
+    return this.#writer.repairAllContractSummaries();
+  }
+
+  async dropDecodedBefore(olderThanDays: number): Promise<number> {
+    return this.#writer.dropDecodedBefore(olderThanDays);
   }
 
   async close(): Promise<void> {

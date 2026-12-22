@@ -54,6 +54,14 @@ function cachedDecode(base64: string, decode: () => DecodedValue): DecodedValue 
   return value;
 }
 
+/**
+ * Marker stored in `topics_json`/`value_json` in place of the real decoded
+ * form, for a row whose decode was dropped to save space (#413/#188). Both
+ * columns are otherwise always an array or object, so this scalar string can
+ * never collide with a real decoded shape.
+ */
+export const COLD_MARKER = '__lens_cold__';
+
 export function decodeScVal(base64: string): DecodedValue {
   return cachedDecode(base64, () => {
     const scv = xdr.ScVal.fromXDR(base64, 'base64');
