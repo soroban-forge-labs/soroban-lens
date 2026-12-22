@@ -52,6 +52,7 @@ export async function startMetricsServer(
       response.writeHead(404).end();
       return;
     }
+    // /metrics delegates rendering to IngestMetrics, which includes the queue depth gauge.
     response.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' });
     response.end(request.method === 'HEAD' ? undefined : metrics.render());
   });

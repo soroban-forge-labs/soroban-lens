@@ -14,7 +14,7 @@ const UNKNOWN_CONTRACT = 'CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5
 
 // Routes the spec documents that are exercised elsewhere or are not JSON bodies:
 // the SSE stream's success case, and the opt-in POST/DELETE/GraphQL surfaces.
-const NOT_COVERED_HERE = new Set(['/openapi.json', '/graphql', '/webhooks', '/webhooks/{webhookId}', '/webhooks/{webhookId}/dead-letters']);
+const NOT_COVERED_HERE = new Set(['/openapi.json', '/graphql', '/webhooks', '/webhooks/{webhookId}', '/webhooks/{webhookId}/dead-letters', '/batch']);
 
 // [template, concrete path, expected status]
 const CASES = [
@@ -34,11 +34,17 @@ const CASES = [
   ['/events/{eventId}', `/events/${EVENT_ID}`, 200],
   ['/events/{eventId}', '/events/does-not-exist', 404],
   ['/events/stream', '/events/stream?limit=abc', 400],
+  ['/ledgers/{sequence}', `/ledgers/${fixture.events[0].ledger}`, 200],
+  ['/ledgers/{sequence}', '/ledgers/999999999', 404],
+  ['/ledgers/{sequence}', '/ledgers/nope', 400],
   ['/transactions/{txHash}', `/transactions/${fixture.events[0].txHash}`, 200],
   ['/transactions/{txHash}', `/transactions/${'0'.repeat(64)}`, 404],
   ['/transactions/{txHash}', '/transactions/nope', 400],
   ['/addresses/{address}', `/addresses/G${'A'.repeat(55)}`, 200],
   ['/addresses/{address}', '/addresses/bogus', 400],
+  // Without LENS_API_KEYS the admin routes do not exist; their 200s are validated in admin.test.js.
+  ['/admin/keys', '/admin/keys', 404],
+  ['/admin/audit-log', '/admin/audit-log', 404],
 ];
 
 async function withServer(run) {
@@ -51,6 +57,16 @@ async function withServer(run) {
     updatedAt: new Date().toISOString(),
     latestLedger: 105,
     latestLedgerSeenAt: new Date().toISOString(),
+  });
+  // A stream the indexer stopped after repeated failures (#352), so the
+  // failed shape of a stream is checked against the spec too.
+  await store.saveStreamState({
+    key: 'testnet-def',
+    cursor: 'c9',
+    ledger: 90,
+    updatedAt: new Date().toISOString(),
+    failedAt: new Date().toISOString(),
+    lastError: 'invalid filter',
   });
   const server = createApiServer({ store });
   server.listen(0, '127.0.0.1');

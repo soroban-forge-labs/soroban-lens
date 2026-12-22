@@ -5,6 +5,24 @@
   "description": "Optional configuration file for soroban-lens. Keys mirror the LENS_* environment variables. Precedence: command-line flag > environment variable > config file > built-in default.",
   "type": "object",
   "additionalProperties": false,
+  "definitions": {
+    "retentionPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "olderThanDays": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Prune events whose ledger closed more than this many days ago."
+        },
+        "beforeLedger": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Prune events below this ledger sequence."
+        }
+      }
+    }
+  },
   "properties": {
     "rpcUrl": {
       "type": "string",
@@ -19,7 +37,12 @@
     },
     "network": {
       "type": "string",
-      "enum": ["testnet", "mainnet", "futurenet", "local"],
+      "enum": [
+        "testnet",
+        "mainnet",
+        "futurenet",
+        "local"
+      ],
       "description": "Named network preset. Mirrors LENS_NETWORK.",
       "default": "testnet"
     },
@@ -29,11 +52,34 @@
     },
     "contracts": {
       "type": "array",
-      "description": "List of contracts to index or inspect in a single deployment. Mirrors LENS_CONTRACTS (comma-separated).",
+      "description": "Contracts to index. Each entry may be a contract id string or an object with an optional per-contract retention override (overrides global retention).",
       "items": {
-        "type": "string"
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "retention": {
+                "$ref": "#/definitions/retentionPolicy"
+              }
+            },
+            "required": [
+              "id"
+            ]
+          }
+        ]
       },
       "default": []
+    },
+    "retention": {
+      "$ref": "#/definitions/retentionPolicy",
+      "description": "Global data-retention policy for pruned indexed events. A per-contract retention in contracts[] overrides this for that contract."
     },
     "headers": {
       "type": "object",
@@ -61,9 +107,48 @@
       "description": "Per-request timeout in milliseconds. Mirrors LENS_TIMEOUT_MS.",
       "default": 30000
     },
+    "maxBatchBytes": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Maximum in-memory batch size in bytes, measured on the raw XDR size of buffered events. A batch is flushed when either this byte cap or the event count limit is reached. Mirrors LENS_MAX_BATCH_BYTES.",
+      "default": 10485760
+    },
+    "rpc": {
+      "type": "object",
+      "description": "RPC client settings for private or self-hosted nodes.",
+      "additionalProperties": false,
+      "properties": {
+        "caFile": {
+          "type": "string",
+          "description": "Path to a PEM file containing a custom CA certificate (or bundle) trusted by the RPC client, for self-hosted nodes behind an internal CA. Mirrors LENS_RPC_CA_FILE. Node.js also honors NODE_EXTRA_CA_CERTS for the same purpose."
+        },
+        "requestTimeoutMs": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Per-request timeout in milliseconds, separate from the retry budget. When it expires the in-flight request is aborted via an AbortSignal and counted as a retryable error. Mirrors LENS_RPC_REQUEST_TIMEOUT_MS. A value of 0 disables the per-request timeout.",
+          "default": 30000
+        }
+      }
+    },
+    "logging": {
+      "type": "object",
+      "description": "Logging and heartbeat settings.",
+      "additionalProperties": false,
+      "properties": {
+        "summaryIntervalMinutes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Interval in minutes between periodic per-stream summary log lines (events indexed since the last summary, current ledger and lag). Mirrors LENS_SUMMARY_INTERVAL_MINUTES. A value of 0 disables the summary log.",
+          "default": 5
+        }
+      }
+    },
     "output": {
       "type": "string",
-      "enum": ["text", "json"],
+      "enum": [
+        "text",
+        "json"
+      ],
       "description": "Output format for command results. Mirrors LENS_OUTPUT.",
       "default": "text"
     },
@@ -80,6 +165,59 @@
     "configPath": {
       "type": "string",
       "description": "Path to an alternate config file. Mirrors LENS_CONFIG. When unset, ./lens.config.json is used if present."
+    },
+    "contractIds": {
+      "type": "array",
+      "description": "Contracts to index. Each entry is a contract id, or an object that also sets that contract's own idle poll interval. Mirrors LENS_CONTRACT_IDS (comma-separated ids).",
+      "items": {
+        "oneOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "Contract id (C... StrKey)."
+              },
+              "pollIntervalMs": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Milliseconds this contract's stream waits after catching up. Falls back to the global pollIntervalMs."
+              }
+            }
+          }
+        ]
+      },
+      "default": []
+    },
+    "pollIntervalMs": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Milliseconds every stream waits after catching up to the tip, unless its contractIds entry sets its own. Mirrors LENS_POLL_INTERVAL_MS.",
+      "default": 2000
+    },
+    "pollMaxIntervalMs": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Ceiling of the idle wait after repeated empty polls. Mirrors LENS_POLL_MAX_INTERVAL_MS.",
+      "default": 30000
+    },
+    "pollJitter": {
+      "type": "boolean",
+      "description": "Spread every idle wait by up to ±10% so streams do not reach the RPC node at the same instant. Turn off for tests that need exact waits. Mirrors LENS_POLL_JITTER.",
+      "default": true
+    },
+    "maxConsecutiveFailures": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Stop a stream after this many consecutive failed polls, mark it failed on /status with its last error, and keep the other streams running. 0 retries forever. Mirrors LENS_MAX_CONSECUTIVE_FAILURES.",
+      "default": 0
     }
   }
 }
