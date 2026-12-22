@@ -153,6 +153,10 @@ test('colour follows NO_COLOR, FORCE_COLOR and the TTY', () => {
 // ── the real binary ──────────────────────────────────────────────────────────
 
 /** Spawn `lens tail`, resolving once `lines` lines of stdout have arrived (or it exits). */
+// A tail that never prints the lines a test waits for would otherwise follow
+// forever and hang the whole run; stop it, and let the assertions say why.
+const TAIL_TIMEOUT_MS = 60_000;
+
 function tail(args, lines) {
   const child = spawn('node', [BIN, 'tail', ...args], {
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -162,15 +166,35 @@ function tail(args, lines) {
   });
   let stdout = '';
   let stderr = '';
+  const timer = setTimeout(() => child.kill('SIGINT'), TAIL_TIMEOUT_MS);
   const done = new Promise((resolve) => {
     child.stdout.on('data', (chunk) => {
       stdout += chunk;
       if (stdout.split('\n').filter(Boolean).length >= lines) child.kill('SIGINT');
     });
     child.stderr.on('data', (chunk) => (stderr += chunk));
-    child.on('exit', (code) => resolve({ code, stdout, stderr }));
+    child.on('exit', (code) => {
+      clearTimeout(timer);
+      resolve({ code, stdout, stderr });
+    });
   });
   return { child, done };
+}
+
+/**
+ * How long one `lens` process takes to start on this machine. `lens tail`
+ * reads its starting point only once it is up, so a test that indexes "new"
+ * events too early has them land before that point and waits for nothing.
+ * A fixed delay was too short on slow runners and under coverage.
+ */
+async function lensStartupMs() {
+  const started = performance.now();
+  await new Promise((resolve, reject) => {
+    const child = spawn('node', [BIN, '--help'], { stdio: 'ignore' });
+    child.on('exit', resolve);
+    child.on('error', reject);
+  });
+  return performance.now() - started;
 }
 
 test('done when: lens tail -c … --topic transfer --json prints matching events as they are indexed', async () => {
@@ -186,9 +210,10 @@ test('done when: lens tail -c … --topic transfer --json prints matching events
   await verify.close();
   assert.ok(expected.length > 0, 'the "live" half of the fixture has SAC transfers');
 
+  const headStart = Math.max(1000, 3 * (await lensStartupMs()));
   const { done } = tail(['--db', db, '-c', SAC, '--topic', 'transfer', '--json', '--poll-interval', '50'], expected.length);
   // Index the second half only once tail is up and positioned at the present.
-  await new Promise((r) => setTimeout(r, 500));
+  await new Promise((r) => setTimeout(r, headStart));
   await writer.insertEvents(after);
   const { stdout } = await done;
   await writer.close();
@@ -229,4 +254,19 @@ test('a bad filter exits 2 with the reason', async () => {
   const { code, stderr } = await done;
   assert.equal(code, 2);
   assert.match(stderr, /not a contract id/);
+});
+
+test('--status reports backfill progress as a percentage with an ETA (#376)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'lens-tail-'));
+  const db = join(dir, 'lens.db');
+  const store = new SqliteEventStore({ path: db });
+  await store.insertEvents(await fixtureEvents());
+  await store.close();
+
+  const { done } = tail(['--db', db, '--from-ledger', '0', '--status', '--max-events', '1'], Infinity);
+  const { code, stdout, stderr } = await done;
+  assert.equal(code, 0, stderr);
+  assert.match(stdout, /\d+(\.\d+)?%/, 'progress is shown as a percentage');
+  assert.match(stdout, /ETA/i, 'progress includes an ETA');
+  await rm(dir, { recursive: true, force: true });
 });

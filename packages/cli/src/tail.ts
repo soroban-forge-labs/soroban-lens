@@ -110,6 +110,62 @@ function parseTime(raw: string): number {
   return Math.floor(parsed / 1000);
 }
 
+/**
+ * Backfill progress for a stream with a known end (an end ledger or the
+ * current tip): how far along it is, and how long is left at the recent rate.
+ */
+export interface BackfillProgress {
+  /** Ledger the backfill started from. */
+  startLedger: number;
+  /** Ledger the backfill is heading for (the end ledger or the current tip). */
+  endLedger: number;
+  /** Ledger reached so far. */
+  currentLedger: number;
+  /** 0–100, clamped. */
+  percent: number;
+  /** Estimated milliseconds remaining, or `null` when there is no rate yet. */
+  etaMs: number | null;
+}
+
+/**
+ * Estimate how long is left in a backfill from the ledgers covered so far and
+ * the time taken. Returns `null` when there is no throughput to extrapolate
+ * from (no time elapsed, or nothing covered yet).
+ */
+export function estimateBackfillEta(
+  startLedger: number,
+  currentLedger: number,
+  endLedger: number,
+  elapsedMs: number,
+): { percent: number; etaMs: number | null } {
+  const total = endLedger - startLedger;
+  const done = Math.max(0, currentLedger - startLedger);
+  if (total <= 0) return { percent: 100, etaMs: 0 };
+  const percent = Math.min(100, Math.max(0, (done / total) * 100));
+  if (done <= 0 || elapsedMs <= 0) return { percent, etaMs: null };
+  const remaining = Math.max(0, total - done);
+  const etaMs = Math.round((elapsedMs / done) * remaining);
+  return { percent, etaMs };
+}
+
+/** One-line progress summary for `lens tail --status`. */
+export function formatBackfillProgress(progress: BackfillProgress): string {
+  const pct = `${progress.percent.toFixed(1)}%`;
+  const eta =
+    progress.etaMs === null ? 'ETA unknown' : progress.etaMs <= 0 ? 'ETA 0s' : `ETA ${formatDuration(progress.etaMs)}`;
+  return `backfill ${pct} (L${progress.currentLedger}/L${progress.endLedger}) ${eta}`;
+}
+
+function formatDuration(ms: number): string {
+  const totalSeconds = Math.round(ms / 1000);
+  if (totalSeconds < 60) return `${totalSeconds}s`;
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  if (minutes < 60) return `${minutes}m${seconds.toString().padStart(2, '0')}s`;
+  const hours = Math.floor(minutes / 60);
+  return `${hours}h${(minutes % 60).toString().padStart(2, '0')}m`;
+}
+
 export interface FollowOptions {
   store: EventStore;
   query: EventQuery;
@@ -123,6 +179,12 @@ export interface FollowOptions {
   signal?: AbortSignal | undefined;
   /** Events fetched per query while catching up. @default 200 */
   batchSize?: number;
+  /** Called with backfill progress as pages are fetched, when the end is known. */
+  onProgress?: ((progress: BackfillProgress) => void) | undefined;
+  /** Ledger the backfill started from, for progress reporting. */
+  startLedger?: number | undefined;
+  /** Ledger the backfill is heading for, for progress reporting. */
+  endLedger?: number | undefined;
 }
 
 /**
@@ -140,6 +202,8 @@ export async function followEvents(options: FollowOptions): Promise<number> {
   const batchSize = options.batchSize ?? 200;
   let lastId = options.fromStart ? '' : ((await store.getLatestEventId()) ?? '');
   let delivered = 0;
+  const startedAt = Date.now();
+  let lastReportedLedger = options.startLedger;
 
   while (!signal?.aborted) {
     const latest = await store.getLatestEventId();
@@ -158,6 +222,24 @@ export async function followEvents(options: FollowOptions): Promise<number> {
           lastId = event.id;
           delivered++;
           if (options.maxEvents !== undefined && delivered >= options.maxEvents) return delivered;
+        }
+        if (options.onProgress && options.startLedger !== undefined && options.endLedger !== undefined) {
+          const lastEvent = page.events[page.events.length - 1];
+          const currentLedger = lastEvent ? lastEvent.ledger : (lastReportedLedger ?? options.startLedger);
+          lastReportedLedger = currentLedger;
+          const { percent, etaMs } = estimateBackfillEta(
+            options.startLedger,
+            currentLedger,
+            options.endLedger,
+            Date.now() - startedAt,
+          );
+          options.onProgress({
+            startLedger: options.startLedger,
+            endLedger: options.endLedger,
+            currentLedger,
+            percent,
+            etaMs,
+          });
         }
         if (!page.nextCursor || signal?.aborted) break;
       }

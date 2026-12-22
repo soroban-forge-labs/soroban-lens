@@ -114,6 +114,16 @@ export interface PollerOptions {
   /** Ledger to start from when no cursor is stored. Defaults to "as far back as retention allows". */
   startLedger?: number;
   /**
+   * Start streams that have no saved cursor at the node's latest ledger,
+   * resolved once at startup (#361), instead of backfilling from retention.
+   * Streams that already have a cursor are unaffected: a warm restart resumes
+   * from its cursor and logs that this option was ignored.
+   *
+   * Mutually exclusive with `startLedger` at the CLI layer; when both reach
+   * the poller, `startLedger` wins (it is the more explicit of the two).
+   */
+  fromNow?: boolean;
+  /**
    * Last ledger to read, inclusive. The stream ends cleanly once the range
    * is exhausted.
    */
@@ -136,6 +146,27 @@ export interface PollerOptions {
   pollIntervalMs?: number;
   /** Maximum idle-poll interval after repeated empty pages. Defaults to 30000. */
   maxPollIntervalMs?: number;
+  /**
+   * Idle-poll interval for individual contracts, keyed by contract id (#347).
+   * A contract not listed here uses `pollIntervalMs`. Each contract is
+   * scheduled on its own, so a quiet contract polled every minute does not
+   * hold back a busy one polled every second.
+   */
+  streamPollIntervalMs?: Record<string, number>;
+  /**
+   * Random spread applied to every idle wait, as a fraction of the interval
+   * (#346): 0.1 means each wait lands anywhere in ±10% of it. Without it,
+   * every stream on the same interval hits the RPC node at the same instant.
+   * Defaults to 0.1; 0 turns it off, for tests that assert exact waits.
+   */
+  pollJitter?: number;
+  /**
+   * Consecutive failed polls after which one stream is marked failed and
+   * stopped, while the others carry on (#352). Counts every failed poll,
+   * including exhausted retries during an RPC outage. Undefined or 0 retries
+   * forever, which is the behaviour before this option existed.
+   */
+  maxConsecutiveFailures?: number;
   /** Milliseconds without RPC tip advancement before reporting a stall. Defaults to 60000. */
   stalledThresholdMs?: number;
   /** Extra topic filters, base64 ScVal segments or "*". */
@@ -145,6 +176,75 @@ export interface PollerOptions {
    * set is split across more than one RPC filter. Defaults to 4.
    */
   chunkConcurrency?: number;
+  /**
+   * Lag (in ledgers) below which a stream is considered caught up to the tip
+   * and therefore "live" (#381). Defaults to 5.
+   */
+  liveLagThreshold?: number;
+  /**
+   * How often to re-check the node's protocol version via `getVersionInfo` /
+   * `getNetwork` (#384). Defaults to 60000 (one minute).
+   */
+  versionCheckIntervalMs?: number;
+  /**
+   * Maximum in-memory size of a batch, measured on the raw XDR size of the
+   * events (base64-decoded topic and value bytes, plus the event's other
+   * fields). The poller flushes the batch when either this limit or the
+   * event-count limit is reached (#370). Defaults to 8 MiB (8 * 1024 * 1024).
+   */
+  maxBatchBytes?: number;
+  /**
+   * How often to emit a periodic per-stream summary line at `info` level
+   * (#380). Each summary reports the number of events indexed since the last
+   * summary, the current ledger, and the lag behind the tip. Defaults to
+   * 60000 ms (one minute); 0 disables the summary.
+   */
+  summaryIntervalMs?: number;
+  /**
+   * Clock used to schedule and timestamp summaries, in milliseconds since the
+   * epoch. Defaults to `Date.now`. Injecting a fake clock makes the periodic
+   * summary testable without waiting on wall time.
+   */
+  now?: () => number;
+  /**
+   * Sink for periodic summary lines. Defaults to writing one `info`-level line
+   * per stream to the console. Receives the summary payload so callers can
+   * route it to their own logger.
+   */
+  onSummary?: (summary: StreamSummary) => void;
+}
+
+/**
+ * Whether a stream is still catching up on historical ledgers or has reached
+ * the network tip (#381).
+ */
+export type StreamMode = 'backfill' | 'live';
+
+/**
+ * Protocol version and network passphrase reported by the RPC node (#384).
+ */
+export interface ProtocolVersionInfo {
+  /** Protocol version reported by `getVersionInfo`, e.g. 23. */
+  protocolVersion: number;
+  /** Network passphrase reported by `getNetwork`. */
+  networkPassphrase: string;
+}
+
+/**
+ * One periodic per-stream summary line (#380).
+ *
+ * Emitted every `summaryIntervalMs` while the poller is running, so operators
+ * get a heartbeat at `info` level instead of silence or noise.
+ */
+export interface StreamSummary {
+  /** Events indexed since the previous summary. */
+  eventsIndexed: number;
+  /** Current ledger the stream has reached. */
+  currentLedger: number;
+  /** How far behind the RPC tip the stream is, in ledgers. */
+  lag: number;
+  /** Milliseconds since the epoch when the summary was produced. */
+  timestampMs: number;
 }
 
 /**

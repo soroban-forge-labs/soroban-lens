@@ -207,10 +207,15 @@ export function EventRow({
                 <section>
                   <h4>
                     <span className="typed-name">{event.typed.name}</span>{' '}
-                    <span className="muted small typed-source">
+                    <span
+                      className="muted small typed-source"
+                      title={event.typed.wasmHash ? t('typedWasmHashTitle', { hash: event.typed.wasmHash }) : undefined}
+                    >
                       {event.typed.source === 'stellar-asset'
                         ? t('typedSourceBuiltIn')
-                        : t('typedSourceOwn')}
+                        : event.typed.wasmHash
+                          ? t('typedSourceWasm', { hash: `${event.typed.wasmHash.slice(0, 12)}…` })
+                          : t('typedSourceOwn')}
                     </span>
                   </h4>
                   <table className="typed-fields">

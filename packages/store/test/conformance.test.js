@@ -9,6 +9,21 @@ import { SqliteEventStore, PooledSqliteEventStore, PostgresEventStore, runEventS
 const fixture = JSON.parse(
   readFileSync(new URL('../../../fixtures/testnet-events.json', import.meta.url), 'utf8'),
 );
+const fixtureSpecs = JSON.parse(
+  readFileSync(new URL('../../../fixtures/testnet-specs.json', import.meta.url), 'utf8'),
+).specs;
+
+/** Typed-field coverage (#398, #399): SAC transfers, by recipient and by amount. */
+function typedOptions(createStore) {
+  return {
+    createStore,
+    specs: fixtureSpecs,
+    contractId: 'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC',
+    eventName: 'transfer',
+    valueField: 'to',
+    numericField: 'amount',
+  };
+}
 
 /**
  * One parameterised run (#38, #22): the same shared suite against every
@@ -24,6 +39,10 @@ runEventStoreSuite({
     const dir = await mkdtemp(join(tmpdir(), 'event-store-suite-'));
     return new SqliteEventStore({ path: join(dir, 'lens.db') });
   },
+  typed: typedOptions(async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'event-store-typed-'));
+    return new SqliteEventStore({ path: join(dir, 'lens.db'), typedFieldIndex: true });
+  }),
 });
 
 // The same suite again, with every read served by a worker thread (#159). It
@@ -40,6 +59,10 @@ runEventStoreSuite({
     const dir = await mkdtemp(join(tmpdir(), 'event-store-pool-suite-'));
     return PooledSqliteEventStore.open({ path: join(dir, 'lens.db'), poolSize: 1 });
   },
+  typed: typedOptions(async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'event-store-pool-typed-'));
+    return PooledSqliteEventStore.open({ path: join(dir, 'lens.db'), poolSize: 1, typedFieldIndex: true });
+  }),
 });
 
 // Postgres is opt-in so the default `npm test` keeps its offline guarantee.
@@ -62,6 +85,11 @@ if (!postgresUrl) {
       schemas.push(schema);
       return PostgresEventStore.connect({ connectionString: postgresUrl, schema, max: 2 });
     },
+    typed: typedOptions(async () => {
+      const schema = `lens_test_${randomUUID().replaceAll('-', '')}`;
+      schemas.push(schema);
+      return PostgresEventStore.connect({ connectionString: postgresUrl, schema, max: 2, typedFieldIndex: true });
+    }),
   });
 
   after(async () => {

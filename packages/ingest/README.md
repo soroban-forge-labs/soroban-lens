@@ -85,6 +85,25 @@ warning, and a stored cursor that has aged out triggers a restart from
 `oldestLedger` — with a log line saying the gap is unrecoverable from that node,
 because it is. Long backfills need an archive source, not an RPC node.
 
+**A cursor that falls out of retention is a recorded gap.** When a saved cursor
+is refused as out of range, the poller logs the missing ledgers (from the saved
+position to the node's oldest ledger), reports them through `onGap`, and
+carries on from the oldest ledger. With an `archive` source it first reads the
+missing ledgers from the archive and reports the gap again as backfilled. Only
+the stream whose cursor aged out restarts; its siblings keep their positions.
+
+**Each contract is scheduled on its own.** A contract with history pending pages
+straight on; an idle one waits its own interval (`pollIntervalMs`, or its entry
+in `streamPollIntervalMs`) before it is asked again. Every idle wait carries up
+to ±10% of random jitter (`pollJitter`, 0 to turn off; `random` to seed it), so
+contracts on the same interval do not reach the node at the same instant.
+
+**A stream can be stopped after repeated failures.** With
+`maxConsecutiveFailures` set, a stream whose polls fail that many times in a row
+is stopped and reported through `onStreamFailed`, while the others carry on; a
+success resets the count. Unset, exhausted retries are retried forever and any
+other error ends the stream, as before.
+
 **A restart checks the window before it fetches.** Every saved cursor carries
 the window the node reported when it was written (`CursorState.retention`). On
 resume the poller compares that with what the node holds now: if the node moved
@@ -117,6 +136,8 @@ larger sets across multiple filters automatically.
 | `--once` | — | off — exit once caught up |
 | `--no-resume` | — | off — ignore stored cursors |
 | `--max-events` | — | unlimited |
+| `--max-rps` | `LENS_RPC_MAX_RPS` | no cap |
+| `--log-level` | `LENS_LOG_LEVEL` | `info` |
 
 `mainnet` has no free public RPC with useful retention. Set `LENS_RPC_URL` to
 your own node or a provider before pointing this at mainnet.
@@ -125,6 +146,24 @@ The base poll interval is used after a page containing events. Consecutive
 empty pages double the idle wait, capped at `--poll-max-interval`. An event
 resets the wait to the base interval. Set the cap equal to the base interval
 to retain the fixed-interval behaviour.
+
+`--max-rps` caps requests per second to the RPC provider across every contract
+stream together, retries included, so adding contracts does not multiply the
+load past a paid plan's quota. Requests over the cap wait for their turn; none
+fail because of it. Time spent waiting shows on /metrics as
+`lens_rpc_rate_limit_wait_seconds_total`.
+
+`--log-level debug` writes one line per `getEvents` page to stderr, for telling a
+slow RPC node from a slow store:
+
+```
+[ingest] debug getEvents stream=CDLZ…CYSC latency_ms=412 events=200 ledgers=4695317..4695388
+```
+
+`stream` is the contract the page was for (`*` when unfiltered), `latency_ms`
+covers the whole call including retries and rate-limit waits, and `ledgers` runs
+from the first to the last event (to the node's tip on an empty page). Nothing
+extra is written at `info`.
 
 ## Tests
 

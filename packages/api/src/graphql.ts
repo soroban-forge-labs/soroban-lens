@@ -1,9 +1,15 @@
 import {
   MAX_QUERY_LIMIT,
   DEFAULT_QUERY_LIMIT,
+  decodeContractCursor,
+  encodeContractCursor,
+  type ContractPage,
   type ContractSummary,
+  type EventPage,
+  type EventQuery,
   type EventStore,
   type JsonValue,
+  type LensEvent,
 } from '@soroban-lens/store';
 import { ApiError } from './errors.js';
 import { assertContractId, parseEventQuery } from './params.js';
@@ -16,7 +22,8 @@ import { assertContractId, parseEventQuery } from './params.js';
  * runtime dependencies without discussion, and the surface here is small — one
  * fixed schema, queries only. What is supported is exactly what the schema
  * below needs: operations, variables, aliases, fragments, inline fragments,
- * @skip/@include and __typename. Mutations, subscriptions and introspection are
+ * @skip/@include and __typename. Subscriptions are served over Server-Sent
+ * Events (#443, see `prepareSubscription`). Mutations and introspection are
  * rejected with a clear message rather than half-implemented.
  *
  * The part that matters most for a public endpoint is the guard against
@@ -37,6 +44,13 @@ export interface GraphQLOptions {
   maxQueryLength?: number;
 }
 
+/** Which setting a limit error names, so an operator knows what to raise. */
+const LIMIT_SETTINGS = {
+  maxDepth: 'LENS_GRAPHQL_MAX_DEPTH',
+  maxComplexity: 'LENS_GRAPHQL_MAX_COMPLEXITY',
+  maxQueryLength: 'LENS_GRAPHQL_MAX_QUERY_LENGTH',
+} as const;
+
 export const DEFAULT_GRAPHQL_MAX_DEPTH = 8;
 export const DEFAULT_GRAPHQL_MAX_COMPLEXITY = 5000;
 export const DEFAULT_GRAPHQL_MAX_QUERY_LENGTH = 10_000;
@@ -54,17 +68,20 @@ export type GraphQLErrorCode =
 /** A failure that stops a request before execution, answered with HTTP 400. */
 export class GraphQLRequestError extends Error {
   readonly code: GraphQLErrorCode;
-  constructor(code: GraphQLErrorCode, message: string) {
+  /** Extra machine-readable detail, e.g. the limit and the measured value (#442). */
+  readonly details: Record<string, number | string>;
+  constructor(code: GraphQLErrorCode, message: string, details: Record<string, number | string> = {}) {
     super(message);
     this.name = 'GraphQLRequestError';
     this.code = code;
+    this.details = details;
   }
 }
 
 interface ResponseError {
   message: string;
   path?: (string | number)[];
-  extensions: { code: GraphQLErrorCode };
+  extensions: { code: GraphQLErrorCode } & Record<string, number | string>;
 }
 
 export interface GraphQLResponse {
@@ -572,7 +589,85 @@ const PAGE_ARGS: Record<string, ArgDef> = {
   limit: { type: 'Int' },
   cursor: { type: 'String' },
   order: { type: 'Order' },
+  // Relay connection arguments (#444). `first`/`after` page forward,
+  // `last`/`before` page backward; they map onto limit/cursor/direction.
+  first: { type: 'Int' },
+  after: { type: 'String' },
+  last: { type: 'Int' },
+  before: { type: 'String' },
 };
+
+/** The filters alone: what a subscription accepts, as it has no pages. */
+const FILTER_ARGS: Record<string, ArgDef> = Object.fromEntries(
+  Object.entries(PAGE_ARGS).filter(
+    ([name]) => !['limit', 'cursor', 'order', 'first', 'after', 'last', 'before'].includes(name),
+  ),
+);
+
+/**
+ * Turn Relay `first`/`after`/`last`/`before` into the store's
+ * limit/cursor/direction, refusing combinations that have no single meaning.
+ */
+function relayToPaging(args: Record<string, unknown>): Record<string, unknown> {
+  const { first, after, last, before, ...rest } = args;
+  const given = (v: unknown): boolean => v !== undefined && v !== null;
+  if (!given(first) && !given(after) && !given(last) && !given(before)) return rest;
+  const bad = (message: string): GraphQLRequestError => new GraphQLRequestError('BAD_USER_INPUT', message);
+  if (given(first) && given(last)) throw bad('Pass "first" or "last", not both.');
+  if (given(after) && given(before)) throw bad('Pass "after" or "before", not both.');
+  if ((given(first) || given(last)) && given(rest['limit'])) throw bad('Pass "first"/"last" or "limit", not both.');
+  if ((given(after) || given(before)) && given(rest['cursor'])) throw bad('Pass "after"/"before" or "cursor", not both.');
+  if (given(first) && given(before)) throw bad('"first" pages forward and cannot be combined with "before"; use "last".');
+  if (given(last) && given(after)) throw bad('"last" pages backward and cannot be combined with "after"; use "first".');
+  const out: Record<string, unknown> = { ...rest };
+  if (given(first)) out['limit'] = first;
+  if (given(last)) out['limit'] = last;
+  if (given(after)) out['cursor'] = after;
+  if (given(before)) out['cursor'] = before;
+  if (given(last) || given(before)) out['direction'] = 'backward';
+  return out;
+}
+
+/** Relay page info for an event page: cursors are event ids, the store's keyset cursor. */
+function eventPageInfo(page: EventPage) {
+  const first = page.events[0];
+  const last = page.events[page.events.length - 1];
+  return {
+    hasNextPage: page.nextCursor !== null,
+    hasPreviousPage: page.prevCursor !== null,
+    startCursor: first ? first.id : null,
+    endCursor: last ? last.id : null,
+  };
+}
+
+/**
+ * A contracts page as a Relay connection. Every edge needs its own cursor, but
+ * the store only hands back one for the end of the page; the edge cursors are
+ * built the same way, from the walk's ledger snapshot and the row's keyset
+ * position, so `after: <any edge's cursor>` continues right after that edge.
+ */
+function contractConnection(page: ContractPage, after: string | undefined) {
+  const snapshot = page.nextCursor
+    ? decodeContractCursor(page.nextCursor).snapshot
+    : after
+      ? decodeContractCursor(after).snapshot
+      : Math.max(0, ...page.contracts.map((c) => c.lastLedger));
+  const edges = page.contracts.map((node) => ({
+    cursor: encodeContractCursor({ snapshot, lastLedger: node.lastLedger, contractId: node.contractId }),
+    node,
+  }));
+  return {
+    edges,
+    nodes: page.contracts,
+    pageInfo: {
+      hasNextPage: page.nextCursor !== null,
+      // Contracts only page forward; there is something before iff we started after a cursor.
+      hasPreviousPage: after !== undefined,
+      startCursor: edges[0]?.cursor ?? null,
+      endCursor: edges[edges.length - 1]?.cursor ?? null,
+    },
+  };
+}
 
 /**
  * Reuse the REST parameter parser for the filters, so GraphQL and REST can
@@ -580,7 +675,7 @@ const PAGE_ARGS: Record<string, ArgDef> = {
  */
 function eventQueryFromArgs(args: Record<string, unknown>, contractId?: string) {
   const params = new URLSearchParams();
-  for (const [key, value] of Object.entries(args)) {
+  for (const [key, value] of Object.entries(relayToPaging(args))) {
     if (value === undefined || value === null) continue;
     if (key === 'topics') {
       for (const topic of value as (string | null)[]) params.append('topic', topic ?? '*');
@@ -617,6 +712,23 @@ const schema: Record<string, ObjectDef> = {
         args: { limit: { type: 'Int' } },
         resolve: (_s, args, { store }) => store.listContracts(boundedLimit(args['limit'])),
       },
+      contractsConnection: {
+        type: { name: 'ContractConnection', nonNull: true },
+        paged: true,
+        args: { first: { type: 'Int' }, after: { type: 'String' } },
+        resolve: async (_s, args, { store }) => {
+          const after = typeof args['after'] === 'string' ? args['after'] : undefined;
+          if (after !== undefined) {
+            try {
+              decodeContractCursor(after);
+            } catch {
+              throw new GraphQLRequestError('BAD_USER_INPUT', '"after" is not a valid contracts cursor.');
+            }
+          }
+          const page = await store.listContractsPage(boundedLimit(args['first']) ?? DEFAULT_QUERY_LIMIT, after);
+          return contractConnection(page, after);
+        },
+      },
       contract: {
         type: { name: 'Contract' },
         args: { id: { type: 'String', required: true } },
@@ -632,11 +744,71 @@ const schema: Record<string, ObjectDef> = {
       },
     },
   },
+  // EventPage is both the original page shape (`events`, `nextCursor`,
+  // `total`) and a Relay connection (`edges`, `pageInfo`, `totalCount`) (#444),
+  // so existing queries keep working.
   EventPage: {
     fields: {
       events: { type: { name: 'Event', list: true, nonNull: true, itemNonNull: true }, size: 'parent' },
       nextCursor: { type: { name: 'String' } },
+      prevCursor: { type: { name: 'String' } },
       total: { type: { name: 'Int', nonNull: true } },
+      edges: {
+        type: { name: 'EventEdge', list: true, nonNull: true, itemNonNull: true },
+        size: 'parent',
+        resolve: (source) => (source as EventPage).events.map((node) => ({ cursor: node.id, node })),
+      },
+      nodes: {
+        type: { name: 'Event', list: true, nonNull: true, itemNonNull: true },
+        size: 'parent',
+        resolve: (source) => (source as EventPage).events,
+      },
+      pageInfo: {
+        type: { name: 'PageInfo', nonNull: true },
+        resolve: (source) => eventPageInfo(source as EventPage),
+      },
+      totalCount: {
+        type: { name: 'Int', nonNull: true },
+        resolve: (source) => (source as EventPage).total,
+      },
+    },
+  },
+  EventEdge: {
+    fields: {
+      cursor: { type: { name: 'String', nonNull: true } },
+      node: { type: { name: 'Event', nonNull: true } },
+    },
+  },
+  ContractConnection: {
+    fields: {
+      edges: { type: { name: 'ContractEdge', list: true, nonNull: true, itemNonNull: true }, size: 'parent' },
+      nodes: { type: { name: 'Contract', list: true, nonNull: true, itemNonNull: true }, size: 'parent' },
+      pageInfo: { type: { name: 'PageInfo', nonNull: true } },
+    },
+  },
+  ContractEdge: {
+    fields: {
+      cursor: { type: { name: 'String', nonNull: true } },
+      node: { type: { name: 'Contract', nonNull: true } },
+    },
+  },
+  PageInfo: {
+    fields: {
+      hasNextPage: { type: { name: 'Boolean', nonNull: true } },
+      hasPreviousPage: { type: { name: 'Boolean', nonNull: true } },
+      startCursor: { type: { name: 'String' } },
+      endCursor: { type: { name: 'String' } },
+    },
+  },
+  // Live updates (#443). One field: each newly indexed event that matches the
+  // filters is pushed as one `next` message. Served only over SSE.
+  Subscription: {
+    fields: {
+      events: {
+        type: { name: 'Event', nonNull: true },
+        args: { contractId: { type: 'String' }, ...FILTER_ARGS },
+        resolve: (source) => source,
+      },
     },
   },
   Event: {
@@ -886,6 +1058,7 @@ function analyse(
   operation: OperationNode,
   vars: Variables,
   limits: Limits,
+  rootType: 'Query' | 'Subscription' = 'Query',
 ): number {
   const walk = (
     typeName: string,
@@ -896,7 +1069,9 @@ function analyse(
     if (depth > limits.maxDepth) {
       throw new GraphQLRequestError(
         'QUERY_TOO_DEEP',
-        `Query depth exceeds the maximum of ${limits.maxDepth}.`,
+        `Query depth is at least ${depth}, above the maximum of ${limits.maxDepth} ` +
+          `(${LIMIT_SETTINGS.maxDepth}). Nest fewer selections.`,
+        { maxDepth: limits.maxDepth, depth, setting: LIMIT_SETTINGS.maxDepth },
       );
     }
     const objectDef = schema[typeName];
@@ -924,7 +1099,8 @@ function analyse(
         throw invalid(`Field "${typeName}.${node.name}" must have a selection of subfields.`);
       }
 
-      const ownLimit = typeof args['limit'] === 'number' ? Math.min(args['limit'], MAX_QUERY_LIMIT) : DEFAULT_QUERY_LIMIT;
+      const sizeArg = [args['first'], args['last'], args['limit']].find((v) => typeof v === 'number');
+      const ownLimit = typeof sizeArg === 'number' ? Math.min(Math.max(sizeArg, 1), MAX_QUERY_LIMIT) : DEFAULT_QUERY_LIMIT;
       const childPageSize = def.paged ? ownLimit : pageSize;
       const children = isLeaf ? 0 : walk(def.type.name, collected.selections, depth + 1, childPageSize);
 
@@ -937,17 +1113,19 @@ function analyse(
       total += 1 + multiplier * children;
 
       if (total > limits.maxComplexity) {
+        // Analysis stops here, so the real cost may be higher still: say "at least".
         throw new GraphQLRequestError(
           'QUERY_TOO_COMPLEX',
-          `Query complexity exceeds the maximum of ${limits.maxComplexity}. ` +
-            'Request fewer fields, or lower the "limit" of nested lists.',
+          `Query cost is at least ${total}, above the maximum of ${limits.maxComplexity} ` +
+            `(${LIMIT_SETTINGS.maxComplexity}). Request fewer fields, or lower the "limit"/"first" of nested lists.`,
+          { maxComplexity: limits.maxComplexity, cost: total, setting: LIMIT_SETTINGS.maxComplexity },
         );
       }
     }
     return total;
   };
 
-  return walk('Query', operation.selections, 1, DEFAULT_QUERY_LIMIT);
+  return walk(rootType, operation.selections, 1, DEFAULT_QUERY_LIMIT);
 }
 
 // ── Execution ────────────────────────────────────────────────────────────────
@@ -1030,7 +1208,7 @@ function toResponseError(error: unknown, path: (string | number)[]): ResponseErr
     return { message: error.message, path, extensions: { code: 'BAD_USER_INPUT' } };
   }
   if (error instanceof GraphQLRequestError) {
-    return { message: error.message, path, extensions: { code: error.code } };
+    return { message: error.message, path, extensions: { ...error.details, code: error.code } };
   }
   if (error instanceof FieldError) {
     return { message: error.message, path: error.path, extensions: { code: 'INTERNAL_ERROR' } };
@@ -1066,76 +1244,159 @@ function coerceVariables(operation: OperationNode, provided: unknown): Variables
   return vars;
 }
 
-export async function executeGraphQL(
-  request: GraphQLRequest,
-  store: EventStore,
-  options: GraphQLOptions = {},
-): Promise<GraphQLResult> {
+interface Prepared {
+  doc: DocumentNode;
+  operation: OperationNode;
+  vars: Variables;
+  limits: Limits;
+}
+
+/** Parse, pick the operation and coerce variables: everything before analysis. */
+function prepare(request: GraphQLRequest, options: GraphQLOptions): Prepared {
   const limits: Limits = {
     maxDepth: options.maxDepth ?? DEFAULT_GRAPHQL_MAX_DEPTH,
     maxComplexity: options.maxComplexity ?? DEFAULT_GRAPHQL_MAX_COMPLEXITY,
   };
   const maxLength = options.maxQueryLength ?? DEFAULT_GRAPHQL_MAX_QUERY_LENGTH;
 
+  if (typeof request.query !== 'string' || request.query.trim() === '') {
+    throw new GraphQLRequestError('GRAPHQL_PARSE_FAILED', 'A "query" string is required.');
+  }
+  if (request.query.length > maxLength) {
+    throw new GraphQLRequestError(
+      'QUERY_TOO_LARGE',
+      `The query is ${request.query.length} characters, above the maximum of ${maxLength} (${LIMIT_SETTINGS.maxQueryLength}).`,
+      { maxQueryLength: maxLength, length: request.query.length, setting: LIMIT_SETTINGS.maxQueryLength },
+    );
+  }
+
+  const doc = parseDocument(request.query);
+
+  let operation: OperationNode | undefined;
+  if (request.operationName) {
+    operation = doc.operations.find((op) => op.name === request.operationName);
+    if (!operation) throw invalid(`Unknown operation "${request.operationName}".`);
+  } else if (doc.operations.length === 1) {
+    operation = doc.operations[0];
+  } else {
+    throw invalid('The document has several operations; pass "operationName".');
+  }
+  if (!operation) throw invalid('No operation to execute.');
+  if (operation.operation === 'mutation') {
+    throw invalid('This endpoint is read-only: mutations are not supported.');
+  }
+  return { doc, operation, vars: coerceVariables(operation, request.variables), limits };
+}
+
+function resolverContext(store: EventStore): ResolverContext {
+  let contractMap: Promise<Map<string, ContractSummary>> | undefined;
+  return {
+    store,
+    contracts: () => {
+      contractMap ??= store
+        .listContracts(MAX_QUERY_LIMIT)
+        .then((list) => new Map(list.map((c) => [c.contractId, c])));
+      return contractMap;
+    },
+  };
+}
+
+/** Run a selection against a root value, folding a top-level failure into `errors`. */
+async function run(prepared: Prepared, store: EventStore, rootType: string, root: unknown): Promise<GraphQLResponse> {
+  const state: ExecState = { doc: prepared.doc, vars: prepared.vars, ctx: resolverContext(store), errors: [] };
   try {
-    if (typeof request.query !== 'string' || request.query.trim() === '') {
-      throw new GraphQLRequestError('GRAPHQL_PARSE_FAILED', 'A "query" string is required.');
-    }
-    if (request.query.length > maxLength) {
-      throw new GraphQLRequestError('QUERY_TOO_LARGE', `The query is longer than ${maxLength} characters.`);
-    }
-
-    const doc = parseDocument(request.query);
-
-    let operation: OperationNode | undefined;
-    if (request.operationName) {
-      operation = doc.operations.find((op) => op.name === request.operationName);
-      if (!operation) throw invalid(`Unknown operation "${request.operationName}".`);
-    } else if (doc.operations.length === 1) {
-      operation = doc.operations[0];
-    } else {
-      throw invalid('The document has several operations; pass "operationName".');
-    }
-    if (!operation) throw invalid('No operation to execute.');
-    if (operation.operation !== 'query') {
-      throw invalid(`This endpoint is read-only: ${operation.operation}s are not supported.`);
-    }
-
-    const vars = coerceVariables(operation, request.variables);
-    // Everything that can be rejected is rejected here, before the store is touched.
-    analyse(doc, operation, vars, limits);
-
-    let contractMap: Promise<Map<string, ContractSummary>> | undefined;
-    const ctx: ResolverContext = {
-      store,
-      contracts: () => {
-        contractMap ??= store
-          .listContracts(MAX_QUERY_LIMIT)
-          .then((list) => new Map(list.map((c) => [c.contractId, c])));
-        return contractMap;
-      },
-    };
-
-    const state: ExecState = { doc, vars, ctx, errors: [] };
-    try {
-      const data = await executeSelection(state, 'Query', operation.selections, {}, []);
-      return {
-        status: 200,
-        body: { data, ...(state.errors.length > 0 ? { errors: state.errors } : {}) },
-      };
-    } catch (error) {
-      return {
-        status: 200,
-        body: { data: null, errors: [...state.errors, toResponseError(error, [])] },
-      };
-    }
+    const data = await executeSelection(state, rootType, prepared.operation.selections, root, []);
+    return { data, ...(state.errors.length > 0 ? { errors: state.errors } : {}) };
   } catch (error) {
-    if (error instanceof GraphQLRequestError) {
-      return {
-        status: 400,
-        body: { errors: [{ message: error.message, extensions: { code: error.code } }] },
-      };
+    return { data: null, errors: [...state.errors, toResponseError(error, [])] };
+  }
+}
+
+export async function executeGraphQL(
+  request: GraphQLRequest,
+  store: EventStore,
+  options: GraphQLOptions = {},
+): Promise<GraphQLResult> {
+  try {
+    const prepared = prepare(request, options);
+    if (prepared.operation.operation === 'subscription') {
+      throw invalid(
+        'Subscriptions are delivered over Server-Sent Events: send the request with "Accept: text/event-stream".',
+      );
     }
+    // Everything that can be rejected is rejected here, before the store is touched.
+    analyse(prepared.doc, prepared.operation, prepared.vars, prepared.limits);
+    return { status: 200, body: await run(prepared, store, 'Query', {}) };
+  } catch (error) {
+    if (error instanceof GraphQLRequestError) return requestErrorResult(error);
     throw error;
   }
+}
+
+// ── Subscriptions (#443) ─────────────────────────────────────────────────────
+
+/** A validated subscription, ready to be attached to the live event stream. */
+export interface PreparedSubscription {
+  /** The store filter the stream should follow. */
+  query: EventQuery;
+  /** The `next` payload for one event: the subscription's selection, executed against it. */
+  render(event: LensEvent): Promise<GraphQLResponse>;
+}
+
+export type SubscriptionPreparation =
+  | { kind: 'subscription'; subscription: PreparedSubscription }
+  /** The document is a query: run it with `executeGraphQL` and send one result. */
+  | { kind: 'query' }
+  /** Rejected before streaming; send as an ordinary HTTP response. */
+  | { kind: 'error'; result: GraphQLResult };
+
+/**
+ * Validate a subscription request and turn it into a store filter plus a
+ * renderer. Depth and cost limits apply exactly as for queries, and nothing is
+ * streamed until the whole document has passed.
+ *
+ * The only subscription field is `events`, fed by the same live broadcast as
+ * `GET /events/stream`: no extra polling per subscriber.
+ */
+export function prepareSubscription(
+  request: GraphQLRequest,
+  store: EventStore,
+  options: GraphQLOptions = {},
+): SubscriptionPreparation {
+  try {
+    const prepared = prepare(request, options);
+    if (prepared.operation.operation !== 'subscription') return { kind: 'query' };
+    analyse(prepared.doc, prepared.operation, prepared.vars, prepared.limits, 'Subscription');
+
+    const roots = [...collectFields(prepared.doc, 'Subscription', prepared.operation.selections, prepared.vars).values()];
+    if (roots.length !== 1 || roots[0]?.node.name === '__typename') {
+      throw invalid('A subscription must select exactly one root field.');
+    }
+    const root = roots[0] as CollectedField;
+    const def = (schema['Subscription'] as ObjectDef).fields[root.node.name] as FieldDef;
+    const { contractId, ...filters } = resolveArgs('Subscription', root.node.name, def, root.node, prepared.vars);
+    let query: EventQuery;
+    try {
+      const id = typeof contractId === 'string' ? assertContractId(contractId) : undefined;
+      query = eventQueryFromArgs(filters, id);
+    } catch (error) {
+      if (error instanceof ApiError) throw new GraphQLRequestError('BAD_USER_INPUT', error.message);
+      throw error;
+    }
+
+    return {
+      kind: 'subscription',
+      subscription: { query, render: (event) => run(prepared, store, 'Subscription', event) },
+    };
+  } catch (error) {
+    if (error instanceof GraphQLRequestError) return { kind: 'error', result: requestErrorResult(error) };
+    throw error;
+  }
+}
+
+function requestErrorResult(error: GraphQLRequestError): GraphQLResult {
+  return {
+    status: 400,
+    body: { errors: [{ message: error.message, extensions: { ...error.details, code: error.code } }] },
+  };
 }
