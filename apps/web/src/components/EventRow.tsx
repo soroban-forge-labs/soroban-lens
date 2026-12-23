@@ -3,6 +3,7 @@ import { absoluteTime, formatSacAmount, prettyJson, relativeTime, summarise, sum
 import { useLocale } from '../i18n/index.js';
 import { CopyButton } from './CopyButton.js';
 import { ExplorerLink } from './ExplorerLink.js';
+import type { PinnableColumn } from '../pinnedColumns.js';
 
 /** A StrKey that names an account or a contract, as opposed to any other string. */
 const ADDRESS_ID = /^[GC][A-Z2-7]{55}$/;
@@ -32,14 +33,28 @@ interface Props {
   onTxHashClick?: (txHash: string) => void;
   /** Human-readable label for this event's contract, when available (Module 3). Full id shown on hover. */
   contractLabel?: string | undefined;
+  /** Sticky-left offset per pinned column (#467); absent columns are not pinned. */
+  pinnedOffsets?: Partial<Record<PinnableColumn, number>>;
+  /** Rightmost pinned column, which carries the edge shadow. */
+  lastPinnedColumn?: PinnableColumn | undefined;
 }
 
 /** One table row, expanding in place to show the full decoded payload. */
 export function EventRow({
   event, network, expanded, onToggleExpanded, showContract, onTopicClick, selected, onToggleSelect, absolute,
-  onNavigate, rowIndex, onAddressClick, onTxHashClick, contractLabel,
+  onNavigate, rowIndex, onAddressClick, onTxHashClick, contractLabel, pinnedOffsets = {}, lastPinnedColumn,
 }: Props): React.JSX.Element {
   const { t } = useLocale();
+  const anyPinned = Object.keys(pinnedOffsets).length > 0;
+  // Pinned cells stick at the offset the table computed; DOM order is
+  // unchanged, so windowing and keyboard navigation see the same row (#467).
+  const pinnedCell = (column: PinnableColumn): { className: string; style?: { left: number } } => {
+    const left = pinnedOffsets[column];
+    return {
+      className: `col-${column}${left !== undefined ? ' is-pinned' : ''}${column === lastPinnedColumn ? ' is-pinned-last' : ''}`,
+      ...(left !== undefined ? { style: { left } } : {}),
+    };
+  };
   const firstTopic = event.topics[0];
   const topicLabel = firstTopic ? summarise(firstTopic) : '—';
   const onKeyDown = (keyEvent: React.KeyboardEvent<HTMLTableRowElement>): void => {
@@ -67,7 +82,7 @@ export function EventRow({
         data-event-id={event.id}
         {...(rowIndex !== undefined ? { 'aria-rowindex': rowIndex } : {})}
       >
-        <td className="col-select" onClick={(e) => e.stopPropagation()}>
+        <td className={`col-select${anyPinned ? ' is-pinned' : ''}`} {...(anyPinned ? { style: { left: 0 } } : {})} onClick={(e) => e.stopPropagation()}>
           <input
             type="checkbox"
             checked={selected}
@@ -76,7 +91,7 @@ export function EventRow({
             title="Select to compare"
           />
         </td>
-        <td className="col-toggle">
+        <td className={`col-toggle${anyPinned ? ' is-pinned' : ''}`} {...(anyPinned ? { style: { left: 30 } } : {})}>
           <button
             type="button"
             aria-label={expanded ? 'Collapse event details' : 'Expand event details'}
@@ -86,7 +101,7 @@ export function EventRow({
             {expanded ? '▾' : '▸'}
           </button>
         </td>
-        <td className="col-ledger">
+        <td {...pinnedCell('ledger')}>
           <span className="mono">{event.ledger}</span>
           <span className="muted small">
             {absolute ? (
@@ -102,12 +117,12 @@ export function EventRow({
           <div className="row-event-copy"><span className="muted small">Event ID</span> <CopyButton value={event.id} label="event ID" /></div>
         </td>
         {showContract && (
-          <td className="col-contract" title={event.contractId}>
+          <td {...pinnedCell('contract')} title={event.contractId}>
             <span className="mono">{contractLabel ?? truncate(event.contractId)}</span>
             <CopyButton value={event.contractId} label="contract ID" />
           </td>
         )}
-        <td className="col-topic">
+        <td {...pinnedCell('topic')}>
           <button
             type="button"
             className="topic-chip"
@@ -125,7 +140,7 @@ export function EventRow({
             </span>
           )}
         </td>
-        <td className="col-value">
+        <td {...pinnedCell('value')}>
           {event.typed ? (
             <>
               <span className="type-tag type-tag-typed" title={t('typedSourceOwn')}>
@@ -140,7 +155,7 @@ export function EventRow({
             </>
           )}
         </td>
-        <td className="col-tx" title={event.txHash}>
+        <td {...pinnedCell('tx')} title={event.txHash}>
           {onTxHashClick ? (
             <button
               type="button"
