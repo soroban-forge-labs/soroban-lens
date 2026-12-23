@@ -186,6 +186,13 @@ pure and covered by `test/explorer.test.js`.
 jsdom has no layout, so anything that depends on real heights is tested through
 the pure arithmetic in `src/virtual.ts` rather than through the DOM.
 
+The Playwright browser suite in `test/e2e/` runs against the production build
+and a fresh database seeded from `fixtures/testnet-events.json`. Build the
+workspaces first, install Chromium with `npx playwright install chromium`, then
+run `npm run test:e2e -w @soroban-lens/web`. It covers contract/topic filtering,
+row expansion, pagination, and empty/error states; failed runs retain traces
+and screenshots in `test-results/`.
+
 ## Large result sets (#64)
 
 Above 200 loaded rows the table renders only the rows near the viewport, between
