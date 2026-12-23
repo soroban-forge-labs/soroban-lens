@@ -63,6 +63,7 @@ export async function startApi({ root, dbPath, postgres, startTimeoutMs = 30_000
 
   return {
     baseUrl,
+    output: () => (exited ? `${output}\n[API exited: ${JSON.stringify(exited)}]` : output),
     async stop() {
       if (exited) return;
       child.kill('SIGTERM');

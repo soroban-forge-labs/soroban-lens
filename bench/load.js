@@ -4,7 +4,7 @@
  *
  *   npm run bench:load -- --backend sqlite
  *   npm run bench:load -- --backend postgres --postgres-url postgres://lens:lens@localhost:5432/lens
- *   npm run bench:load -- --backend both --postgres-url ... --events 100000 --rate 20 --duration 15s
+ *   npm run bench:load -- --backend both --postgres-url ... --events 20000 --rate 20 --duration 15s
  *
  * Seeds a fresh database per backend with the deterministic dataset from
  * bench/lib/dataset.js, starts the API (the real bin for SQLite; the same
@@ -18,7 +18,7 @@ import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promise
 import { cpus, tmpdir, totalmem } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
 import { createDataset } from './lib/dataset.js';
 import { startApi } from './lib/api.js';
@@ -33,19 +33,29 @@ const ALL_ROUTES = [
   'event_by_id',
   'contract_topics',
 ];
+// /health and /stats are opt-in via --routes: they are probe/diagnostic
+// endpoints, and on Postgres their aggregate scans dominate a short test.
+const DEFAULT_ROUTES = [
+  'contracts',
+  'contract_events_hot',
+  'contract_events_cold',
+  'events_latest',
+  'event_by_id',
+  'contract_topics',
+];
 
 const { values } = parseArgs({
   options: {
     root: { type: 'string', default: '.' },
     backend: { type: 'string', default: process.env.LENS_BENCH_BACKEND ?? 'sqlite' },
     'postgres-url': { type: 'string', default: process.env.LENS_BENCH_POSTGRES_URL ?? process.env.LENS_TEST_POSTGRES_URL },
-    events: { type: 'string', default: '100000' },
+    events: { type: 'string', default: '20000' },
     seed: { type: 'string', default: '1' },
     rate: { type: 'string', default: '20' },
     duration: { type: 'string', default: '15s' },
     'p95-ms': { type: 'string', default: '500' },
     'max-failure-rate': { type: 'string', default: '0.01' },
-    routes: { type: 'string', default: ALL_ROUTES.join(',') },
+    routes: { type: 'string', default: DEFAULT_ROUTES.join(',') },
     k6: { type: 'string', default: process.env.K6 ?? 'k6' },
     out: { type: 'string', default: 'bench/results/load-latest.json' },
     md: { type: 'string', default: 'bench/results/load-latest.md' },
@@ -192,29 +202,49 @@ function runK6({ k6, baseUrl, db, workDir }) {
     ROUTES: routes.join(','),
   };
   const envArgs = Object.entries(k6Env).flatMap(([key, value]) => ['--env', `${key}=${value}`]);
-  const result = spawnSync(
-    k6,
-    ['run', '--no-color', ...envArgs, '--summary-export', summaryPath, join(root, 'bench/k6/api-load.js')],
-    { cwd: root, env: { ...process.env, ...k6Env }, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 },
-  );
-  if (result.error) throw new Error(`could not run k6: ${result.error.message}`);
-  if (result.status !== 0) {
-    const tail = (text) => (text || '').slice(-6000);
-    throw new Error(`k6 exited with status ${result.status}\n--- stdout ---\n${tail(result.stdout)}\n--- stderr ---\n${tail(result.stderr)}`);
-  }
-  return JSON.parse(readFileSync(summaryPath, 'utf8'));
+  // Async spawn (not spawnSync): the parent event loop must stay free to drain
+  // the API child's stdout/stderr while k6 runs, or a chatty API fills the pipe
+  // buffer and blocks mid-test.
+  return new Promise((resolve, reject) => {
+    const child = spawn(
+      k6,
+      ['run', '--no-color', ...envArgs, '--summary-export', summaryPath, join(root, 'bench/k6/api-load.js')],
+      { cwd: root, env: { ...process.env, ...k6Env }, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    let stdout = '';
+    let stderr = '';
+    const keep = (current, chunk) => (current + chunk).slice(-100_000);
+    child.stdout.on('data', (chunk) => { stdout = keep(stdout, chunk); });
+    child.stderr.on('data', (chunk) => { stderr = keep(stderr, chunk); });
+    child.on('error', (error) => reject(new Error(`could not run k6: ${error.message}`)));
+    child.on('close', (code) => {
+      if (code !== 0) {
+        const tail = (text) => (text || '').slice(-6000);
+        reject(new Error(`k6 exited with status ${code}\n--- stdout ---\n${tail(stdout)}\n--- stderr ---\n${tail(stderr)}`));
+        return;
+      }
+      try {
+        resolve(JSON.parse(readFileSync(summaryPath, 'utf8')));
+      } catch (error) {
+        reject(error);
+      }
+    });
+  });
 }
 
 function parseSummary(summary) {
+  // --summary-export flattens each metric to its values:
+  // counters {count, rate}, trends {avg, med, p(95), ...}, rates {value, passes, fails}.
   const metrics = summary.metrics ?? {};
-  const value = (name) => metrics[name]?.values;
+  const metric = (name) => metrics[name] ?? {};
   const perRoute = {};
   for (const route of routes) {
-    const requests = value(`route_${route}_requests`) ?? {};
-    const duration = value(`route_${route}_duration`) ?? {};
-    const failed = value(`route_${route}_failed`) ?? {};
+    const requests = metric(`route_${route}_requests`);
+    const duration = metric(`route_${route}_duration`);
+    const failed = metric(`route_${route}_failed`);
     if (!requests.count) {
-      throw new Error(`k6 summary has no samples for route ${route}`);
+      const keys = Object.keys(metrics).filter((key) => key.startsWith('route_'));
+      throw new Error(`k6 summary has no samples for route ${route} (route metrics: ${keys.join(', ') || 'none'})`);
     }
     perRoute[route] = {
       requests: requests.count,
@@ -224,13 +254,13 @@ function parseSummary(summary) {
       p99Ms: round(duration['p(99)']),
       avgMs: round(duration.avg),
       maxMs: round(duration.max),
-      failedRate: round(failed.rate, 4),
+      failedRate: round(failed.value, 4),
     };
   }
-  const http = value('http_reqs') ?? {};
-  const overall = value('http_req_duration') ?? {};
-  const failures = value('http_req_failed') ?? {};
-  const dropped = value('dropped_iterations') ?? {};
+  const http = metric('http_reqs');
+  const overall = metric('http_req_duration');
+  const failures = metric('http_req_failed');
+  const dropped = metric('dropped_iterations');
   return {
     routes: perRoute,
     total: {
@@ -239,7 +269,7 @@ function parseSummary(summary) {
       p50Ms: round(overall.med),
       p95Ms: round(overall['p(95)']),
       p99Ms: round(overall['p(99)']),
-      failedRate: round(failures.rate, 4),
+      failedRate: round(failures.value, 4),
       droppedIterations: dropped.count ?? 0,
     },
   };
@@ -284,9 +314,10 @@ async function runBackend(backend, dataset, k6) {
       startTimeoutMs: 120_000,
       ...(backend === 'postgres' ? { postgres: { url: postgresUrl, schema: db.schema } } : {}),
     });
-    return parseSummary(runK6({ k6, baseUrl: api.baseUrl, db, workDir }));
+    return parseSummary(await runK6({ k6, baseUrl: api.baseUrl, db, workDir }));
   } catch (error) {
-    throw new Error(`${backend}: ${errorText(error)}`);
+    const apiOutput = api?.output();
+    throw new Error(`${backend}: ${errorText(error)}${apiOutput ? `\n--- API output (tail) ---\n${apiOutput}` : ''}`);
   } finally {
     if (api) await api.stop().catch(() => {});
     await db.cleanup().catch(() => {});

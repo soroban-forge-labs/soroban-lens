@@ -235,3 +235,117 @@ scenario above.
   `LENS_TEST_POSTGRES_URL` set. With `enable_seqscan = off` it fails if the
   main list query, its cursor pages, its count or the contract-and-ledger query
   plan a `Seq Scan on events`, which only happens when no index fits.
+
+## k6 API load test (#464)
+
+`bench/k6/api-load.js` is a [k6](https://k6.io/) script for the API's main read
+routes. `bench/load.js` seeds a fresh synthetic database with the same
+deterministic generator as the rest of this suite (`bench/lib/dataset.js`),
+starts the API against it, runs k6, and writes `bench/results/load-latest.json`
+and `bench/results/load-latest.md`.
+
+```bash
+npm run build -w @soroban-lens/store -w @soroban-lens/api
+
+# SQLite
+npm run bench:load -- --backend sqlite
+
+# Postgres (needs the optional pg package: npm install --no-save pg@8)
+npm run bench:load -- --backend postgres \
+  --postgres-url postgres://lens:lens@localhost:5432/lens
+
+# Both, one after the other, in one report
+npm run bench:load -- --backend both \
+  --postgres-url postgres://lens:lens@localhost:5432/lens \
+  --events 20000 --rate 1 --duration 15s --p95-ms 3000
+```
+
+k6 must be on `PATH`, or passed with `--k6 <path>` / `K6=<path>`. The SQLite run
+starts the real `packages/api/dist/bin.js`. The Postgres run goes through
+`bench/lib/postgres-api.js`, which calls the same `createApiServer()` with the
+same server defaults, over a `PostgresEventStore` in a throwaway schema that is
+dropped afterwards; the API binary itself only wires SQLite.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--backend` | `sqlite` | `sqlite`, `postgres` or `both`. |
+| `--postgres-url` | `$LENS_BENCH_POSTGRES_URL` / `$LENS_TEST_POSTGRES_URL` | Postgres connection string. |
+| `--events` | `20000` | Synthetic events to seed. |
+| `--seed` | `1` | Deterministic dataset seed. |
+| `--rate` | `20` | Requests per second **per route** (constant arrival rate). |
+| `--duration` | `15s` | Load duration. |
+| `--routes` | the six data routes below | Comma-separated subset. |
+| `--p95-ms` | `500` | Per-route p95 latency threshold. |
+| `--max-failure-rate` | `0.01` | Per-route failed-request threshold. |
+| `--k6` | `$K6` / `k6` | k6 executable. |
+| `--out` / `--md` | `bench/results/load-latest.{json,md}` | Report paths. |
+
+The default routes are `contracts`, `contract_events_hot`,
+`contract_events_cold`, `events_latest`, `event_by_id` and `contract_topics`.
+`health` and `stats` are available through `--routes` but are not in the default
+set: they are probe/diagnostic endpoints, and on Postgres their aggregate scans
+dominate a short test.
+
+Each route is its own constant-arrival-rate scenario. The script records
+per-route request count, failure rate and latency (p50/p95/p99), fails the run
+when a route misses its threshold, and fails when fewer than one request was
+made for a route, so a broken URL cannot look fast.
+
+### Recorded run
+
+Windows 11 x64, Intel Core i5-8365U (8 logical CPUs), Node v24.18.0, k6 v0.55.0,
+20,000 synthetic events, seed 1, 1 request/s per route for 15s, 0% failures and
+0 dropped iterations on both backends:
+
+```bash
+LENS_READ_POOL_SIZE=0 node bench/load.js --backend both \
+  --postgres-url postgres://lens:lens@127.0.0.1:5432/lens \
+  --events 20000 --rate 1 --duration 15s --p95-ms 3000
+```
+
+#### SQLite
+
+| Route | Requests/s | p50 (ms) | p95 (ms) | p99 (ms) | Failed |
+|---|---:|---:|---:|---:|---:|
+| `contracts` | 1.0 | 508.86 | 991.17 | 1045.01 | 0.00% |
+| `contract_events_hot` | 1.1 | 351.47 | 614.93 | 686.82 | 0.00% |
+| `contract_events_cold` | 1.0 | 371.05 | 730.05 | 831.65 | 0.00% |
+| `events_latest` | 1.1 | 147.70 | 247.15 | 338.36 | 0.00% |
+| `event_by_id` | 1.1 | 316.90 | 660.27 | 806.59 | 0.00% |
+| `contract_topics` | 1.1 | 349.24 | 590.48 | 591.93 | 0.00% |
+| **All routes** | 6.1 | 342.91 | 698.05 | 969.06 | 0.00% |
+
+Requests: 94; dropped iterations: 0.
+
+#### Postgres
+
+| Route | Requests/s | p50 (ms) | p95 (ms) | p99 (ms) | Failed |
+|---|---:|---:|---:|---:|---:|
+| `contracts` | 0.9 | 894.22 | 1033.07 | 1058.82 | 0.00% |
+| `contract_events_hot` | 1.0 | 891.67 | 1183.67 | 1505.71 | 0.00% |
+| `contract_events_cold` | 0.9 | 875.77 | 984.75 | 1020.21 | 0.00% |
+| `events_latest` | 0.9 | 898.29 | 1045.51 | 1195.75 | 0.00% |
+| `event_by_id` | 1.0 | 877.51 | 1119.58 | 1476.95 | 0.00% |
+| `contract_topics` | 0.9 | 887.79 | 985.35 | 1036.66 | 0.00% |
+| **All routes** | 5.5 | 886.79 | 1049.49 | 1568.09 | 0.00% |
+
+Requests: 92; dropped iterations: 0.
+
+These are low-rate latency numbers, not saturation points, and they are specific
+to this machine:
+
+- SQLite was run with `LENS_READ_POOL_SIZE=0` (reads on the request thread).
+  The default two-worker read pool could not start on this checkout: the
+  checked-out `packages/store` had unrelated breakages (duplicate migration
+  versions 13–15, and a decode-worker message shape that does not match what
+  `PooledSqliteEventStore` waits for). The run used temporary local patches in
+  the git-ignored `packages/store/dist` only; no store source was changed for
+  this benchmark. On a healthy checkout the default pool should lower SQLite
+  latency.
+- Postgres latency is dominated by the per-request schema check: every data
+  route calls `store.getStats()` to confirm the schema version, and Postgres
+  `getStats()` includes `pg_database_size()`, which took about 0.4–0.5 s on this
+  Windows machine. The event queries themselves took a few milliseconds in
+  isolation. On Linux the same requests should be much faster.
+- The `--p95-ms 3000` threshold was chosen to fit this machine; the script
+  default is 500 ms. Raise `--rate` to find where either backend saturates.

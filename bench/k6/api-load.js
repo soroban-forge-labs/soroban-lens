@@ -28,9 +28,21 @@ const ALL_ROUTES = [
   'contract_topics',
 ];
 
+// /health and /stats are excluded by default on Postgres: /stats scans per
+// contract and /health calls it twice, which dominates a short load test.
+// Add them explicitly with ROUTES=... when that is what you want to measure.
+const DEFAULT_ROUTES = [
+  'contracts',
+  'contract_events_hot',
+  'contract_events_cold',
+  'events_latest',
+  'event_by_id',
+  'contract_topics',
+];
+
 const env = __ENV;
 const baseUrl = (env.BASE_URL || 'http://127.0.0.1:8080').replace(/\/$/, '');
-const routes = (env.ROUTES || ALL_ROUTES.join(','))
+const routes = (env.ROUTES || DEFAULT_ROUTES.join(','))
   .split(',')
   .map((route) => route.trim())
   .filter(Boolean);
@@ -85,6 +97,7 @@ for (const route of routes) {
   requests[route] = new Counter(`route_${route}_requests`);
   durations[route] = new Trend(`route_${route}_duration`, true);
   failed[route] = new Rate(`route_${route}_failed`);
+  thresholds[`route_${route}_requests`] = ['count>0'];
   thresholds[`route_${route}_duration`] = [`p(95)<${p95Threshold}`];
   thresholds[`route_${route}_failed`] = [`rate<${maxFailureRate}`];
   scenarios[route] = {
@@ -95,6 +108,7 @@ for (const route of routes) {
     duration,
     preAllocatedVUs,
     maxVUs,
+    env: { ROUTE: route },
     tags: { route },
   };
 }
@@ -106,7 +120,7 @@ export const options = {
 };
 
 export function load() {
-  const route = exec.scenario.name;
+  const route = __ENV.ROUTE;
   const response = http.get(paths[route], { tags: { route } });
   requests[route].add(1);
   durations[route].add(response.timings.duration);
