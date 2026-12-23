@@ -630,8 +630,8 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
       rpcUrls,
       ...(maxRequestsPerSecond !== undefined ? { maxRequestsPerSecond } : {}),
       ...(Object.keys(rpcHeaders).length > 0 ? { headers: rpcHeaders } : {}),
-      ...(config.rpc.caFile ? { caFile: config.rpc.caFile } : {}),
-      ...(config.rpc.requestTimeoutMs !== undefined ? { requestTimeoutMs: config.rpc.requestTimeoutMs } : {}),
+      ...(config.rpcCaFile ? { caFile: config.rpcCaFile } : {}),
+      requestTimeoutMs: config.rpcRequestTimeoutMs,
       retry: {
         ...config.retry,
         onRetry: (attempt, delay, error) =>
@@ -676,8 +676,6 @@ export async function runIndexer(options: IndexerOptions): Promise<IndexerResult
       ...(debug ? { debug } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
       log,
-      // Periodic per-stream summary lines at info level (#380).
-      info: log,
       // Written on every completed poll, even when the page yielded no events,
       // so a quiet contract at the tip does not look unhealthy (#207).
       onPoll: (progress) => writeHeartbeat(progress.cursorKey, progress.ledger, progress.latestLedger),

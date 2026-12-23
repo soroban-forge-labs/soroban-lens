@@ -713,7 +713,7 @@ const routes: Route[] = [
     // which is different from a lookup that found nothing (source "none").
     method: 'GET',
     pattern: /^\/contracts\/([^/]+)\/spec$/,
-    handler: async ({ params, store, resolve }) => {
+    handler: async ({ params, store, resolve, req, res }) => {
       const contractId = assertContractId(resolve(decodeURIComponent(params[0] as string)));
       const record = await store.getContractSpec(contractId);
       if (!record) {
@@ -737,13 +737,13 @@ const routes: Route[] = [
           ? ifNoneMatch.some((candidate) => candidate.trim() === '*' || opaque(candidate) === opaque(etag))
           : ifNoneMatch.trim() === '*' || opaque(ifNoneMatch) === opaque(etag);
         if (match) {
-          return { status: 304 };
+          res.writeHead(304, { ETag: etag, 'Cache-Control': 'no-cache' });
+          res.end();
+          return { body: undefined, handled: true };
         }
       }
-      return {
-        body: { ...summary, events },
-        etag,
-      };
+      if (etag !== undefined) res.setHeader('ETag', etag);
+      return { body: { ...summary, events } };
     },
   },
   {
@@ -762,6 +762,9 @@ const routes: Route[] = [
       const contractId = assertContractId(decodeURIComponent(params[0] as string));
       const field = query.get('field') ?? 'topic0';
       const limit = parseLimit(query);
+      if (!store.listTopAddresses) {
+        throw ApiError.notFound('This store does not support top-address queries.');
+      }
       return { body: { contractId, addresses: await store.listTopAddresses(contractId, field, limit) } };
     },
   },

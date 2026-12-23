@@ -460,7 +460,7 @@ async function main(argv: string[]): Promise<number> {
         return;
       }
       activeContractIds = nextIds;
-      poller.updateContractIds(nextIds);
+      poller.reloadContracts(nextIds);
       process.stderr.write(
         `[ingest] SIGHUP reload: added=[${added.join(', ')}] removed=[${removed.join(', ')}]` +
           ` unchanged=${nextIds.length - added.length}\n`,

@@ -39,7 +39,6 @@ export {
 } from './rpc-client.js';
 export type {
   RpcClientOptions,
-  RpcTransportOptions,
   GetEventsArgs,
   GetEventsChunkedArgs,
   ChunkedEventBatch,
@@ -66,7 +65,6 @@ export type {
   ArchiveEventSource,
   IngestGap,
   StreamFailure,
-  SummaryLogEntry,
 } from './poller.js';
 export { backfillProgress, DEFAULT_PROGRESS_LOG_EVERY_PAGES } from './poller.js';
 export type { Clock } from './clock.js';
@@ -161,5 +159,3 @@ export {
   InvalidShardError,
 } from './shard.js';
 export type { Shard } from './shard.js';
-export { diffContracts, describeContractDiff, reloadContracts } from './contract-reload.js';
-export type { ContractDiff, ContractReloadResult, ContractStream } from './contract-reload.js';

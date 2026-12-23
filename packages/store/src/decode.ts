@@ -558,7 +558,8 @@ export class DecodePool {
       }
       if (!this.closed) {
         const index = this.workers.indexOf(worker);
-        if (index !== -1) this.workers[index] = this.spawn();
+        if (index !== -1) this.workers.splice(index, 1);
+        this.spawn();
       }
     });
     this.workers.push(worker);

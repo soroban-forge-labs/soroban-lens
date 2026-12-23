@@ -10,6 +10,8 @@ import { TokenBucket, type RateLimiter } from './rate-limit.js';
 
 /** Default per-request timeout in milliseconds. 0 disables. */
 export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+/** Alias of {@link DEFAULT_REQUEST_TIMEOUT_MS}. */
+export const DEFAULT_RPC_REQUEST_TIMEOUT_MS = DEFAULT_REQUEST_TIMEOUT_MS;
 
 export interface RpcClientOptions {
   rpcUrl: string;
@@ -437,7 +439,7 @@ export class LensRpcClient {
   #makeFetch(): typeof fetch {
     const dispatcher = this.#dispatcher;
     const timeoutMs = this.#requestTimeoutMs;
-    return (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    return (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
       const controller = new AbortController();
       let timer: ReturnType<typeof setTimeout> | undefined;
       const external = init?.signal;

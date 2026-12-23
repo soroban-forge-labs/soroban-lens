@@ -1,5 +1,5 @@
 import { parentPort } from 'node:worker_threads';
-import { decodeEvent, decodeScVal } from './decode';
+import { decodeEvent, decodeScVal } from './decode.js';
 
 export interface DecodeWorkerRequest {
   id: number;
