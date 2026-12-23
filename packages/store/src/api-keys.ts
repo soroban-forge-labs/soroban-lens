@@ -104,7 +104,7 @@ function assertName(name: string): void {
   }
 }
 
-/** The `api_keys` table of a SQLite database at schema v14 or later. */
+/** The `api_keys` table of a SQLite database at schema v13 or later. */
 export class SqliteApiKeyStore {
   readonly #db: DatabaseSync;
 
@@ -115,7 +115,7 @@ export class SqliteApiKeyStore {
     const table = this.#db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'api_keys'").get();
     if (!table) {
       this.#db.close();
-      throw new Error(`${path} has no api_keys table (schema v14). Run \`lens migrate\` or start the indexer once to apply it.`);
+      throw new Error(`${path} has no api_keys table (schema v13). Run \`lens migrate\` or start the indexer once to apply it.`);
     }
   }
 

@@ -42,11 +42,11 @@ async function migratedDb(t) {
   return path;
 }
 
-test('migration v14 creates api_keys with a prefix index and rolls back', async (t) => {
+test('migration v13 creates api_keys with a prefix index and rolls back', async (t) => {
   const path = await migratedDb(t);
   const migration = MIGRATIONS.find((m) => m.name === 'hashed-api-keys');
   assert.ok(migration, 'hashed-api-keys migration exists');
-  assert.equal(migration.version, 14);
+  assert.equal(migration.version, 13);
 
   const db = new DatabaseSync(path);
   const columns = db.prepare('PRAGMA table_info(api_keys)').all().map((c) => c.name);
@@ -57,9 +57,9 @@ test('migration v14 creates api_keys with a prefix index and rolls back', async 
   db.close();
 
   const store = new SqliteEventStore({ path });
-  const rolledBack = await store.migrateDown(13);
+  const rolledBack = await store.migrateDown(12);
   await store.close();
-  assert.ok(rolledBack.includes(14));
+  assert.ok(rolledBack.includes(13));
   const after = new DatabaseSync(path);
   assert.equal(after.prepare("SELECT 1 FROM sqlite_master WHERE name = 'api_keys'").get(), undefined);
   after.close();
@@ -146,9 +146,9 @@ test('importPlaintext migrates existing keys and is idempotent', async (t) => {
 test('refuses a database without the table, naming the fix', async (t) => {
   const path = await migratedDb(t);
   const store = new SqliteEventStore({ path });
-  await store.migrateDown(13);
+  await store.migrateDown(12);
   await store.close();
-  assert.throws(() => new SqliteApiKeyStore(path, { readOnly: true }), /schema v14.*lens migrate/);
+  assert.throws(() => new SqliteApiKeyStore(path, { readOnly: true }), /schema v13.*lens migrate/);
 });
 
 test('hash helpers: salted, constant-time verify', () => {

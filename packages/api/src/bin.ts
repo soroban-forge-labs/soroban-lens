@@ -165,7 +165,7 @@ const trustedProxies = envCidrs('LENS_TRUSTED_PROXIES');
 const adminAllowlist = envCidrs('LENS_ADMIN_ALLOWLIST');
 
 /**
- * Hashed keys from the database (#453). A database still below schema v14 has
+ * Hashed keys from the database (#453). A database still below schema v13 has
  * no table: that only means no stored keys yet, so it is not an error.
  */
 let keyStore: SqliteApiKeyStore | undefined;
