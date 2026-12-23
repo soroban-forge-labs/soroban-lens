@@ -99,6 +99,9 @@ export const en = {
   colTopic: 'Topic',
   colValue: 'Value',
   colTx: 'Tx',
+  pinColumn: 'Pin {column} column',
+  unpinColumn: 'Unpin {column} column',
+  pinColumnLimit: 'At most two columns can be pinned; unpin one first',
 
   // ── EventRow ──────────────────────────────────────────────────────────────────
   filterByTopic: 'Filter by "{topic}"',

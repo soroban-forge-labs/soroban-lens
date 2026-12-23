@@ -89,6 +89,9 @@ export const es: Partial<Catalogue> = {
   colTopic: 'Tema',
   colValue: 'Valor',
   colTx: 'Tx',
+  pinColumn: 'Fijar la columna {column}',
+  unpinColumn: 'Desfijar la columna {column}',
+  pinColumnLimit: 'Se pueden fijar como máximo dos columnas; desfija una primero',
 
   filterByTopic: 'Filtrar por \u201c{topic}\u201d',
   additionalTopics: '+{count}',
