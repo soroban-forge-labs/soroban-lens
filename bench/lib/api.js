@@ -21,10 +21,13 @@ function freePort() {
   });
 }
 
-export async function startApi({ root, dbPath }) {
+export async function startApi({ root, dbPath, postgres, startTimeoutMs = 30_000 }) {
   const port = await freePort();
   const bin = join(root, 'packages/api/dist/bin.js');
-  const child = spawn(process.execPath, [bin, '--db', dbPath, '--port', String(port)], {
+  const args = postgres
+    ? [join(root, 'bench/lib/postgres-api.js'), '--url', postgres.url, '--schema', postgres.schema, '--port', String(port)]
+    : [bin, '--db', dbPath, '--port', String(port)];
+  const child = spawn(process.execPath, args, {
     cwd: root,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -42,7 +45,7 @@ export async function startApi({ root, dbPath }) {
   });
 
   const baseUrl = `http://127.0.0.1:${port}`;
-  const deadline = Date.now() + 30_000;
+  const deadline = Date.now() + startTimeoutMs;
   for (;;) {
     if (exited) throw new Error(`the API exited before becoming healthy (${JSON.stringify(exited)}):\n${output}`);
     try {
@@ -53,13 +56,14 @@ export async function startApi({ root, dbPath }) {
     }
     if (Date.now() > deadline) {
       child.kill();
-      throw new Error(`the API did not become healthy within 30s:\n${output}`);
+      throw new Error(`the API did not become healthy within ${startTimeoutMs / 1000}s:\n${output}`);
     }
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
 
   return {
     baseUrl,
+    output: () => (exited ? `${output}\n[API exited: ${JSON.stringify(exited)}]` : output),
     async stop() {
       if (exited) return;
       child.kill('SIGTERM');

@@ -69,10 +69,12 @@ function AppInner(): React.JSX.Element {
   const [expandedEventIds, setExpandedEventIds] = useState<Set<string>>(
     () => new Set(expandedEventId ? [expandedEventId] : []),
   );
-  // A deep link (or back/forward) to /events/{id} opens that row.
+  // A deep link (or back/forward) to /events/{id} opens that row in the drawer.
   useEffect(() => {
     if (!expandedEventId) return;
-    setExpandedEventIds((current) => (current.has(expandedEventId) ? current : new Set(current).add(expandedEventId)));
+    setExpandedEventIds((current) =>
+      current.size === 1 && current.has(expandedEventId) ? current : new Set([expandedEventId]),
+    );
   }, [expandedEventId]);
   const [total, setTotal] = useState(0);
   // True when `total` came from the store's count cache rather than a fresh
@@ -475,12 +477,9 @@ function AppInner(): React.JSX.Element {
   }, [selected.baseUrl, query, nextCursor, loadingMore]);
 
   const toggleEventExpanded = useCallback((eventId: string) => {
-    const opening = !expandedEventIds.has(eventId);
-    const next = new Set(expandedEventIds);
-    if (opening) next.add(eventId);
-    else next.delete(eventId);
-    setExpandedEventIds(next);
-    // The URL names the most recently opened event, so a copied link opens it.
+    const opening = !(expandedEventIds.size === 1 && expandedEventIds.has(eventId));
+    setExpandedEventIds(opening ? new Set([eventId]) : new Set());
+    // The URL names the open event, so a copied link opens it in the drawer.
     if (opening) setUrlState({ ...urlState, expandedEventId: eventId });
     else if (urlState.expandedEventId === eventId) setUrlState({ ...urlState, expandedEventId: null });
   }, [expandedEventIds, urlState, setUrlState]);
