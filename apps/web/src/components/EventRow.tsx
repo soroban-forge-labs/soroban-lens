@@ -1,5 +1,5 @@
 import type { LensEvent } from '../types.js';
-import { absoluteTime, relativeTime, summarise, summariseTyped, topicPath, truncate } from '../format.js';
+import { absoluteTime, eventJson, relativeTime, summarise, summariseTyped, topicPath, truncate } from '../format.js';
 import { useLocale } from '../i18n/index.js';
 import { CopyButton } from './CopyButton.js';
 import { ExplorerLink } from './ExplorerLink.js';
@@ -113,7 +113,10 @@ export function EventRow({
             {showContract && <CopyButton value={event.contractId} label="contract ID" />}
             <CopyButton value={event.txHash} label="transaction hash" />
           </div>
-          <div className="row-event-copy"><span className="muted small">Event ID</span> <CopyButton value={event.id} label="event ID" /></div>
+          <div className="row-event-copy">
+            <span className="muted small">Event ID</span> <CopyButton value={event.id} label="event ID" />
+            <CopyButton value={() => eventJson(event)} label="event as JSON" text="Copy JSON" />
+          </div>
         </td>
         )}
         {showContract && shows('contract') && (
