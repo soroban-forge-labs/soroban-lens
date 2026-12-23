@@ -1,38 +1,35 @@
 import { parentPort } from 'node:worker_threads';
-import { decodeEvent, decodeScVal } from './decode.js';
+import { decodeEvent } from './decode.js';
 
+type RawEventInput = Parameters<typeof decodeEvent>[0];
+
+/**
+ * Decode worker for PooledSqliteEventStore (#147).
+ *
+ * Protocol (must match pooled-store.ts): announce `{ kind: 'ready' }` once
+ * loaded; for each `{ seq, payload }` request, where `payload` is a raw event
+ * as JSON, reply `{ kind: 'result', seq, value }` or
+ * `{ kind: 'error', seq, error }`.
+ */
 export interface DecodeWorkerRequest {
-  id: number;
-  kind: 'event' | 'scval';
-  payload: unknown;
-}
-
-export interface DecodeWorkerResponse {
-  id: number;
-  ok: boolean;
-  result?: unknown;
-  error?: string;
-}
-
-function handleRequest(request: DecodeWorkerRequest): DecodeWorkerResponse {
-  try {
-    const result =
-      request.kind === 'scval'
-        ? decodeScVal(request.payload as never)
-        : decodeEvent(request.payload as never);
-    return { id: request.id, ok: true, result };
-  } catch (err) {
-    return {
-      id: request.id,
-      ok: false,
-      error: err instanceof Error ? err.message : String(err),
-    };
-  }
+  seq: number;
+  payload: string;
 }
 
 if (parentPort) {
-  parentPort.on('message', (request: DecodeWorkerRequest) => {
-    const response = handleRequest(request);
-    parentPort!.postMessage(response);
+  const port = parentPort;
+  port.on('message', (request: DecodeWorkerRequest) => {
+    try {
+      const raw = JSON.parse(request.payload) as RawEventInput;
+      port.postMessage({ kind: 'result', seq: request.seq, value: decodeEvent(raw) });
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      port.postMessage({
+        kind: 'error',
+        seq: request.seq,
+        error: { name: error.name, message: error.message, stack: error.stack },
+      });
+    }
   });
+  port.postMessage({ kind: 'ready' });
 }

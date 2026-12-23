@@ -78,7 +78,8 @@ try {
   const outPath = join(repoRoot, 'docs/schema.md');
   if (process.argv.includes('--check')) {
     const existing = readFileSync(outPath, 'utf8');
-    if (existing !== out) {
+    // Windows checkouts may convert line endings to CRLF.
+    if (existing.replace(/\r\n/g, '\n') !== out.replace(/\r\n/g, '\n')) {
       console.error('docs/schema.md is stale — run `node scripts/generate-schema-docs.mjs`.');
       process.exit(1);
     }

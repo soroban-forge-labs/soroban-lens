@@ -6,9 +6,15 @@
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
-  "exports": { ".": "./dist/index.js" },
-  "bin": { "soroban-lens-store": "./dist/bin.js" },
-  "files": ["dist"],
+  "exports": {
+    ".": "./dist/index.js"
+  },
+  "bin": {
+    "soroban-lens-store": "./dist/bin.js"
+  },
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "watch": "tsc -p tsconfig.json --watch",
@@ -23,8 +29,20 @@
     "bench:fts-search": "npm run build && node bench/fts-search.bench.js",
     "bench:read-pool": "npm run build && node bench/read-pool.bench.js"
   },
-  "dependencies": { "@stellar/stellar-sdk": "^17.4.0" },
-  "peerDependencies": { "pg": "^8.13.0" },
-  "peerDependenciesMeta": { "pg": { "optional": true } },
-  "devDependencies": { "typescript": "^7.0.2", "@types/node": "^26.6.6" }
+  "dependencies": {
+    "@stellar/stellar-sdk": "^17.4.0"
+  },
+  "peerDependencies": {
+    "pg": "^8.13.0"
+  },
+  "peerDependenciesMeta": {
+    "pg": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "fast-check": "^5.0.1",
+    "typescript": "^7.0.2"
+  }
 }
