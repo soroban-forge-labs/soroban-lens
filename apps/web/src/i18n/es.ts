@@ -92,6 +92,10 @@ export const es: Partial<Catalogue> = {
   pinColumn: 'Fijar la columna {column}',
   unpinColumn: 'Desfijar la columna {column}',
   pinColumnLimit: 'Se pueden fijar como máximo dos columnas; desfija una primero',
+  columns: 'Columnas',
+  chooseColumns: 'Elige qué columnas se muestran',
+  showColumn: 'Mostrar la columna {column}',
+  lastColumnRequired: 'Al menos una columna debe permanecer visible',
 
   filterByTopic: 'Filtrar por \u201c{topic}\u201d',
   additionalTopics: '+{count}',

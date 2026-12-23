@@ -194,3 +194,79 @@ describe('pinned columns (#467)', () => {
     expect((pinnedCells[0] as HTMLElement).style.left).toBe('56px');
   });
 });
+
+describe('visible columns (#468)', () => {
+  beforeEach(() => window.localStorage.clear());
+
+  const openPicker = () => fireEvent.click(screen.getByRole('button', { name: 'Columns' }));
+  const checkbox = (column: string) =>
+    screen.getByRole('checkbox', { name: `Show ${column} column` }) as HTMLInputElement;
+
+  it('hides a column from the header and every row and remembers the choice', () => {
+    const { container } = render(<Harness events={makeEvents(3)} showContract />);
+    expect(container.querySelector('th.col-topic')).not.toBeNull();
+    expect(container.querySelectorAll('td.col-topic')).toHaveLength(3);
+
+    openPicker();
+    fireEvent.click(checkbox('Topic'));
+
+    expect(container.querySelector('th.col-topic')).toBeNull();
+    expect(container.querySelectorAll('td.col-topic')).toHaveLength(0);
+    expect(checkbox('Topic').checked).toBe(false);
+    // Other columns are untouched.
+    expect(container.querySelector('th.col-ledger')).not.toBeNull();
+    expect(container.querySelectorAll('td.col-tx')).toHaveLength(3);
+    expect(window.localStorage.getItem('lens.visibleColumns')).toBe(
+      '["ledger","contract","value","tx"]',
+    );
+  });
+
+  it('restores the saved preference on remount', () => {
+    window.localStorage.setItem('lens.visibleColumns', '["ledger","tx"]');
+    const { container } = render(<Harness events={makeEvents(2)} showContract />);
+
+    expect(container.querySelector('th.col-ledger')).not.toBeNull();
+    expect(container.querySelector('th.col-tx')).not.toBeNull();
+    expect(container.querySelector('th.col-contract')).toBeNull();
+    expect(container.querySelector('th.col-topic')).toBeNull();
+    expect(container.querySelector('th.col-value')).toBeNull();
+
+    openPicker();
+    expect(checkbox('Ledger').checked).toBe(true);
+    expect(checkbox('Tx').checked).toBe(true);
+    expect(checkbox('Topic').checked).toBe(false);
+    expect(checkbox('Contract').checked).toBe(false);
+  });
+
+  it('falls back to every column when the saved value is corrupt or empty', () => {
+    for (const stored of ['"ledger"', '{"ledger":true}', '[]', '["bogus"]']) {
+      window.localStorage.setItem('lens.visibleColumns', stored);
+      const { container, unmount } = render(<Harness events={makeEvents(2)} />);
+      expect(container.querySelector('th.col-ledger')).not.toBeNull();
+      expect(container.querySelector('th.col-topic')).not.toBeNull();
+      expect(container.querySelector('th.col-value')).not.toBeNull();
+      expect(container.querySelector('th.col-tx')).not.toBeNull();
+      unmount();
+    }
+  });
+
+  it('cannot hide the last visible column', () => {
+    window.localStorage.setItem('lens.visibleColumns', '["ledger"]');
+    const { container } = render(<Harness events={makeEvents(2)} />);
+
+    expect(container.querySelector('th.col-ledger')).not.toBeNull();
+    openPicker();
+    const ledger = checkbox('Ledger');
+    expect(ledger.checked).toBe(true);
+    expect(ledger.disabled).toBe(true);
+    expect(ledger.title).toContain('At least one column');
+  });
+
+  it('shrinking the table keeps detail rows spanning the remaining columns', () => {
+    window.localStorage.setItem('lens.visibleColumns', '["ledger","topic"]');
+    const { container } = render(<Harness events={makeEvents(2)} showContract />);
+    fireEvent.keyDown(rows(container)[0]!, { key: 'Enter' });
+    const detailCell = container.querySelector<HTMLTableCellElement>('tr.detail-row td');
+    expect(detailCell!.colSpan).toBe(4); // select + expand + ledger + topic
+  });
+});
