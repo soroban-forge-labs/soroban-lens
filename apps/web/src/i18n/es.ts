@@ -115,9 +115,14 @@ export const es: Partial<Catalogue> = {
   typedWasmHashTitle: 'La versi\u00f3n de Wasm vigente en este ledger: {hash}',
   topicsHeading: 'Temas',
   valueHeading: 'Valor',
+  drawerTitle: 'Detalles del evento',
+  closeDrawer: 'Cerrar detalles del evento',
+  drawerDecodedTab: 'JSON decodificado',
+  drawerRawTab: 'XDR sin procesar',
+  drawerContextTab: 'Contexto de la transacción',
   rawXdr: 'XDR sin procesar',
   rawXdrDesc:
-    'Exactamente lo que emiti\u00f3 la red. Los campos decodificados arriba se derivan de estos.',
+    'Exactamente lo que emiti\u00f3 la red. Los campos decodificados se derivan de estos.',
   rawTopicsHeading: 'Temas',
   rawValueHeading: 'Valor',
 

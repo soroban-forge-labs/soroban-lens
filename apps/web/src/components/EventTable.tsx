@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { LensEvent } from '../types.js';
 import { EventRow } from './EventRow.js';
+import { EventDetailDrawer } from './EventDetailDrawer.js';
 import { useLocale } from '../i18n/index.js';
 import {
   computeWindow,
-  ESTIMATED_EXPANDED_PX,
   ESTIMATED_ROW_PX,
   scrollToReveal,
   VIRTUALIZE_ABOVE,
@@ -70,6 +70,7 @@ export function EventTable({
   const { t } = useLocale();
   const virtualized = events.length > VIRTUALIZE_ABOVE;
   const bodyRef = useRef<HTMLTableSectionElement>(null);
+  const eventCache = useRef(new Map<string, LensEvent>());
   // Measured height of each event's row plus its detail row, by id, so a
   // measurement survives the row scrolling out and back in.
   const measured = useRef(new Map<string, number>());
@@ -124,12 +125,9 @@ export function EventTable({
   );
 
   const heights = useMemo(
-    () =>
-      events.map(
-        (e) => measured.current.get(e.id) ?? (expandedEventIds.has(e.id) ? ESTIMATED_EXPANDED_PX : ESTIMATED_ROW_PX),
-      ),
+    () => events.map((e) => measured.current.get(e.id) ?? ESTIMATED_ROW_PX),
     // measureVersion is what tells this memo a measurement landed.
-    [events, expandedEventIds, measureVersion],
+    [events, measureVersion],
   );
 
   const readViewport = useCallback((): Viewport | null => {
@@ -247,6 +245,14 @@ export function EventTable({
     );
   }
 
+  // The drawer keeps its event open while paging even if the row is no longer
+  // part of the loaded page, by falling back to the last copy seen in the table.
+  const activeId = expandedEventIds.size > 0 ? [...expandedEventIds].at(-1) : undefined;
+  for (const event of events) eventCache.current.set(event.id, event);
+  const activeEvent = activeId
+    ? events.find((event) => event.id === activeId) ?? eventCache.current.get(activeId)
+    : undefined;
+
   const columns = displayed.length + 2;
   const anyPinned = lastPinned !== undefined;
   const columnLabel = (column: ColumnId): string =>
@@ -344,7 +350,6 @@ export function EventTable({
             onToggleSelect={onToggleSelect}
             absolute={absolute}
             onNavigate={navigate}
-            onAddressClick={onAddressClick}
             onTxHashClick={onTxHashClick}
             contractLabel={contractLabels?.[event.contractId]}
             pinnedOffsets={offsets}
@@ -357,6 +362,14 @@ export function EventTable({
       </tbody>
     </table>
     </div>
+    {activeEvent && activeId && (
+      <EventDetailDrawer
+        event={activeEvent}
+        network={network}
+        onClose={() => onToggleExpanded(activeId)}
+        onAddressClick={onAddressClick}
+      />
+    )}
     </>
   );
 }

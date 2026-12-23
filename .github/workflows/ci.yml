@@ -73,6 +73,32 @@ jobs:
       - name: Audit light and dark themes
         run: npm run test:a11y --workspace @soroban-lens/web
 
+  web-e2e:
+    name: Web end-to-end (Playwright)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - name: Build fixture API and web UI
+        run: npm run build
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
+      - name: Run browser tests
+        run: npm run test:e2e --workspace @soroban-lens/web
+      - name: Upload Playwright traces on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-traces
+          path: apps/web/test-results/
+          if-no-files-found: ignore
+          retention-days: 7
+
   test:
     name: Build and test (${{ matrix.os }}, Node ${{ matrix.node }})
     # The code touches platform-specific behaviour: `rename` over an existing
@@ -301,19 +327,6 @@ jobs:
 
           echo "API returned $COUNT events"
           [ "$COUNT" -gt 0 ] || { echo "expected indexed events from the fixture"; exit 1; }
-
-          # TODO(#201): uncomment once apps/web/test/e2e/ exists:
-          # cd apps/web && VITE_API_URL=http://127.0.0.1:8080 npm run build
-          # npx playwright test apps/web/test/e2e/ --reporter=dot --trace=on-first-retry
-
-      # Upload Playwright traces on failure (ready for when #201 adds the suite).
-      - name: Upload Playwright traces
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: playwright-traces
-          path: apps/web/test-results/
-          retention-days: 7
 
   openapi:
     name: OpenAPI spec lints clean
