@@ -30,7 +30,7 @@
     "bench:read-pool": "npm run build && node bench/read-pool.bench.js"
   },
   "dependencies": {
-    "@stellar/stellar-sdk": "^17.4.0"
+    "@stellar/stellar-sdk": "^17.5.0"
   },
   "peerDependencies": {
     "pg": "^8.13.0"
@@ -41,8 +41,8 @@
     }
   },
   "devDependencies": {
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.12",
     "fast-check": "^5.0.1",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   }
 }
