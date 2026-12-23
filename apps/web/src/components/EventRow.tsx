@@ -1,12 +1,9 @@
 import type { LensEvent } from '../types.js';
-import { absoluteTime, formatSacAmount, prettyJson, relativeTime, summarise, summariseTyped, topicPath, truncate } from '../format.js';
+import { absoluteTime, relativeTime, summarise, summariseTyped, topicPath, truncate } from '../format.js';
 import { useLocale } from '../i18n/index.js';
 import { CopyButton } from './CopyButton.js';
 import { ExplorerLink } from './ExplorerLink.js';
 import type { PinnableColumn } from '../pinnedColumns.js';
-
-/** A StrKey that names an account or a contract, as opposed to any other string. */
-const ADDRESS_ID = /^[GC][A-Z2-7]{55}$/;
 
 interface Props {
   event: LensEvent;
@@ -27,8 +24,6 @@ interface Props {
   onNavigate: (eventId: string, delta: 1 | -1) => void;
   /** 1-based position among all loaded rows, for screen readers when only some are rendered. */
   rowIndex?: number | undefined;
-  /** Set the address or contract filter by clicking an address in a decoded field (#79). */
-  onAddressClick?: (address: string) => void;
   /** Open the transaction events panel for this hash (#65). */
   onTxHashClick?: (txHash: string) => void;
   /** Human-readable label for this event's contract, when available (Module 3). Full id shown on hover. */
@@ -39,10 +34,10 @@ interface Props {
   lastPinnedColumn?: PinnableColumn | undefined;
 }
 
-/** One table row, expanding in place to show the full decoded payload. */
+/** One table row; expanding it opens the event detail drawer (#240). */
 export function EventRow({
   event, network, expanded, onToggleExpanded, showContract, onTopicClick, selected, onToggleSelect, absolute,
-  onNavigate, rowIndex, onAddressClick, onTxHashClick, contractLabel, pinnedOffsets = {}, lastPinnedColumn,
+  onNavigate, rowIndex, onTxHashClick, contractLabel, pinnedOffsets = {}, lastPinnedColumn,
 }: Props): React.JSX.Element {
   const { t } = useLocale();
   const anyPinned = Object.keys(pinnedOffsets).length > 0;
@@ -64,9 +59,6 @@ export function EventRow({
       keyEvent.preventDefault();
       onNavigate(event.id, keyEvent.key === 'ArrowDown' ? 1 : -1);
     } else if (keyEvent.key === 'Enter' || keyEvent.key === ' ') {
-      keyEvent.preventDefault();
-      onToggleExpanded(event.id);
-    } else if (keyEvent.key === 'Escape' && expanded) {
       keyEvent.preventDefault();
       onToggleExpanded(event.id);
     }
@@ -173,140 +165,6 @@ export function EventRow({
           <CopyButton value={event.txHash} label="transaction hash" />
         </td>
       </tr>
-
-      {expanded && (
-        <tr className="detail-row" data-detail-for={event.id}>
-          <td colSpan={showContract ? 7 : 6}>
-            <div className="detail">
-              {!event.inSuccessfulContractCall && (
-                <p className="warning">{t('failedCallWarning')}</p>
-              )}
-              {event.decodeError && (
-                <p className="warning">{t('decodeError', { message: event.decodeError })}</p>
-              )}
-
-              <dl className="detail-meta">
-                <div><dt>{t('detailEventId')}</dt><dd className="mono">{event.id} <CopyButton value={event.id} label="event ID" /></dd></div>
-                <div>
-                  <dt>{t('detailContract')}</dt>
-                  <dd className="mono">
-                    <ExplorerLink network={network} entity="contract" value={event.contractId}>
-                      {event.contractId}
-                    </ExplorerLink>{' '}
-                    <CopyButton value={event.contractId} label="contract ID" />
-                  </dd>
-                </div>
-                <div><dt>{t('detailLedger')}</dt><dd className="mono">{event.ledger}</dd></div>
-                <div><dt>{t('detailClosedAt')}</dt><dd className="mono">{event.ledgerClosedAt}</dd></div>
-                <div>
-                  <dt>{t('detailTransaction')}</dt>
-                  <dd className="mono">
-                    <ExplorerLink network={network} entity="tx" value={event.txHash}>
-                      {event.txHash}
-                    </ExplorerLink>{' '}
-                    <CopyButton value={event.txHash} label="transaction hash" />
-                  </dd>
-                </div>
-                <div>
-                  <dt>{t('detailPosition')}</dt>
-                  <dd className="mono">
-                    {t('detailPositionValue', {
-                      txIndex: event.transactionIndex,
-                      opIndex: event.operationIndex,
-                    })}
-                  </dd>
-                </div>
-              </dl>
-
-              {event.typed && (
-                <section>
-                  <h4>
-                    <span className="typed-name">{event.typed.name}</span>{' '}
-                    <span
-                      className="muted small typed-source"
-                      title={event.typed.wasmHash ? t('typedWasmHashTitle', { hash: event.typed.wasmHash }) : undefined}
-                    >
-                      {event.typed.source === 'stellar-asset'
-                        ? t('typedSourceBuiltIn')
-                        : event.typed.wasmHash
-                          ? t('typedSourceWasm', { hash: `${event.typed.wasmHash.slice(0, 12)}…` })
-                          : t('typedSourceOwn')}
-                    </span>
-                  </h4>
-                  <table className="typed-fields">
-                    <tbody>
-                      {event.typed.fields.map((field) => (
-                        <tr key={field.name}>
-                          <th scope="row" className="mono">{field.name}</th>
-                          <td>
-                            <span className="type-tag">{field.type}</span>
-                            {field.location === 'topic' && (
-                              <span className="type-tag" title={t('colTopic')}>topic</span>
-                            )}
-                          </td>
-                          <td>
-                            {onAddressClick && field.type === 'Address' && typeof field.value === 'string' && ADDRESS_ID.test(field.value)
-                              ? <button type="button" className="address-filter-btn mono" onClick={() => onAddressClick(field.value as string)}>{field.value as string}</button>
-                              : event.typed?.source === 'stellar-asset' && field.name === 'amount' && field.type === 'i128'
-                              ? <code title={String(field.value)}>{formatSacAmount(String(field.value))}</code>
-                              : <code>{prettyJson(field.value)}</code>}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </section>
-              )}
-
-              <section>
-                <h4>{t('topicsHeading')}</h4>
-                <ol className="topic-list">
-                  {event.topics.map((topic, i) => {
-                    // Account and contract addresses are the identifiers worth
-                    // leaving the app for; everything else is just data.
-                    const address = typeof topic.value === 'string' && ADDRESS_ID.test(topic.value)
-                      ? topic.value
-                      : null;
-                    return (
-                      <li key={i}>
-                        <span className="type-tag">{topic.type}</span>
-                        <code>
-                          {address ? (
-                            <ExplorerLink
-                              network={network}
-                              entity={address.startsWith('G') ? 'account' : 'contract'}
-                              value={address}
-                            >
-                              {address}
-                            </ExplorerLink>
-                          ) : prettyJson(topic.value)}
-                        </code>
-                      </li>
-                    );
-                  })}
-                </ol>
-              </section>
-
-              <section>
-                <h4>
-                  {t('valueHeading')}{' '}
-                  <span className="type-tag">{event.value.type}</span>
-                </h4>
-                <pre>{prettyJson(event.value.value)}</pre>
-              </section>
-
-              <details className="raw">
-                <summary>{t('rawXdr')}</summary>
-                <p className="muted small">{t('rawXdrDesc')}</p>
-                <h5>{t('rawTopicsHeading')}</h5>
-                <pre>{event.topicsXdr.join('\n')}</pre>
-                <h5>{t('rawValueHeading')}</h5>
-                <pre>{event.valueXdr}</pre>
-              </details>
-            </div>
-          </td>
-        </tr>
-      )}
     </>
   );
 }

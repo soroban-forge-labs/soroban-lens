@@ -39,23 +39,40 @@ function Harness({ events, showContract = false }: { events: LensEvent[]; showCo
 const rows = (container: HTMLElement) => [...container.querySelectorAll<HTMLTableRowElement>('tr.event-row')];
 
 describe('row expansion', () => {
-  it('the toggle button expands a row to show its detail, and collapses it again', () => {
-    const { container } = render(<Harness events={makeEvents(3)} />);
+  it('the toggle button opens the detail drawer, and closes it again', () => {
+    render(<Harness events={makeEvents(3)} />);
     const [toggle] = screen.getAllByRole('button', { name: 'Expand event details' });
     fireEvent.click(toggle!);
-    expect(container.querySelectorAll('tr.detail-row')).toHaveLength(1);
+    expect(screen.getByRole('dialog', { name: 'Event details' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Collapse event details' }).getAttribute('aria-expanded')).toBe('true');
-    fireEvent.click(screen.getByRole('button', { name: 'Collapse event details' }));
-    expect(container.querySelectorAll('tr.detail-row')).toHaveLength(0);
+    fireEvent.click(screen.getByRole('button', { name: 'Close event details' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 
-  it('Enter toggles a focused row and Escape closes it', () => {
+  it('Enter opens the drawer for a focused row and Escape closes it', () => {
     const { container } = render(<Harness events={makeEvents(3)} />);
     const [first] = rows(container);
     fireEvent.keyDown(first!, { key: 'Enter' });
     expect(first!.classList.contains('is-expanded')).toBe(true);
-    fireEvent.keyDown(first!, { key: 'Escape' });
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    fireEvent.keyDown(document, { key: 'Escape' });
     expect(first!.classList.contains('is-expanded')).toBe(false);
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('keeps the drawer open with the same event and tab while paging replaces events', () => {
+    const events = makeEvents(3);
+    const firstEvent = { ...events[0]!, valueXdr: 'FIRST_EVENT_VALUE_XDR' };
+    const page = [firstEvent, ...events.slice(1)];
+    const { container, rerender } = render(<Harness events={page} />);
+    const [first] = rows(container);
+    fireEvent.keyDown(first!, { key: 'Enter' });
+    fireEvent.click(screen.getByRole('tab', { name: 'Raw XDR' }));
+    expect(screen.getByRole('dialog').textContent).toContain('FIRST_EVENT_VALUE_XDR');
+
+    rerender(<Harness events={events.slice(1)} />);
+    expect(screen.getByRole('dialog').textContent).toContain('FIRST_EVENT_VALUE_XDR');
+    expect(screen.getByRole('tab', { name: 'Raw XDR' }).getAttribute('aria-selected')).toBe('true');
   });
 
   it('arrow keys move focus between rows (#69)', () => {
@@ -104,11 +121,11 @@ describe('virtualisation (#64)', () => {
     expect(current.getAttribute('aria-rowindex')).toBe(String(steps + 2));
   });
 
-  it('expanding a row still works when the table is windowed', () => {
+  it('opening a row in the drawer still works when the table is windowed', () => {
     const { container } = render(<Harness events={makeEvents(10_000)} />);
     const [first] = rows(container);
     fireEvent.keyDown(first!, { key: 'Enter' });
-    expect(container.querySelectorAll('tr.detail-row')).toHaveLength(1);
+    expect(screen.getByRole('dialog', { name: 'Event details' })).toBeTruthy();
   });
 });
 
