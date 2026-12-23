@@ -18,6 +18,7 @@ data/
 
 # Emitted by tsconfig.test.json so node --test has real .js to import.
 apps/web/.test-build/
+apps/web/test-results/
 # Local data directory
 data/
 # Generated from packages/api/openapi.json by `npm run generate` in packages/client.
