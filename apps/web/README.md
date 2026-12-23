@@ -57,6 +57,12 @@ always emitting.
 - **Explorer links** — transactions, contracts and account addresses link out
   to the explorer configured for the selected network (Stellar Expert by
   default). A network with no explorer configured shows plain text, not a link.
+- **Pinned columns** — the pin button in a column header sticks up to two
+  data columns (ledger, contract, topic, value, tx) to the left while the
+  rest of the table scrolls horizontally under them, so the ledger and
+  contract stay in view on narrow screens. The choice is saved in
+  `localStorage` (`lens.pinnedColumns`); pinning is sticky positioning only,
+  so it composes with the row windowing below.
 - **Load more** — keyset pagination via the API's `nextCursor`.
 - **Estimated totals** — when the API serves the event total from its count
   cache (`totalIsEstimate`), the count line reads "about 1,234 events" with a
