@@ -449,7 +449,15 @@ export class SqliteEventStore implements EventStore {
     const quarantined: { raw: RawEventInput; error: string }[] = [];
     for (const raw of events) {
       try {
-        decoded.push(decodeEvent(raw));
+        const event = decodeEvent(raw);
+        // decodeEvent keeps a partly-readable event (with its decodeError) so
+        // it can be re-decoded later. One where nothing parses at all — every
+        // topic and the value — carries no usable data: quarantine it.
+        const unreadable = (v: { type: string }) => v.type === 'undecodable';
+        if (event.decodeError && event.topics.length > 0 && event.topics.every(unreadable) && unreadable(event.value)) {
+          throw new Error(event.decodeError);
+        }
+        decoded.push(event);
       } catch (error) {
         // #375: an event whose raw XDR cannot be parsed at all must not block
         // the page it arrived on. Keep the payload and the error, carry on.
@@ -1517,14 +1525,16 @@ export class SqliteEventStore implements EventStore {
   }
 
   #readContractSpec(contractId: string): ContractSpecRecord | null {
-    if (this.#specCache.has(contractId)) {
+    // A read-only connection (a pooled read worker) never sees the writer's
+    // saves, so it could not invalidate a cached entry: read through instead.
+    if (!this.#readOnly && this.#specCache.has(contractId)) {
       return this.#specCache.get(contractId) ?? null;
     }
     const row = this.#db.prepare('SELECT * FROM contract_specs WHERE contract_id = ?').get(contractId) as
       | SpecRow
       | undefined;
     const result = row ? { ...specSummary(row), entriesXdr: JSON.parse(row.entries_xdr) as string[] } : null;
-    this.#specCache.set(contractId, result);
+    if (!this.#readOnly) this.#specCache.set(contractId, result);
     return result;
   }
 

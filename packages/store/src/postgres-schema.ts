@@ -787,7 +787,7 @@ export const POSTGRES_MIGRATIONS: PostgresMigration[] = [
   },
   {
     version: 30,
-    name: 'quarantine-events',
+    name: 'quarantined-events',
     up: `
       -- Events whose raw XDR could not be parsed at all (#375). They are kept
       -- here with the raw payload and the parse error so one bad event cannot
