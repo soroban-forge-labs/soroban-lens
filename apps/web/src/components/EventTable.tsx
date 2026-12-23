@@ -9,6 +9,15 @@ import {
   scrollToReveal,
   VIRTUALIZE_ABOVE,
 } from '../virtual.js';
+import { usePersistentState } from '../hooks.js';
+import {
+  MAX_PINNED_COLUMNS,
+  PINNABLE_COLUMNS,
+  pinnedOffsets,
+  sanitisePinnedColumns,
+  togglePinnedColumn,
+  type PinnableColumn,
+} from '../pinnedColumns.js';
 
 // Props for the EventTable component
 interface Props {
@@ -63,6 +72,20 @@ export function EventTable({
     height: typeof window === 'undefined' ? 800 : window.innerHeight,
   }));
   const pendingFocus = useRef<string | null>(null);
+  // Pinned columns (#467): up to two data columns stick to the left while the
+  // rest scroll under them. The stored value is sanitised on every read, so a
+  // corrupt or outdated preference falls back to no pins instead of breaking
+  // the table; the choice itself is saved per browser.
+  const [storedPinned, setStoredPinned] = usePersistentState<unknown>('lens.pinnedColumns', []);
+  const pinned = sanitisePinnedColumns(storedPinned);
+  const offsets = pinnedOffsets(pinned, showContract);
+  const lastPinned = [...PINNABLE_COLUMNS].reverse().find((c) => offsets[c] !== undefined);
+  const togglePinned = useCallback(
+    (column: PinnableColumn): void => {
+      setStoredPinned(togglePinnedColumn(sanitisePinnedColumns(storedPinned), column));
+    },
+    [storedPinned, setStoredPinned],
+  );
 
   const heights = useMemo(
     () =>
@@ -189,17 +212,45 @@ export function EventTable({
   }
 
   const columns = showContract ? 7 : 6;
+  const anyPinned = lastPinned !== undefined;
+  const header = (column: PinnableColumn, label: string): React.JSX.Element => {
+    const isPinned = pinned.includes(column);
+    const atLimit = !isPinned && pinned.length >= MAX_PINNED_COLUMNS;
+    const left = offsets[column];
+    return (
+      <th
+        className={`col-${column}${left !== undefined ? ' is-pinned' : ''}${column === lastPinned ? ' is-pinned-last' : ''}`}
+        {...(left !== undefined ? { style: { left } } : {})}
+      >
+        <span className="col-header">
+          {label}
+          <button
+            type="button"
+            className="pin-button"
+            aria-pressed={isPinned}
+            aria-label={t(isPinned ? 'unpinColumn' : 'pinColumn', { column: label })}
+            title={atLimit ? t('pinColumnLimit') : t(isPinned ? 'unpinColumn' : 'pinColumn', { column: label })}
+            disabled={atLimit}
+            onClick={() => togglePinned(column)}
+          >
+            {isPinned ? '📌' : '📍'}
+          </button>
+        </span>
+      </th>
+    );
+  };
   return (
+    <div className="event-table-scroll">
     <table className="event-table" {...(virtualized ? { 'aria-rowcount': events.length + 1 } : {})}>
       <thead>
         <tr>
-          <th className="col-select"><span className="sr-only">Compare</span></th>
-          <th className="col-toggle"><span className="sr-only">{t('colExpand')}</span></th>
-          <th className="col-ledger">{t('colLedger')}</th>
-          {showContract && <th className="col-contract">{t('colContract')}</th>}
-          <th className="col-topic">{t('colTopic')}</th>
-          <th className="col-value">{t('colValue')}</th>
-          <th className="col-tx">{t('colTx')}</th>
+          <th className={`col-select${anyPinned ? ' is-pinned' : ''}`} {...(anyPinned ? { style: { left: 0 } } : {})}><span className="sr-only">Compare</span></th>
+          <th className={`col-toggle${anyPinned ? ' is-pinned' : ''}`} {...(anyPinned ? { style: { left: 30 } } : {})}><span className="sr-only">{t('colExpand')}</span></th>
+          {header('ledger', t('colLedger'))}
+          {showContract && header('contract', t('colContract'))}
+          {header('topic', t('colTopic'))}
+          {header('value', t('colValue'))}
+          {header('tx', t('colTx'))}
         </tr>
       </thead>
       <tbody ref={bodyRef}>
@@ -220,6 +271,8 @@ export function EventTable({
             onAddressClick={onAddressClick}
             onTxHashClick={onTxHashClick}
             contractLabel={contractLabels?.[event.contractId]}
+            pinnedOffsets={offsets}
+            lastPinnedColumn={lastPinned}
             // +2: aria-rowindex is 1-based and the header row is row 1.
             rowIndex={virtualized ? range.start + i + 2 : undefined}
           />
@@ -227,6 +280,7 @@ export function EventTable({
         {range.padBottom > 0 && <Spacer height={range.padBottom} columns={columns} />}
       </tbody>
     </table>
+    </div>
   );
 }
 

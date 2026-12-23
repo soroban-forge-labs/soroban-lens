@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import { useState } from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { EventTable } from '../../src/components/EventTable.js';
@@ -8,7 +8,7 @@ import type { LensEvent } from '../../src/types.js';
 import { makeEvents } from './fixtures.js';
 
 /** EventTable with the expansion state App would own. */
-function Harness({ events }: { events: LensEvent[] }) {
+function Harness({ events, showContract = false }: { events: LensEvent[]; showContract?: boolean }) {
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   return (
     <LocaleProvider>
@@ -24,7 +24,7 @@ function Harness({ events }: { events: LensEvent[] }) {
             return next;
           })
         }
-        showContract={false}
+        showContract={showContract}
         onTopicClick={() => {}}
         loading={false}
         emptyMessage="empty"
@@ -109,5 +109,88 @@ describe('virtualisation (#64)', () => {
     const [first] = rows(container);
     fireEvent.keyDown(first!, { key: 'Enter' });
     expect(container.querySelectorAll('tr.detail-row')).toHaveLength(1);
+  });
+});
+
+describe('pinned columns (#467)', () => {
+  beforeEach(() => window.localStorage.clear());
+
+  const pinButton = (name: string) => screen.getByRole('button', { name }) as HTMLButtonElement;
+
+  it('pins a column in header and body, after the select/expand columns', () => {
+    const { container } = render(<Harness events={makeEvents(3)} />);
+    fireEvent.click(pinButton('Pin Ledger column'));
+
+    expect(pinButton('Unpin Ledger column').getAttribute('aria-pressed')).toBe('true');
+    const header = container.querySelector('th.col-ledger') as HTMLElement;
+    expect(header.classList.contains('is-pinned')).toBe(true);
+    expect(header.style.left).toBe('56px'); // select (30) + expand (26)
+    const cells = [...container.querySelectorAll<HTMLElement>('td.col-ledger')];
+    expect(cells).toHaveLength(3);
+    for (const cell of cells) {
+      expect(cell.classList.contains('is-pinned')).toBe(true);
+      expect(cell.style.left).toBe('56px');
+    }
+    // The leading columns stay put too, so the pinned column does not cover them.
+    expect((container.querySelector('td.col-select') as HTMLElement).style.left).toBe('0px');
+    expect((container.querySelector('td.col-toggle') as HTMLElement).style.left).toBe('30px');
+    expect(window.localStorage.getItem('lens.pinnedColumns')).toBe('["ledger"]');
+  });
+
+  it('allows a second pin at the next offset, refuses a third, and unpinning frees a slot', () => {
+    const { container } = render(<Harness events={makeEvents(2)} />);
+    fireEvent.click(pinButton('Pin Ledger column'));
+    fireEvent.click(pinButton('Pin Topic column'));
+
+    const topic = container.querySelector('th.col-topic') as HTMLElement;
+    expect(topic.classList.contains('is-pinned')).toBe(true);
+    expect(topic.style.left).toBe('186px'); // 56 + ledger width (130)
+    expect(topic.classList.contains('is-pinned-last')).toBe(true);
+
+    const third = pinButton('Pin Value column');
+    expect(third.disabled).toBe(true);
+    expect(third.title).toContain('At most two columns');
+    fireEvent.click(third);
+    expect(container.querySelector('th.col-value')!.classList.contains('is-pinned')).toBe(false);
+
+    fireEvent.click(pinButton('Unpin Ledger column'));
+    expect(container.querySelector('th.col-ledger')!.classList.contains('is-pinned')).toBe(false);
+    expect(pinButton('Pin Value column').disabled).toBe(false);
+    fireEvent.click(pinButton('Pin Value column'));
+    expect(pinButton('Unpin Value column').getAttribute('aria-pressed')).toBe('true');
+    expect(window.localStorage.getItem('lens.pinnedColumns')).toBe('["topic","value"]');
+  });
+
+  it('restores the saved preference on remount', () => {
+    window.localStorage.setItem('lens.pinnedColumns', '["ledger","tx"]');
+    const { container } = render(<Harness events={makeEvents(2)} />);
+    expect(pinButton('Unpin Ledger column').getAttribute('aria-pressed')).toBe('true');
+    expect(pinButton('Unpin Tx column').getAttribute('aria-pressed')).toBe('true');
+    expect((container.querySelector('th.col-tx') as HTMLElement).style.left).toBe('186px');
+  });
+
+  it('a corrupt saved preference falls back to no pins', () => {
+    window.localStorage.setItem('lens.pinnedColumns', '"ledger"');
+    const { container } = render(<Harness events={makeEvents(2)} />);
+    expect(container.querySelectorAll('.is-pinned')).toHaveLength(0);
+    expect(pinButton('Pin Ledger column').disabled).toBe(false);
+  });
+
+  it('unknown, duplicated and extra saved columns are dropped, capped at two', () => {
+    window.localStorage.setItem('lens.pinnedColumns', '["bogus","ledger","ledger","tx","value"]');
+    render(<Harness events={makeEvents(2)} />);
+    expect(pinButton('Unpin Ledger column').getAttribute('aria-pressed')).toBe('true');
+    expect(pinButton('Unpin Tx column').getAttribute('aria-pressed')).toBe('true');
+    expect(pinButton('Pin Value column').disabled).toBe(true);
+  });
+
+  it('pinned cells stay pinned on the rows a virtualised table renders', () => {
+    window.localStorage.setItem('lens.pinnedColumns', '["ledger"]');
+    const { container } = render(<Harness events={makeEvents(10_000)} />);
+    const rendered = rows(container).length;
+    expect(rendered).toBeLessThan(100);
+    const pinnedCells = container.querySelectorAll('td.col-ledger.is-pinned');
+    expect(pinnedCells).toHaveLength(rendered);
+    expect((pinnedCells[0] as HTMLElement).style.left).toBe('56px');
   });
 });
