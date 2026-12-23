@@ -102,6 +102,10 @@ export const en = {
   pinColumn: 'Pin {column} column',
   unpinColumn: 'Unpin {column} column',
   pinColumnLimit: 'At most two columns can be pinned; unpin one first',
+  columns: 'Columns',
+  chooseColumns: 'Choose which columns are shown',
+  showColumn: 'Show {column} column',
+  lastColumnRequired: 'At least one column must stay visible',
 
   // ── EventRow ──────────────────────────────────────────────────────────────────
   filterByTopic: 'Filter by "{topic}"',

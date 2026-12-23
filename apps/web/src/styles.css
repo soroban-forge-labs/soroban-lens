@@ -253,6 +253,25 @@ body {
 .col-tx { width: 130px; color: var(--muted); }
 .col-contract, .col-tx { white-space: nowrap; }
 
+.column-picker { position: relative; display: flex; justify-content: flex-end; margin-bottom: 6px; }
+.column-picker-toggle {
+  font: inherit; font-size: 12px; font-weight: 500;
+  padding: 3px 8px; border: 1px solid var(--border); border-radius: 4px;
+  background: var(--surface); color: var(--text); cursor: pointer;
+}
+.column-picker-toggle:hover { border-color: var(--accent); color: var(--accent); }
+.column-picker-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.column-picker-panel {
+  position: absolute; top: calc(100% + 4px); right: 0; z-index: 5;
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 10px 12px; font-size: 13px; color: var(--text);
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  box-shadow: 0 6px 18px rgb(0 0 0 / 0.15);
+}
+.column-picker-option { display: flex; align-items: center; gap: 6px; cursor: pointer; white-space: nowrap; }
+.column-picker-option input { cursor: pointer; accent-color: var(--accent); }
+.column-picker-option input:disabled { cursor: not-allowed; }
+
 .col-header { display: inline-flex; align-items: center; gap: 4px; }
 .pin-button {
   border: 0; padding: 0 2px; background: none; font: inherit; font-size: 11px;

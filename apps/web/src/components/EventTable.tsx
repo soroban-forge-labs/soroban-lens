@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { LensEvent } from '../types.js';
 import { EventRow } from './EventRow.js';
 import { EventDetailDrawer } from './EventDetailDrawer.js';
@@ -18,6 +18,13 @@ import {
   togglePinnedColumn,
   type PinnableColumn,
 } from '../pinnedColumns.js';
+import {
+  DEFAULT_VISIBLE_COLUMNS,
+  sanitiseVisibleColumns,
+  toggleVisibleColumn,
+  VISIBLE_COLUMNS_KEY,
+  type ColumnId,
+} from '../columnVisibility.js';
 
 // Props for the EventTable component
 interface Props {
@@ -79,7 +86,36 @@ export function EventTable({
   // the table; the choice itself is saved per browser.
   const [storedPinned, setStoredPinned] = usePersistentState<unknown>('lens.pinnedColumns', []);
   const pinned = sanitisePinnedColumns(storedPinned);
-  const offsets = pinnedOffsets(pinned, showContract);
+  // Hidden columns (#468): the picker saves which data columns are shown, per
+  // browser. A corrupt preference or one that would leave no column visible
+  // falls back to the defaults instead of breaking the table.
+  const [storedVisible, setStoredVisible] = usePersistentState<unknown>(
+    VISIBLE_COLUMNS_KEY,
+    [...DEFAULT_VISIBLE_COLUMNS],
+  );
+  const visible = sanitiseVisibleColumns(storedVisible);
+  const applicable = useMemo(
+    () => (showContract ? [...PINNABLE_COLUMNS] : PINNABLE_COLUMNS.filter((c) => c !== 'contract')),
+    [showContract],
+  );
+  const shown = applicable.filter((column) => visible.includes(column));
+  const displayed = shown.length > 0 ? shown : applicable;
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const pickerPanelId = useId();
+  const toggleVisible = useCallback(
+    (column: ColumnId): void => {
+      if (displayed.length <= 1 && displayed.includes(column)) return;
+      const base = shown.length > 0
+        ? visible
+        : sanitiseVisibleColumns([...visible, ...applicable]);
+      setStoredVisible(toggleVisibleColumn(base, column));
+    },
+    [displayed, shown.length, visible, applicable, setStoredVisible],
+  );
+  const offsets = pinnedOffsets(
+    pinned.filter((column) => displayed.includes(column)),
+    showContract,
+  );
   const lastPinned = [...PINNABLE_COLUMNS].reverse().find((c) => offsets[c] !== undefined);
   const togglePinned = useCallback(
     (column: PinnableColumn): void => {
@@ -217,8 +253,16 @@ export function EventTable({
     ? events.find((event) => event.id === activeId) ?? eventCache.current.get(activeId)
     : undefined;
 
-  const columns = showContract ? 7 : 6;
+  const columns = displayed.length + 2;
   const anyPinned = lastPinned !== undefined;
+  const columnLabel = (column: ColumnId): string =>
+    t(
+      column === 'ledger' ? 'colLedger'
+        : column === 'contract' ? 'colContract'
+          : column === 'topic' ? 'colTopic'
+            : column === 'value' ? 'colValue'
+              : 'colTx',
+    );
   const header = (column: PinnableColumn, label: string): React.JSX.Element => {
     const isPinned = pinned.includes(column);
     const atLimit = !isPinned && pinned.length >= MAX_PINNED_COLUMNS;
@@ -247,17 +291,47 @@ export function EventTable({
   };
   return (
     <>
+    <div className="column-picker">
+      <button
+        type="button"
+        className="column-picker-toggle"
+        aria-expanded={pickerOpen}
+        aria-controls={pickerPanelId}
+        title={t('chooseColumns')}
+        onClick={() => setPickerOpen((open) => !open)}
+      >
+        {t('columns')}
+      </button>
+      {pickerOpen && (
+        <div id={pickerPanelId} className="column-picker-panel" role="group" aria-label={t('chooseColumns')}>
+          {applicable.map((column) => {
+            const label = columnLabel(column);
+            const checked = displayed.includes(column);
+            const lastVisible = checked && displayed.length <= 1;
+            return (
+              <label key={column} className="column-picker-option">
+                <input
+                  type="checkbox"
+                  checked={checked}
+                  disabled={lastVisible}
+                  aria-label={t('showColumn', { column: label })}
+                  title={lastVisible ? t('lastColumnRequired') : undefined}
+                  onChange={() => toggleVisible(column)}
+                />
+                {label}
+              </label>
+            );
+          })}
+        </div>
+      )}
+    </div>
     <div className="event-table-scroll">
     <table className="event-table" {...(virtualized ? { 'aria-rowcount': events.length + 1 } : {})}>
       <thead>
         <tr>
           <th className={`col-select${anyPinned ? ' is-pinned' : ''}`} {...(anyPinned ? { style: { left: 0 } } : {})}><span className="sr-only">Compare</span></th>
           <th className={`col-toggle${anyPinned ? ' is-pinned' : ''}`} {...(anyPinned ? { style: { left: 30 } } : {})}><span className="sr-only">{t('colExpand')}</span></th>
-          {header('ledger', t('colLedger'))}
-          {showContract && header('contract', t('colContract'))}
-          {header('topic', t('colTopic'))}
-          {header('value', t('colValue'))}
-          {header('tx', t('colTx'))}
+          {displayed.map((column) => header(column, columnLabel(column)))}
         </tr>
       </thead>
       <tbody ref={bodyRef}>
@@ -270,6 +344,7 @@ export function EventTable({
             expanded={expandedEventIds.has(event.id)}
             onToggleExpanded={toggleExpanded}
             showContract={showContract}
+            visibleColumns={displayed}
             onTopicClick={onTopicClick}
             selected={selectedIds.has(event.id)}
             onToggleSelect={onToggleSelect}

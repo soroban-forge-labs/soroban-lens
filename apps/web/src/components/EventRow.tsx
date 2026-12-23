@@ -3,7 +3,7 @@ import { absoluteTime, relativeTime, summarise, summariseTyped, topicPath, trunc
 import { useLocale } from '../i18n/index.js';
 import { CopyButton } from './CopyButton.js';
 import { ExplorerLink } from './ExplorerLink.js';
-import type { PinnableColumn } from '../pinnedColumns.js';
+import { PINNABLE_COLUMNS, type PinnableColumn } from '../pinnedColumns.js';
 
 interface Props {
   event: LensEvent;
@@ -32,15 +32,21 @@ interface Props {
   pinnedOffsets?: Partial<Record<PinnableColumn, number>>;
   /** Rightmost pinned column, which carries the edge shadow. */
   lastPinnedColumn?: PinnableColumn | undefined;
+  /** Data columns currently shown (#468); omitted means every applicable column. */
+  visibleColumns?: readonly PinnableColumn[];
 }
 
 /** One table row; expanding it opens the event detail drawer (#240). */
 export function EventRow({
   event, network, expanded, onToggleExpanded, showContract, onTopicClick, selected, onToggleSelect, absolute,
   onNavigate, rowIndex, onTxHashClick, contractLabel, pinnedOffsets = {}, lastPinnedColumn,
+  visibleColumns,
 }: Props): React.JSX.Element {
   const { t } = useLocale();
   const anyPinned = Object.keys(pinnedOffsets).length > 0;
+  const columnsShown: readonly PinnableColumn[] = visibleColumns
+    ?? (showContract ? PINNABLE_COLUMNS : PINNABLE_COLUMNS.filter((c) => c !== 'contract'));
+  const shows = (column: PinnableColumn): boolean => columnsShown.includes(column);
   // Pinned cells stick at the offset the table computed; DOM order is
   // unchanged, so windowing and keyboard navigation see the same row (#467).
   const pinnedCell = (column: PinnableColumn): { className: string; style?: { left: number } } => {
@@ -93,6 +99,7 @@ export function EventRow({
             {expanded ? '▾' : '▸'}
           </button>
         </td>
+        {shows('ledger') && (
         <td {...pinnedCell('ledger')}>
           <span className="mono">{event.ledger}</span>
           <span className="muted small">
@@ -108,12 +115,14 @@ export function EventRow({
           </div>
           <div className="row-event-copy"><span className="muted small">Event ID</span> <CopyButton value={event.id} label="event ID" /></div>
         </td>
-        {showContract && (
+        )}
+        {showContract && shows('contract') && (
           <td {...pinnedCell('contract')} title={event.contractId}>
             <span className="mono">{contractLabel ?? truncate(event.contractId)}</span>
             <CopyButton value={event.contractId} label="contract ID" />
           </td>
         )}
+        {shows('topic') && (
         <td {...pinnedCell('topic')}>
           <button
             type="button"
@@ -132,6 +141,8 @@ export function EventRow({
             </span>
           )}
         </td>
+        )}
+        {shows('value') && (
         <td {...pinnedCell('value')}>
           {event.typed ? (
             <>
@@ -147,6 +158,8 @@ export function EventRow({
             </>
           )}
         </td>
+        )}
+        {shows('tx') && (
         <td {...pinnedCell('tx')} title={event.txHash}>
           {onTxHashClick ? (
             <button
@@ -164,6 +177,7 @@ export function EventRow({
           )}
           <CopyButton value={event.txHash} label="transaction hash" />
         </td>
+        )}
       </tr>
     </>
   );
