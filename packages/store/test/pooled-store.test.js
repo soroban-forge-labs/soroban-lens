@@ -281,20 +281,19 @@ test('[pool] decode worker pool size is configurable and decoding matches single
   const { path, cleanup } = await tempDbPath();
   const plain = new SqliteEventStore({ path });
   await plain.insertEvents(fixture.events);
-  await plain.close();
-
   // The single-threaded reference: decode every event on this thread.
   const reference = await plain.queryEvents({ limit: 1000 });
+  await plain.close();
 
   for (const decodeWorkers of [1, 2, 4]) {
     const pool = await PooledSqliteEventStore.open({
       path,
       readOnly: true,
       poolSize: 2,
-      decodeWorkers,
+      decodePoolSize: decodeWorkers,
     });
     try {
-      assert.equal(pool.decodeWorkers, decodeWorkers);
+      assert.equal(pool.decodePoolSize, decodeWorkers);
       const decoded = await pool.queryEvents({ limit: 1000 });
       assert.deepEqual(
         decoded,

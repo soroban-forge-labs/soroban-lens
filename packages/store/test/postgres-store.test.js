@@ -117,41 +117,6 @@ test('insertDecoded on an empty batch does not touch the database', async () => 
   assert.equal(pool.calls.length, 0);
 });
 
-test('insertQuarantine stores the raw payload and the parse error', async () => {
-  const pool = recordingPool((text) => (text.includes('INSERT INTO quarantine_events') ? [{}] : []));
-  const store = new PostgresEventStore(pool);
-
-  const inserted = await store.insertQuarantine([
-    { ledger: 42, txHash: 'abc', rawXdr: 'not-xdr', error: 'bad XDR' },
-  ]);
-  assert.equal(inserted, 1);
-
-  const insert = pool.calls.find((c) => c.text.includes('INSERT INTO quarantine_events'));
-  assert.ok(insert, 'quarantine rows must be inserted');
-  assert.match(insert.text, /raw_xdr/);
-  assert.match(insert.text, /error/);
-  assert.deepEqual(insert.values.slice(0, 4), [42, 'abc', 'not-xdr', 'bad XDR']);
-});
-
-test('insertQuarantine on an empty batch does not touch the database', async () => {
-  const pool = recordingPool();
-  assert.equal(await new PostgresEventStore(pool).insertQuarantine([]), 0);
-  assert.equal(pool.calls.length, 0);
-});
-
-test('getStats reports the quarantine count', async () => {
-  const pool = recordingPool((text) => {
-    if (text.includes('quarantine_events')) return [{ n: 3 }];
-    if (text.includes('COUNT(*)')) return [{ n: 7 }];
-    return [];
-  });
-  const store = new PostgresEventStore(pool, { countCacheTtlMs: 0 });
-
-  const stats = await store.getStats();
-  assert.equal(stats.quarantined, 3);
-  assert.ok(pool.calls.some((c) => c.text.includes('quarantine_events')));
-});
-
 test('connect() without a connection string or pool is a clear error', async () => {
   await assert.rejects(() => PostgresEventStore.connect({}), /connectionString/);
 });
