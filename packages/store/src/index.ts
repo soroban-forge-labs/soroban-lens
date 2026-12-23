@@ -84,7 +84,11 @@ export {
   parseMuxedAddress,
   shortDecodeError,
   DECODE_ERROR_MAX_LENGTH,
+  decodeEvents,
+  decodeEventsPooled,
+  DecodePool,
 } from './decode.js';
+export type { DecodePoolOptions } from './decode.js';
 export {
   ContractTypedDecoder,
   ContractSpecTimeline,

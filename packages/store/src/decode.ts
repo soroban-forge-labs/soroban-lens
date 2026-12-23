@@ -7,6 +7,7 @@ import {
 } from '@stellar/stellar-sdk';
 import type { DecodedValue, JsonValue, LensEvent, RawEventInput, TypedScVal } from './types.js';
 import { Worker } from 'node:worker_threads';
+import { fileURLToPath } from 'node:url';
 
 /**
  * Turn a base64 XDR `ScVal` into a JSON-safe `{ type, value }` pair.
@@ -500,7 +501,7 @@ interface PendingTask {
 
 const WORKER_SOURCE = `
 const { parentPort } = require('node:worker_threads');
-const { decodeEvents } = require(${JSON.stringify(new URL('./decode.js', import.meta.url).href)});
+const { decodeEvents } = require(${JSON.stringify(fileURLToPath(new URL('./decode.js', import.meta.url)))});
 parentPort.on('message', (req) => {
   try {
     const events = decodeEvents(req.events, new Date(req.nowIso));
@@ -558,7 +559,8 @@ export class DecodePool {
       }
       if (!this.closed) {
         const index = this.workers.indexOf(worker);
-        if (index !== -1) this.workers[index] = this.spawn();
+        if (index !== -1) this.workers.splice(index, 1);
+        this.spawn();
       }
     });
     this.workers.push(worker);

@@ -158,6 +158,13 @@ export interface EventStore {
     options?: number | ListTopicsOptions,
   ): Promise<{ topic: string; count: number }[]>;
 
+  /** Most frequent addresses at one topic position (or the value) for a contract. Optional: the in-memory store does not implement it. */
+  listTopAddresses?(
+    contractId: string,
+    field: string,
+    limit?: number,
+  ): Promise<{ address: string; count: number }[]>;
+
   /**
    * Record a retention gap (#345). Keyed by stream and first missing ledger,
    * so reporting the same gap again — once backfilled, say — updates it

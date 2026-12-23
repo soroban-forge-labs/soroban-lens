@@ -13,12 +13,12 @@ import { DatabaseSync } from 'node:sqlite';
 import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(__dirname, '..');
 
-const { MIGRATIONS } = await import(join(repoRoot, 'packages/store/dist/schema.js'));
+const { MIGRATIONS } = await import(pathToFileURL(join(repoRoot, 'packages/store/dist/schema.js')).href);
 const descriptions = JSON.parse(readFileSync(join(__dirname, 'schema-descriptions.json'), 'utf8'));
 
 const tmpDir = mkdtempSync(join(tmpdir(), 'lens-schema-docs-'));
@@ -78,7 +78,8 @@ try {
   const outPath = join(repoRoot, 'docs/schema.md');
   if (process.argv.includes('--check')) {
     const existing = readFileSync(outPath, 'utf8');
-    if (existing !== out) {
+    // Windows checkouts may convert line endings to CRLF.
+    if (existing.replace(/\r\n/g, '\n') !== out.replace(/\r\n/g, '\n')) {
       console.error('docs/schema.md is stale — run `node scripts/generate-schema-docs.mjs`.');
       process.exit(1);
     }

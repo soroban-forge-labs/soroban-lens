@@ -276,7 +276,7 @@ export const POSTGRES_MIGRATIONS: PostgresMigration[] = [
   },
   {
     // #453: see the SQLite migration of the same version.
-    version: 14,
+    version: 13,
     name: 'hashed-api-keys',
     up: `
       CREATE TABLE api_keys (
@@ -298,7 +298,7 @@ export const POSTGRES_MIGRATIONS: PostgresMigration[] = [
   },
   {
     // #451: see the SQLite migration of the same version.
-    version: 13,
+    version: 14,
     name: 'admin-audit-log',
     up: `
       CREATE TABLE admin_audit_log (
@@ -316,7 +316,7 @@ export const POSTGRES_MIGRATIONS: PostgresMigration[] = [
     `,
   },
   {
-    version: 13,
+    version: 15,
     name: 'partition-events-by-ledger',
     up: `
       -- #401: convert events to a native range-partitioned table, keyed on
@@ -471,7 +471,7 @@ export const POSTGRES_MIGRATIONS: PostgresMigration[] = [
     `,
   },
   {
-    version: 14,
+    version: 16,
     name: 'daily-rollup',
     up: `
       CREATE TABLE event_daily_counts (
@@ -540,7 +540,7 @@ export const POSTGRES_MIGRATIONS: PostgresMigration[] = [
     `,
   },
   {
-    version: 15,
+    version: 17,
     name: 'batch-checksums',
     up: `
       CREATE TABLE insert_batches (
@@ -556,7 +556,7 @@ export const POSTGRES_MIGRATIONS: PostgresMigration[] = [
     `,
   },
   {
-    version: 15,
+    version: 18,
     name: 'typed-decimal-values',
     up: `
       ALTER TABLE typed_event_fields ADD COLUMN decimal_value NUMERIC(39, 0);
@@ -575,7 +575,7 @@ export const POSTGRES_MIGRATIONS: PostgresMigration[] = [
     `,
   },
   {
-    version: 16,
+    version: 19,
     name: 'hidden-contracts',
     up: `
       -- #389: contracts hidden from lists and default queries; their rows stay.
@@ -589,7 +589,7 @@ export const POSTGRES_MIGRATIONS: PostgresMigration[] = [
     `,
   },
   {
-    version: 17,
+    version: 20,
     name: 'short-decode-errors',
     up: `
       UPDATE events
@@ -602,7 +602,7 @@ export const POSTGRES_MIGRATIONS: PostgresMigration[] = [
     `,
   },
   {
-    version: 18,
+    version: 21,
     name: 'contract-ledger-index',
     up: `
       CREATE INDEX idx_events_contract_ledger ON events (contract_id, ledger, id);
@@ -612,7 +612,7 @@ export const POSTGRES_MIGRATIONS: PostgresMigration[] = [
     `,
   },
   {
-    version: 19,
+    version: 22,
     name: 'contract-metadata',
     up: `
       CREATE TABLE contracts (
@@ -637,7 +637,7 @@ export const POSTGRES_MIGRATIONS: PostgresMigration[] = [
     `,
   },
   {
-    version: 20,
+    version: 23,
     name: 'transaction-sources',
     up: `
       CREATE TABLE transaction_sources (
@@ -653,7 +653,7 @@ export const POSTGRES_MIGRATIONS: PostgresMigration[] = [
     `,
   },
   {
-    version: 21,
+    version: 24,
     name: 'written-by-version',
     up: `
       -- The store package's own version at insert time (#184), mirroring
@@ -664,7 +664,7 @@ export const POSTGRES_MIGRATIONS: PostgresMigration[] = [
     down: `ALTER TABLE events DROP COLUMN written_by_version;`,
   },
   {
-    version: 22,
+    version: 25,
     name: 'contract-spec-versions',
     up: `
       -- A spec per Wasm hash, and the ledger from which each contract ran
@@ -711,7 +711,7 @@ export const POSTGRES_MIGRATIONS: PostgresMigration[] = [
     `,
   },
   {
-    version: 23,
+    version: 26,
     name: 'saved-queries',
     up: `
       CREATE TABLE saved_queries (
@@ -724,7 +724,7 @@ export const POSTGRES_MIGRATIONS: PostgresMigration[] = [
     down: `DROP TABLE IF EXISTS saved_queries;`,
   },
   {
-    version: 24,
+    version: 27,
     name: 'index-in-successful-call',
     up: `
       -- #357: the API excludes unsuccessful events by default, so the list
@@ -739,7 +739,7 @@ export const POSTGRES_MIGRATIONS: PostgresMigration[] = [
     `,
   },
   {
-    version: 25,
+    version: 28,
     name: 'transactions',
     up: `
       CREATE TABLE transactions (
@@ -763,7 +763,7 @@ export const POSTGRES_MIGRATIONS: PostgresMigration[] = [
     `,
   },
   {
-    version: 26,
+    version: 29,
     name: 'stream-failures-and-gaps',
     up: `
       ALTER TABLE stream_state ADD COLUMN failed_at TEXT;
@@ -786,7 +786,7 @@ export const POSTGRES_MIGRATIONS: PostgresMigration[] = [
     `,
   },
   {
-    version: 27,
+    version: 30,
     name: 'quarantine-events',
     up: `
       -- Events whose raw XDR could not be parsed at all (#375). They are kept

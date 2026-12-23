@@ -379,7 +379,7 @@ export const MIGRATIONS: Migration[] = [
     // the key. The prefix is what a person sees to tell keys apart, and the
     // index that makes a lookup one probe instead of a scan. (v13 is reserved
     // by the admin audit log, #451; gaps are fine, the runner applies by set.)
-    version: 14,
+    version: 13,
     name: 'hashed-api-keys',
     up: `
       CREATE TABLE api_keys (
@@ -404,7 +404,7 @@ export const MIGRATIONS: Migration[] = [
     // (the API key's name, never the key), what, on what, and when. Written by
     // `SqliteAdminAuditLog`, the API's one narrow writer; read by
     // `GET /admin/audit-log`. `id` orders entries and is the page cursor.
-    version: 13,
+    version: 14,
     name: 'admin-audit-log',
     up: `
       CREATE TABLE admin_audit_log (
@@ -422,7 +422,7 @@ export const MIGRATIONS: Migration[] = [
     `,
   },
   {
-    version: 13,
+    version: 15,
     name: 'partition-events-by-ledger',
     // #401 is a Postgres-only change: the matching Postgres migration
     // converts `events` to native range partitioning by `ledger`, which
@@ -430,11 +430,12 @@ export const MIGRATIONS: Migration[] = [
     // only so `schema_migrations` stays numbered the same across both
     // backends (see the module comment in postgres-schema.ts) — SQLite's
     // own pruning already deletes by ledger range without partitions.
-    up: ``,
-    down: ``,
+    // Both directions run a harmless statement so rollback can pass through.
+    up: `SELECT 1;`,
+    down: `SELECT 1;`,
   },
   {
-    version: 14,
+    version: 16,
     name: 'daily-rollup',
     up: `
       -- #400: (contract, first topic, UTC day) -> count, so activity charts and
@@ -504,7 +505,7 @@ export const MIGRATIONS: Migration[] = [
     `,
   },
   {
-    version: 15,
+    version: 17,
     name: 'batch-checksums',
     up: `
       -- #395: one row per inserted batch with a SHA-256 over the raw XDR of the
@@ -522,7 +523,7 @@ export const MIGRATIONS: Migration[] = [
     `,
   },
   {
-    version: 15,
+    version: 18,
     name: 'typed-decimal-values',
     up: `
       -- #396: exact i128/u128 (any integer up to 39 digits) as zero-padded
@@ -550,7 +551,7 @@ export const MIGRATIONS: Migration[] = [
     `,
   },
   {
-    version: 16,
+    version: 19,
     name: 'hidden-contracts',
     up: `
       -- #389: contracts hidden from lists and default queries; their rows stay.
@@ -564,7 +565,7 @@ export const MIGRATIONS: Migration[] = [
     `,
   },
   {
-    version: 17,
+    version: 20,
     name: 'short-decode-errors',
     up: `
       -- #388: the reason a row failed to decode is kept with it, capped at 500
@@ -581,7 +582,7 @@ export const MIGRATIONS: Migration[] = [
     `,
   },
   {
-    version: 18,
+    version: 21,
     name: 'contract-ledger-index',
     up: `
       -- #385: "one contract, ledger range" used to walk the whole ledger range
@@ -594,7 +595,7 @@ export const MIGRATIONS: Migration[] = [
     `,
   },
   {
-    version: 19,
+    version: 22,
     name: 'contract-metadata',
     up: `
       -- Current Wasm hash, first/last seen ledger and event count per
@@ -621,7 +622,7 @@ export const MIGRATIONS: Migration[] = [
     down: `DROP TABLE IF EXISTS contracts;`,
   },
   {
-    version: 20,
+    version: 23,
     name: 'transaction-sources',
     // #358: who sent each transaction, looked up with getTransaction when
     // LENS_TX_SOURCES is on. Keyed by hash rather than added to events, since
@@ -640,7 +641,7 @@ export const MIGRATIONS: Migration[] = [
     `,
   },
   {
-    version: 21,
+    version: 24,
     name: 'written-by-version',
     up: `
       -- The store package's own version at insert time (#184), so "which
@@ -652,7 +653,7 @@ export const MIGRATIONS: Migration[] = [
     down: `ALTER TABLE events DROP COLUMN written_by_version;`,
   },
   {
-    version: 22,
+    version: 25,
     name: 'contract-spec-versions',
     up: `
       -- A spec per Wasm hash, and the ledger from which each contract ran
@@ -699,7 +700,7 @@ export const MIGRATIONS: Migration[] = [
     `,
   },
   {
-    version: 23,
+    version: 26,
     name: 'saved-queries',
     up: `
       -- A saved, reusable EventQuery filter, referenced by a short id (#433).
@@ -712,7 +713,7 @@ export const MIGRATIONS: Migration[] = [
     down: `DROP TABLE IF EXISTS saved_queries;`,
   },
   {
-    version: 24,
+    version: 27,
     name: 'index-in-successful-call',
     up: `
       -- #357: the API now excludes unsuccessful events by default, so every
@@ -729,7 +730,7 @@ export const MIGRATIONS: Migration[] = [
     `,
   },
   {
-    version: 25,
+    version: 28,
     name: 'transactions',
     up: `
       CREATE TABLE transactions (
@@ -755,7 +756,7 @@ export const MIGRATIONS: Migration[] = [
     `,
   },
   {
-    version: 26,
+    version: 29,
     name: 'stream-failures-and-gaps',
     up: `
       -- A stream stopped after repeated failures (#352), so /status can say
@@ -782,7 +783,7 @@ export const MIGRATIONS: Migration[] = [
     `,
   },
   {
-    version: 27,
+    version: 30,
     name: 'quarantined-events',
     up: `
       -- Events whose raw XDR cannot be parsed at all (#375). They are kept

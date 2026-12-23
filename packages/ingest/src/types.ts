@@ -212,6 +212,8 @@ export interface PollerOptions {
    * route it to their own logger.
    */
   onSummary?: (summary: StreamSummary) => void;
+  /** Depth of the bounded fetch -> write queue (#371). Defaults to 16. */
+  queueDepth?: number;
 }
 
 /**

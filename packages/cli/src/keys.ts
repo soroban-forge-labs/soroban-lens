@@ -45,7 +45,7 @@ export async function runKeys(
   options: { scope?: string; json?: boolean; env?: NodeJS.ProcessEnv },
   io: KeysIo,
 ): Promise<number> {
-  // Opening the event store applies pending migrations, v14 (api_keys) included.
+  // Opening the event store applies pending migrations, v13 (api_keys) included.
   const events = new SqliteEventStore({ path: dbPath });
   await events.close();
   const keys = new SqliteApiKeyStore(dbPath);

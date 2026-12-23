@@ -66,19 +66,20 @@ test('lookups past SQLite\'s parameter limit are chunked', async () => {
   }
 });
 
-test('migration 13 adds the table on both backends and rolls back cleanly', async () => {
+test('the transaction-sources migration adds the table on both backends and rolls back cleanly', async () => {
   for (const list of [MIGRATIONS, POSTGRES_MIGRATIONS]) {
-    const m = list.find((x) => x.version === 13);
-    assert.equal(m?.name, 'transaction-sources');
+    const m = list.find((x) => x.name === 'transaction-sources');
+    assert.ok(m, 'transaction-sources migration exists');
     assert.match(m.up, /CREATE TABLE transaction_sources/);
     assert.match(m.up, /idx_transaction_sources_account/);
     assert.match(m.down, /DROP TABLE IF EXISTS transaction_sources/);
   }
-  assert.equal(LATEST_SCHEMA_VERSION, 13);
+  const version = MIGRATIONS.find((x) => x.name === 'transaction-sources').version;
+  assert.ok(version <= LATEST_SCHEMA_VERSION);
 
   const store = new SqliteEventStore({ path: ':memory:' });
   try {
-    assert.deepEqual(await store.migrateDown(12), [13]);
+    assert.ok((await store.migrateDown(version - 1)).includes(version));
     await assert.rejects(store.getTransactionSources(['0'.repeat(64)]), /no such table: transaction_sources/);
     await store.migrate();
     const [first] = await rows();

@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { MemoryAdminAuditLog, SqliteAdminAuditLog, SqliteEventStore } from '../dist/index.js';
+import { MIGRATIONS, MemoryAdminAuditLog, SqliteAdminAuditLog, SqliteEventStore } from '../dist/index.js';
 
 async function withDbFile(run) {
   const dir = await mkdtemp(join(tmpdir(), 'lens-audit-'));
@@ -60,7 +60,8 @@ test('SqliteAdminAuditLog refuses a database without the migration', async () =>
 
 test('the admin-audit-log migration rolls back cleanly', async () => {
   const store = new SqliteEventStore({ path: ':memory:' });
-  assert.deepEqual(await store.migrateDown(12), [13]);
+  const { version } = MIGRATIONS.find((m) => m.name === 'admin-audit-log');
+  assert.ok((await store.migrateDown(version - 1)).includes(version));
   await store.migrate();
   await store.close();
 });

@@ -938,7 +938,12 @@ export class EventPoller {
     while (!this.#signal?.aborted) {
       // Apply a SIGHUP contract reload at the poll boundary (#369).
       if (this.#reloadPending) {
-        streams = await this.#applyPendingReload(streams);
+        // Streams added by the reload start with a fresh schedule and counters.
+        streams = (await this.#applyPendingReload(streams)).map((s) =>
+          'baseIdleMs' in s
+            ? (s as PerContractStream)
+            : { ...s, eventsSinceSummary: 0, lastLedger: 0, lagLedgers: 0, ...schedule(s.contractId) },
+        );
         this.#streamsRef = streams;
       }
       // A bounded stream that already saw its short page is done: it is not

@@ -44,6 +44,9 @@ export class IngestMetrics {
   /** Bounded fetch-to-write queue depth (#371). */
   setQueueDepth(depth: number): void { this.#queueDepth = depth; }
 
+  /** Alias of {@link setQueueDepth}, used by the poller's bounded queue. */
+  queueDepth(depth: number): void { this.setQueueDepth(depth); }
+
   /** RPC pool (#322): which provider index is serving. Labels carry the index, never the URL. */
   setActiveProvider(index: number, _label: string): void {
     this.#activeProvider = index;

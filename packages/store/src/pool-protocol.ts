@@ -23,6 +23,7 @@ export const READ_METHODS = [
   'summarizeAddress',
   'getLedgerSummary',
   'listTopics',
+  'listTopAddresses',
   'countByTopic',
   'countByTimeBucket',
   'aggregateTypedField',

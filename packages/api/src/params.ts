@@ -188,7 +188,7 @@ export function parseEventQuery(params: URLSearchParams, resolve: ContractResolv
 
   const fromLedger = intParam(params, 'fromLedger');
   const toLedger = intParam(params, 'toLedger');
-  if (fromLedger !== undefined && toLedger !== undefined && fromLedger > toLedger) {
+  if (fromLedger !== undefined && toLedger !== undefined && (fromLedger as number) > (toLedger as number)) {
     throw ApiError.badRequest(
       `"fromLedger" (${fromLedger}) must not be greater than "toLedger" (${toLedger}).`,
       'fromLedger',
@@ -200,7 +200,7 @@ export function parseEventQuery(params: URLSearchParams, resolve: ContractResolv
   // detail rather than something every client has to know.
   const fromTime = timeParam(params, 'fromTime');
   const toTime = timeParam(params, 'toTime');
-  if (fromTime !== undefined && toTime !== undefined && fromTime > toTime) {
+  if (fromTime !== undefined && toTime !== undefined && (fromTime as number) > (toTime as number)) {
     throw ApiError.badRequest('"fromTime" must not be after "toTime".', 'fromTime');
   }
 
@@ -343,7 +343,7 @@ export function parseEventQueryObject(input: unknown): EventQuery {
 
   const limit = obj['limit'];
   if (limit !== undefined) {
-    if (!Number.isInteger(limit) || limit < 1 || limit > MAX_QUERY_LIMIT) {
+    if (!Number.isInteger(limit) || (limit as number) < 1 || (limit as number) > MAX_QUERY_LIMIT) {
       throw ApiError.badRequest(`"limit" must be an integer between 1 and ${MAX_QUERY_LIMIT}.`, 'limit');
     }
   }
@@ -374,22 +374,22 @@ export function parseEventQueryObject(input: unknown): EventQuery {
   const fromLedger = obj['fromLedger'];
   const toLedger = obj['toLedger'];
   for (const [name, value] of [['fromLedger', fromLedger], ['toLedger', toLedger]] as const) {
-    if (value !== undefined && (!Number.isInteger(value) || value < 0)) {
+    if (value !== undefined && (!Number.isInteger(value) || (value as number) < 0)) {
       throw ApiError.badRequest(`"${name}" must be a non-negative integer.`, name);
     }
   }
-  if (fromLedger !== undefined && toLedger !== undefined && fromLedger > toLedger) {
+  if (fromLedger !== undefined && toLedger !== undefined && (fromLedger as number) > (toLedger as number)) {
     throw ApiError.badRequest(`"fromLedger" (${fromLedger}) must not be greater than "toLedger" (${toLedger}).`, 'fromLedger');
   }
 
   const fromTime = obj['fromTime'];
   const toTime = obj['toTime'];
   for (const [name, value] of [['fromTime', fromTime], ['toTime', toTime]] as const) {
-    if (value !== undefined && (!Number.isInteger(value) || value < 0)) {
+    if (value !== undefined && (!Number.isInteger(value) || (value as number) < 0)) {
       throw ApiError.badRequest(`"${name}" must be a non-negative integer of epoch seconds.`, name);
     }
   }
-  if (fromTime !== undefined && toTime !== undefined && fromTime > toTime) {
+  if (fromTime !== undefined && toTime !== undefined && (fromTime as number) > (toTime as number)) {
     throw ApiError.badRequest('"fromTime" must not be after "toTime".', 'fromTime');
   }
 
@@ -426,7 +426,7 @@ export function parseEventQueryObject(input: unknown): EventQuery {
   const transactionIndex = obj['transactionIndex'];
   const operationIndex = obj['operationIndex'];
   for (const [name, value] of [['transactionIndex', transactionIndex], ['operationIndex', operationIndex]] as const) {
-    if (value !== undefined && (!Number.isInteger(value) || value < 0)) {
+    if (value !== undefined && (!Number.isInteger(value) || (value as number) < 0)) {
       throw ApiError.badRequest(`"${name}" must not be negative, got ${value}.`, name);
     }
   }
@@ -538,33 +538,33 @@ export function parseEventQueryObject(input: unknown): EventQuery {
   }
 
   const result: EventQuery = {};
-  if (limit !== undefined) result.limit = limit;
-  if (order !== undefined) result.order = order;
-  if (direction !== undefined) result.direction = direction;
-  if (fromLedger !== undefined) result.fromLedger = fromLedger;
-  if (toLedger !== undefined) result.toLedger = toLedger;
-  if (fromTime !== undefined) result.fromTime = fromTime;
-  if (toTime !== undefined) result.toTime = toTime;
-  if (txHash !== undefined) result.txHash = txHash;
-  if (contractId !== undefined) result.contractId = contractId;
-  if (contractIds !== undefined) result.contractIds = contractIds;
-  if (type !== undefined) result.type = type;
-  if (address !== undefined) result.address = address;
-  if (addressPosition !== undefined) result.addressPosition = addressPosition;
+  if (limit !== undefined) result.limit = limit as EventQuery['limit'];
+  if (order !== undefined) result.order = order as EventQuery['order'];
+  if (direction !== undefined) result.direction = direction as EventQuery['direction'];
+  if (fromLedger !== undefined) result.fromLedger = fromLedger as EventQuery['fromLedger'];
+  if (toLedger !== undefined) result.toLedger = toLedger as EventQuery['toLedger'];
+  if (fromTime !== undefined) result.fromTime = fromTime as EventQuery['fromTime'];
+  if (toTime !== undefined) result.toTime = toTime as EventQuery['toTime'];
+  if (txHash !== undefined) result.txHash = txHash as EventQuery['txHash'];
+  if (contractId !== undefined) result.contractId = contractId as EventQuery['contractId'];
+  if (contractIds !== undefined) result.contractIds = contractIds as EventQuery['contractIds'];
+  if (type !== undefined) result.type = type as EventQuery['type'];
+  if (address !== undefined) result.address = address as EventQuery['address'];
+  if (addressPosition !== undefined) result.addressPosition = addressPosition as EventQuery['addressPosition'];
   if (search !== undefined && search !== '') result.search = search;
-  if (transactionIndex !== undefined) result.transactionIndex = transactionIndex;
-  if (operationIndex !== undefined) result.operationIndex = operationIndex;
-  if (typedField !== undefined) result.typedField = typedField;
-  if (typedValue !== undefined) result.typedValue = typedValue;
-  if (typedGt !== undefined) result.typedGt = typedGt;
-  if (typedGte !== undefined) result.typedGte = typedGte;
-  if (typedLt !== undefined) result.typedLt = typedLt;
-  if (typedLte !== undefined) result.typedLte = typedLte;
-  if (cursor !== undefined) result.cursor = cursor;
-  if (successfulOnly !== undefined) result.successfulOnly = successfulOnly;
-  if (topics !== undefined) result.topics = topics;
-  if (topicTypes !== undefined) result.topicTypes = topicTypes;
-  if (indexedAfter !== undefined) result.indexedAfter = indexedAfter;
+  if (transactionIndex !== undefined) result.transactionIndex = transactionIndex as EventQuery['transactionIndex'];
+  if (operationIndex !== undefined) result.operationIndex = operationIndex as EventQuery['operationIndex'];
+  if (typedField !== undefined) result.typedField = typedField as EventQuery['typedField'];
+  if (typedValue !== undefined) result.typedValue = typedValue as EventQuery['typedValue'];
+  if (typedGt !== undefined) result.typedGt = typedGt as EventQuery['typedGt'];
+  if (typedGte !== undefined) result.typedGte = typedGte as EventQuery['typedGte'];
+  if (typedLt !== undefined) result.typedLt = typedLt as EventQuery['typedLt'];
+  if (typedLte !== undefined) result.typedLte = typedLte as EventQuery['typedLte'];
+  if (cursor !== undefined) result.cursor = cursor as EventQuery['cursor'];
+  if (successfulOnly !== undefined) result.successfulOnly = successfulOnly as EventQuery['successfulOnly'];
+  if (topics !== undefined) result.topics = topics as EventQuery['topics'];
+  if (topicTypes !== undefined) result.topicTypes = topicTypes as EventQuery['topicTypes'];
+  if (indexedAfter !== undefined) result.indexedAfter = indexedAfter as EventQuery['indexedAfter'];
   return result;
 }
 

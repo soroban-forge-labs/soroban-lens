@@ -334,7 +334,7 @@ test('topicType carries the ScVal type exactly where topicKey has a value (#146)
 // #374: fuzz XDR parsing of RPC responses
 // ---------------------------------------------------------------------------
 
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 
 test('fuzzing mutated event XDR either decodes or fails with a handled error (#374)', () => {
   const validXdr = fixture.events.flatMap((e) => [...e.topic, e.value]);
@@ -398,8 +398,9 @@ test('pooled decoding matches single-threaded decodeEvent output, in order (#147
   };
   const inputs = [...fixture.events, undecodable];
 
-  const expected = inputs.map((raw) => decodeEvent(raw));
-  const pooled = await decodeEventsPooled(inputs, { poolSize: 4 });
+  const now = new Date('2026-12-01T00:00:00Z');
+  const expected = inputs.map((raw) => decodeEvent(raw, now));
+  const pooled = await decodeEventsPooled(inputs, { size: 4, now });
 
   assert.equal(pooled.length, expected.length);
   assert.deepEqual(pooled, expected);
