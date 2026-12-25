@@ -1,4 +1,4 @@
-import type { DecodedValue, TypedEvent } from './types.js';
+import type { DecodedValue, LensEvent, TypedEvent } from './types.js';
 
 /** Shorten a contract id or hash for table display: "CDLZFC3S…U2HHGCYSC". */
 export function truncate(value: string, head = 8, tail = 8): string {
@@ -70,6 +70,14 @@ export function absoluteTime(iso: string): string {
   const then = new Date(iso);
   if (!Number.isFinite(then.getTime())) return iso;
   return `${then.toISOString().slice(0, 19).replace('T', ' ')} UTC`;
+}
+
+/**
+ * The event exactly as the API returned it (`GET /events/:id` shape), as
+ * pretty-printed JSON, for the row's "Copy JSON" action (#241).
+ */
+export function eventJson(event: LensEvent): string {
+  return JSON.stringify(event, null, 2);
 }
 
 /** Pretty-print a decoded payload for the expanded row. */
